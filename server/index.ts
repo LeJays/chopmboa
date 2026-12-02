@@ -37,9 +37,6 @@ export function createApp(env: Env) {
 
   const databaseUrl = env.DATABASE_URL?.replace(/^"|"$/g, "");
   const jwtSecret = env.JWT_SECRET?.replace(/^"|"$/g, "");
-  const vapidPublicKey = env.VAPID_PUBLIC_KEY?.replace(/^"|"$/g, "");
-  const vapidPrivateKey = env.VAPID_PRIVATE_KEY?.replace(/^"|"$/g, "");
-  const vapidEmail = env.VAPID_EMAIL?.replace(/^"|"$/g, "") ?? "mailto:admin@chopmboa.cm";
 
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   if (!jwtSecret) throw new Error("JWT_SECRET is required");
@@ -48,23 +45,8 @@ export function createApp(env: Env) {
   const sql = neon(databaseUrl);
 
   /* ====================================================================
-     Web Push — uniquement en Node.js (web-push ne tourne pas sur CF Workers)
-     En production CF, les push sont désactivés silencieusement.
+     Web Push — désactivé sur Cloudflare Workers (web-push nécessite Node.js)
      ==================================================================== */
-  let webPushModule: typeof import("web-push") | null = null;
-  // Chargement dynamique uniquement en Node.js
-  if (typeof process !== "undefined" && process.versions?.node) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      webPushModule = require("web-push") as typeof import("web-push");
-      if (vapidPublicKey && vapidPrivateKey && webPushModule) {
-        webPushModule.setVapidDetails(vapidEmail, vapidPublicKey, vapidPrivateKey);
-        console.log("Web Push VAPID configured.");
-      }
-    } catch {
-      console.warn("web-push not available.");
-    }
-  }
 
   /* ====================================================================
      Crypto helpers — Web Crypto API (disponible CF Workers + Node ≥ 20)
@@ -168,51 +150,16 @@ export function createApp(env: Env) {
   }
 
   /* ====================================================================
-     Push notification helper (Node.js uniquement)
+     Push notification helper (désactivé sur CF Workers)
      ==================================================================== */
-  const STATUS_PUSH_CONFIG: Record<string, { title: string; body: (name: string) => string; url: string }> = {
-    ready: { title: "🍽️ Commande prête !", body: (n) => `${n} est prête à être servie.`, url: "/waiter" },
-    in_kitchen: { title: "👨‍🍳 En préparation", body: (n) => `${n} est en cours de préparation.`, url: "/kitchen" },
-    served: { title: "✅ Commande servie", body: (n) => `${n} a été servie avec succès.`, url: "/waiter" },
-    delivered: { title: "🛵 Livraison effectuée", body: (n) => `${n} a été livrée.`, url: "/deliveries" },
-  };
 
   async function sendOrderStatusPush(
     orderId: string, status: string, restaurantId: string,
     waiterId: string | null, customerName: string | null,
   ): Promise<void> {
-    if (!webPushModule || !vapidPublicKey || !vapidPrivateKey) return;
-    const config = STATUS_PUSH_CONFIG[status];
-    if (!config) return;
-    const label = customerName ? `CMD de ${customerName}` : `Commande`;
-    try {
-      const subsRes = await sql(
-        `SELECT endpoint, p256dh, auth, user_id FROM push_subscriptions WHERE restaurant_id = $1`,
-        [restaurantId]
-      );
-      const targetSubs = status === "ready" && waiterId
-        ? subsRes.filter((s: { user_id: string }) => s.user_id === waiterId)
-        : subsRes;
-      const finalSubs = targetSubs.length > 0 ? targetSubs : subsRes;
-      const payload = JSON.stringify({
-        title: config.title, body: config.body(label), url: config.url,
-        tag: `order-${orderId}-${status}`, data: { orderId, status },
-      });
-      await Promise.allSettled(
-        finalSubs.map((sub: { endpoint: string; p256dh: string; auth: string }) =>
-          webPushModule!.sendNotification(
-            { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-            payload,
-          ).catch(async (err: any) => {
-            if (err?.statusCode === 410 || err?.statusCode === 404) {
-              await sql(`DELETE FROM push_subscriptions WHERE endpoint = $1`, [sub.endpoint]);
-            }
-          })
-        )
-      );
-    } catch (err) {
-      console.warn("Push notification error:", err);
-    }
+    // web-push non disponible sur Cloudflare Workers — push désactivé
+    void orderId; void status; void restaurantId; void waiterId; void customerName;
+    return;
   }
 
   /* ====================================================================
@@ -1059,38 +1006,3 @@ export function createApp(env: Env) {
    Export pour Cloudflare Pages Functions et les tests
    ====================================================================== */
 export { createApp as default };
-
-/* ======================================================================
-   Mode Node.js standalone (dev local)
-   Lance le serveur uniquement quand exécuté directement
-   ====================================================================== */
-if (typeof process !== "undefined" && process.argv[1]?.includes("server/index")) {
-  const databaseUrl = process.env.DATABASE_URL;
-  const jwtSecret = process.env.JWT_SECRET;
-  if (!databaseUrl || !jwtSecret) {
-    console.error("DATABASE_URL and JWT_SECRET are required");
-    process.exit(1);
-  }
-  const env: import("./index.ts").Env = {
-    DATABASE_URL: databaseUrl,
-    JWT_SECRET: jwtSecret,
-    VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY,
-    VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
-    VAPID_EMAIL: process.env.VAPID_EMAIL,
-  };
-  const { app, ensureSchema } = createApp(env);
-  void ensureSchema();
-
-  // Servir les fichiers statiques du build Vite en mode standalone
-  import("@hono/node-server/serve-static").then(({ serveStatic }) => {
-    app.use("/*", serveStatic({ root: "./dist" }));
-    app.get("*", serveStatic({ path: "./dist/index.html" }));
-  });
-
-  import("@hono/node-server").then(({ serve }) => {
-    const serverPort = Number(process.env.PORT ?? 3000);
-    serve({ fetch: app.fetch, port: serverPort, hostname: "0.0.0.0" }, (info) => {
-      console.log(`ChopMboa API running on http://localhost:${info.port}`);
-    });
-  });
-}

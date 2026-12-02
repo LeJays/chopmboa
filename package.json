@@ -7,7 +7,7 @@
     "node": "20.x"
   },
   "scripts": {
-    "dev": "npm run build && node --env-file=.env --experimental-strip-types server/index.ts",
+    "dev": "npm run build && node --env-file=.env --experimental-strip-types server/node-server.ts",
     "dev:cf": "wrangler pages dev dist --compatibility-flag=nodejs_compat",
     "build": "vite build",
     "lint": "eslint .",
