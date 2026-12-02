@@ -47,7 +47,7 @@ const MODULES = [
   {
     icon: Wallet,
     title: "Mobile Money",
-    text: "MTN MoMo et Orange Money intégrés nativement, en plus des espèces et de la carte.",
+    text: "MTN MoMo et Orange Money intégrés nativement, en plus des espèces.",
   },
   {
     icon: TrendingUp,
@@ -133,8 +133,8 @@ export default function Landing() {
             </h1>
             <p className="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg">
               ChopMboa réunit la caisse, la cuisine, les tables, les menu QR
-              Codes et la livraison dans un seul outil — pensé pour le Cameroun,
-              en FCFA, avec MTN MoMo et Orange Money.
+              Codes et la livraison dans un seul outil — pensé pour le Cameroun, 
+              avec MTN MoMo et Orange Money.
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
               <Button asChild size="lg" className="h-12 px-7 text-base">

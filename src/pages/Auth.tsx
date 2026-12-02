@@ -177,7 +177,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
             <span className="cm-gradient-text">Livrez.</span>
           </h2>
           <p className="mt-4 text-sm leading-relaxed text-white/70">
-            Le système d'exploitation des restaurants camerounais — caisse,
+            Le système d'exploitation des restaurants — caisse,
             cuisine, tables, commandes et Mobile Money en FCFA.
           </p>
           <ul className="mt-8 space-y-4">
@@ -414,8 +414,8 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                 {mode === "signup" ? (
                   <p className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground">
                     <BadgeCheck className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                    Essai gratuit de 14 jours, accès BUSINESS complet · Sans carte
-                    bancaire · Ensuite, le plan FREE reste gratuit (1
+                    Essai gratuit de 14 jours, accès BUSINESS complet · Sans
+                    payement préalable · Ensuite, le plan FREE reste gratuit (1
                     restaurant, 5 tables).
                   </p>
                 ) : (

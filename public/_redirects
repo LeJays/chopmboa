@@ -1,0 +1,4 @@
+# Cloudflare Pages — SPA fallback
+# Les routes /api/* sont gérées par functions/api/[[path]].ts
+# Toutes les autres routes renvoient index.html pour React Router
+/*    /index.html   200

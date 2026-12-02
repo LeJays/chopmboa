@@ -1,0 +1,24 @@
+# Cloudflare Pages — configuration wrangler
+# Utilisé pour le déploiement local avec `wrangler pages dev`
+# En production, les variables sont configurées dans le dashboard Cloudflare Pages.
+
+name = "chopmboa"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+
+pages_build_output_dir = "dist"
+
+[vars]
+# Variables d'environnement de développement local
+# En production, les configurer dans le dashboard :
+# Cloudflare Pages > chopmboa > Settings > Environment variables
+# DATABASE_URL = "..."  # Ne pas mettre les secrets ici !
+# JWT_SECRET = "..."
+
+# Pour le développement local avec wrangler pages dev :
+# Créez un fichier .dev.vars (gitignored) avec :
+#   DATABASE_URL=postgresql://...
+#   JWT_SECRET=your-secret
+#   VAPID_PUBLIC_KEY=...
+#   VAPID_PRIVATE_KEY=...
+#   VAPID_EMAIL=mailto:admin@chopmboa.cm
