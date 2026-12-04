@@ -26,6 +26,9 @@ const env: Env = {
   VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY,
   VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
   VAPID_EMAIL: process.env.VAPID_EMAIL,
+  RESEND_API_KEY: process.env.RESEND_API_KEY,
+  EMAIL_FROM: process.env.EMAIL_FROM,
+  APP_URL: process.env.APP_URL,
 };
 
 // Configure web-push VAPID

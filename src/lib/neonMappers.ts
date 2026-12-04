@@ -162,6 +162,22 @@ export interface UIKpis {
   tableCount: number;
   occupiedTables: number;
   revenueSeries: { day: string; totalFcfa: number; orders: number }[];
+  paymentMethodBreakdown?: {
+    cash: number;
+    momo: number;
+    cashVolume: number;
+    momoVolume: number;
+  };
+  orderTypeBreakdown?: {
+    dine_in: number;
+    delivery: number;
+    takeout: number;
+  };
+  topItems?: {
+    name: string;
+    quantity_sold: number;
+    total_revenue: number;
+  }[];
 }
 
 export function mapRestaurant(r: RestaurantRow): UIRestaurant {

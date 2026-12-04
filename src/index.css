@@ -35,69 +35,95 @@
   --color-chart-5: var(--chart-5);
 }
 
-/* CHANGE VALUES FOR THEME — ChopMboa: noir, ambre #FFC20E, orange #FF6B00 */
+/* ── Light ───────────────────────────────────────────────────────────── */
 :root {
-  --radius: 0.75rem;
-  --background: oklch(0.985 0.005 85);
-  --foreground: oklch(0.2 0.008 70);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.2 0.008 70);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.2 0.008 70);
-  --primary: oklch(0.669 0.19 45);
-  --primary-foreground: oklch(0.99 0.002 85);
-  --primary-muted: oklch(0.669 0.19 45 / 10%);
-  --secondary: oklch(0.958 0.014 85);
-  --secondary-foreground: oklch(0.28 0.015 70);
-  --muted: oklch(0.958 0.01 85);
-  --muted-foreground: oklch(0.47 0.015 70);
-  --accent: oklch(0.955 0.035 85);
-  --accent-foreground: oklch(0.28 0.015 70);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.915 0.012 80);
-  --input: oklch(0.915 0.012 80);
-  --ring: oklch(0.669 0.19 45);
-  --chart-1: oklch(0.845 0.17 85);
-  --chart-2: oklch(0.69 0.21 45);
-  --chart-3: oklch(0.5 0.12 60);
-  --chart-4: oklch(0.78 0.15 70);
-  --chart-5: oklch(0.35 0.06 70);
+  --radius: 0.5rem;
+
+  --background:        oklch(0.99  0.002 80);
+  --foreground:        oklch(0.13  0.006 70);
+
+  --card:              oklch(1     0     0);
+  --card-foreground:   oklch(0.13  0.006 70);
+
+  --popover:           oklch(1     0     0);
+  --popover-foreground:oklch(0.13  0.006 70);
+
+  /* Amber — unique accent, used sparingly */
+  --primary:           oklch(0.72  0.17  55);
+  --primary-foreground:oklch(0.10  0.004 70);
+  --primary-muted:     oklch(0.72  0.17  55 / 8%);
+
+  --secondary:         oklch(0.96  0.006 80);
+  --secondary-foreground: oklch(0.28 0.01 70);
+
+  --muted:             oklch(0.965 0.005 80);
+  --muted-foreground:  oklch(0.52  0.012 70);
+
+  --accent:            oklch(0.96  0.005 80);
+  --accent-foreground: oklch(0.28  0.01  70);
+
+  --destructive:       oklch(0.57  0.22  27);
+
+  --border:            oklch(0.92  0.006 80);
+  --input:             oklch(0.92  0.006 80);
+  --ring:              oklch(0.72  0.17  55);
+
+  --chart-1: oklch(0.82 0.16 80);
+  --chart-2: oklch(0.72 0.17 55);
+  --chart-3: oklch(0.55 0.11 60);
+  --chart-4: oklch(0.78 0.13 70);
+  --chart-5: oklch(0.38 0.06 70);
 }
 
+/* ── Dark ────────────────────────────────────────────────────────────── */
 .dark {
-  --background: oklch(0.16 0.006 70);
-  --foreground: oklch(0.96 0.008 85);
-  --card: oklch(0.2 0.008 70);
-  --card-foreground: oklch(0.96 0.008 85);
-  --popover: oklch(0.2 0.008 70);
-  --popover-foreground: oklch(0.96 0.008 85);
-  --primary: oklch(0.845 0.17 85);
-  --primary-foreground: oklch(0.16 0.006 70);
-  --primary-muted: oklch(0.845 0.17 85 / 12%);
-  --secondary: oklch(0.25 0.01 70);
-  --secondary-foreground: oklch(0.96 0.008 85);
-  --muted: oklch(0.25 0.01 70);
-  --muted-foreground: oklch(0.68 0.012 80);
-  --accent: oklch(0.26 0.02 80);
-  --accent-foreground: oklch(0.96 0.008 85);
-  --destructive: oklch(0.65 0.22 25);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.845 0.17 85);
-  --chart-1: oklch(0.845 0.17 85);
-  --chart-2: oklch(0.69 0.21 45);
-  --chart-3: oklch(0.6 0.14 60);
-  --chart-4: oklch(0.75 0.15 75);
-  --chart-5: oklch(0.45 0.08 70);
+  --background:        oklch(0.11  0.004 70);
+  --foreground:        oklch(0.97  0.005 80);
+
+  --card:              oklch(0.15  0.005 70);
+  --card-foreground:   oklch(0.97  0.005 80);
+
+  --popover:           oklch(0.15  0.005 70);
+  --popover-foreground:oklch(0.97  0.005 80);
+
+  --primary:           oklch(0.84  0.16  80);
+  --primary-foreground:oklch(0.11  0.004 70);
+  --primary-muted:     oklch(0.84  0.16  80 / 10%);
+
+  --secondary:         oklch(0.20  0.007 70);
+  --secondary-foreground: oklch(0.97 0.005 80);
+
+  --muted:             oklch(0.20  0.007 70);
+  --muted-foreground:  oklch(0.62  0.010 75);
+
+  --accent:            oklch(0.21  0.008 70);
+  --accent-foreground: oklch(0.97  0.005 80);
+
+  --destructive:       oklch(0.65  0.21  25);
+
+  --border:            oklch(1     0     0 / 8%);
+  --input:             oklch(1     0     0 / 10%);
+  --ring:              oklch(0.84  0.16  80);
+
+  --chart-1: oklch(0.84 0.16 80);
+  --chart-2: oklch(0.72 0.17 55);
+  --chart-3: oklch(0.60 0.13 60);
+  --chart-4: oklch(0.75 0.14 72);
+  --chart-5: oklch(0.45 0.07 70);
 }
 
+/* ── Base ────────────────────────────────────────────────────────────── */
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground;
-    font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+    @apply bg-background text-foreground antialiased;
+    font-family: "Inter", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  h1, h2, h3, h4 {
+    letter-spacing: -0.025em;
   }
   button:not([disabled]),
   [role="button"]:not([disabled]) {
@@ -105,30 +131,32 @@
   }
 }
 
-/* ChopMboa signature utilities */
-.cm-hero-grid {
-  background-image:
-    linear-gradient(to right, oklch(0.669 0.19 45 / 7%) 1px, transparent 1px),
-    linear-gradient(to bottom, oklch(0.669 0.19 45 / 7%) 1px, transparent 1px);
-  background-size: 44px 44px;
-  mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, black 55%, transparent 100%);
+/* ── Utilities ───────────────────────────────────────────────────────── */
+
+/* Subtle dot-grid hero background */
+.cm-grid-bg {
+  background-image: radial-gradient(oklch(0.72 0.17 55 / 18%) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 70% 50% at 50% 0%, black 40%, transparent 100%);
 }
 
-.cm-price-badge {
-  background: linear-gradient(120deg, oklch(0.845 0.17 85 / 14%), oklch(0.69 0.21 45 / 16%));
-}
-
-/* Dark brand panel (auth split screen, CTA blocks) — logo black backdrop */
-.cm-brand-panel {
-  background:
-    radial-gradient(ellipse 90% 70% at 20% 0%, oklch(0.69 0.21 45 / 25%), transparent 60%),
-    radial-gradient(ellipse 80% 60% at 90% 100%, oklch(0.845 0.17 85 / 14%), transparent 55%),
-    oklch(0.16 0.006 70);
-}
-
+/* Gradient text — amber → orange */
 .cm-gradient-text {
-  background: linear-gradient(100deg, oklch(0.845 0.17 85), oklch(0.69 0.21 45));
+  background: linear-gradient(110deg, oklch(0.84 0.16 80), oklch(0.72 0.17 55));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+}
+
+/* Dark brand panel (auth left side) */
+.cm-brand-panel {
+  background:
+    radial-gradient(ellipse 100% 60% at 10% 0%,  oklch(0.72 0.17 55 / 20%), transparent 60%),
+    radial-gradient(ellipse 70%  50% at 90% 100%, oklch(0.84 0.16 80 / 10%), transparent 60%),
+    oklch(0.11 0.004 70);
+}
+
+/* CTA section gradient background */
+.cm-cta-bg {
+  background: linear-gradient(135deg, oklch(0.84 0.16 80 / 8%), oklch(0.72 0.17 55 / 10%));
 }

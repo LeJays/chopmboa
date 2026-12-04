@@ -238,10 +238,10 @@ export default function RestaurantSettings() {
   const selectedRestaurant = restaurants.find((r) => r.id === selectedId);
 
   return (
-    <div className="min-h-screen bg-muted/20 pb-16">
+    <div className="min-h-screen bg-background pb-16">
       {/* Top Header */}
-      <div className="border-b border-border bg-background/95 backdrop-blur-xs sticky top-0 z-20">
-        <div className="mx-auto max-w-5xl px-4 sm:px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="sticky top-0 z-20 border-b border-border/60 bg-background/95 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-5xl flex-col justify-between gap-4 px-4 py-3 sm:flex-row sm:items-center sm:px-6">
           <div className="flex items-center gap-3">
             <Button
               variant="ghost"
@@ -254,8 +254,8 @@ export default function RestaurantSettings() {
             </Button>
             <div className="h-4 w-px bg-border hidden sm:block" />
             <div>
-              <h1 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">
-                <Store className="size-5 text-primary" />
+              <h1 className="flex items-center gap-2 text-base font-bold tracking-tight text-foreground">
+                <Store className="size-4 text-primary" />
                 Paramètres de l'établissement
               </h1>
               <p className="text-xs text-muted-foreground">
@@ -295,7 +295,7 @@ export default function RestaurantSettings() {
         </div>
       </div>
 
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-6">
+      <div className="mx-auto max-w-5xl space-y-5 px-4 py-6 sm:px-6">
         {loading ? (
           <div className="flex flex-col items-center justify-center py-20">
             <Loader2 className="size-8 animate-spin text-primary" />
@@ -317,7 +317,7 @@ export default function RestaurantSettings() {
             {/* Left 2 columns: Form fields */}
             <div className="lg:col-span-2 space-y-6">
               {/* 1. Identité visuelle & Logo */}
-              <Card className="border-border/70 shadow-xs">
+              <Card className="border-border/70 shadow-none">
                 <CardHeader className="pb-4">
                   <CardTitle className="text-base flex items-center gap-2">
                     <ImageIcon className="size-4 text-primary" />
@@ -514,7 +514,7 @@ export default function RestaurantSettings() {
               </Card>
 
               {/* 3. Position GPS & Coordonnées */}
-              <Card className="border-border/70 shadow-xs">
+              <Card className="border-border/70 shadow-none">
                 <CardHeader className="pb-4">
                   <div className="flex items-center justify-between">
                     <CardTitle className="text-base flex items-center gap-2">
@@ -618,7 +618,7 @@ export default function RestaurantSettings() {
               </Card>
 
               {/* 4. Informations générales & Téléphone */}
-              <Card className="border-border/70 shadow-xs">
+              <Card className="border-border/70 shadow-none">
                 <CardHeader className="pb-4">
                   <CardTitle className="text-base flex items-center gap-2">
                     <Building2 className="size-4 text-primary" />

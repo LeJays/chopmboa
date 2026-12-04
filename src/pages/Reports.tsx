@@ -187,10 +187,10 @@ export function Reports() {
     }));
 
   return (
-    <div className="min-h-screen bg-muted/15 pb-16 text-foreground">
+    <div className="min-h-screen bg-background pb-16 text-foreground">
       {/* Header */}
-      <header className="sticky top-0 z-30 border-b bg-card/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
+      <header className="sticky top-0 z-30 border-b border-border/60 bg-background/95 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
             <Button
               variant="ghost"
@@ -249,7 +249,7 @@ export function Reports() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-4 pt-6 sm:px-6">
+      <main className="mx-auto max-w-5xl space-y-5 px-4 pt-6 sm:px-6">
         {/* Loading skeleton */}
         {isLoading && (
           <div className="space-y-6">
@@ -305,7 +305,7 @@ export function Reports() {
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <Card className="shadow-sm">
+                <Card className="shadow-none">
                   <CardHeader className="flex flex-row items-center justify-between pb-2">
                     <CardTitle className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
                       Chiffre d'affaires total
@@ -325,7 +325,7 @@ export function Reports() {
                   </CardContent>
                 </Card>
 
-                <Card className="shadow-sm">
+                <Card className="shadow-none">
                   <CardHeader className="flex flex-row items-center justify-between pb-2">
                     <CardTitle className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
                       Commandes totales
@@ -345,7 +345,7 @@ export function Reports() {
                   </CardContent>
                 </Card>
 
-                <Card className="shadow-sm">
+                <Card className="shadow-none">
                   <CardHeader className="flex flex-row items-center justify-between pb-2">
                     <CardTitle className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
                       Panier moyen pondéré
@@ -362,7 +362,7 @@ export function Reports() {
                   </CardContent>
                 </Card>
 
-                <Card className="shadow-sm">
+                <Card className="shadow-none">
                   <CardHeader className="flex flex-row items-center justify-between pb-2">
                     <CardTitle className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
                       Occupation des tables
@@ -476,7 +476,7 @@ export function Reports() {
             {/* Visual Charts */}
             <section className="grid gap-6 lg:grid-cols-3">
               {/* Bar comparison */}
-              <Card className="shadow-sm lg:col-span-2">
+              <Card className="shadow-none lg:col-span-2">
                 <CardHeader className="flex flex-row items-center justify-between pb-2">
                   <div>
                     <CardTitle className="text-base">
@@ -528,7 +528,7 @@ export function Reports() {
               </Card>
 
               {/* Pie chart revenue share */}
-              <Card className="shadow-sm">
+              <Card className="shadow-none">
                 <CardHeader className="pb-2">
                   <CardTitle className="text-base">Répartition du CA</CardTitle>
                   <CardDescription>Part contributive de chaque site</CardDescription>

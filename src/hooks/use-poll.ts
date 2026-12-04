@@ -13,10 +13,14 @@ export function usePollAction<T>(
   actionRef: ActionRef,
   args: Record<string, unknown> | null,
   intervalMs = DEFAULT_INTERVAL_MS,
-): { data: T | undefined; loading: boolean; refresh: () => void } {
+  enabled = true,
+): { data: T | undefined; loading: boolean; hasLoaded: boolean; error: Error | undefined; refresh: () => void } {
   const runAction = useAction(actionRef);
   const [data, setData] = useState<T | undefined>(undefined);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [error, setError] = useState<Error>();
+  const hasLoadedRef = useRef(false);
   const argsKey = args ? JSON.stringify(args) : "null";
   const argsRef = useRef(argsKey);
   argsRef.current = argsKey;
@@ -28,34 +32,51 @@ export function usePollAction<T>(
       if (mounted.current) {
         setData(undefined);
         setLoading(false);
+        hasLoadedRef.current = true;
+        setHasLoaded(true);
+        setError(undefined);
       }
       return;
     }
-    setLoading(true);
+    if (!hasLoadedRef.current) setLoading(true);
     try {
       const parsed = JSON.parse(argsRef.current) as Record<string, unknown>;
       const result = await runAction(parsed);
-      if (mounted.current) setData(result);
+      if (mounted.current) {
+        setData(result);
+        setError(undefined);
+      }
     } catch (err) {
-      // Surface through console; UI keeps last good data.
       console.warn("usePollAction error:", err);
-      if (mounted.current) setData(undefined);
+      if (mounted.current) {
+        setError(err instanceof Error ? err : new Error(String(err)));
+      }
     } finally {
-      if (mounted.current) setLoading(false);
+      if (mounted.current) {
+        setLoading(false);
+        hasLoadedRef.current = true;
+        setHasLoaded(true);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runAction]);
 
   useEffect(() => {
     mounted.current = true;
+    if (!enabled) {
+      setLoading(false);
+      return () => {
+        mounted.current = false;
+      };
+    }
     void run();
     const id = window.setInterval(() => void run(), intervalMs);
     return () => {
       mounted.current = false;
       window.clearInterval(id);
     };
-  }, [run, argsKey, tick, intervalMs]);
+  }, [run, argsKey, tick, intervalMs, enabled]);
 
   const refresh = useCallback(() => setTick((t) => t + 1), []);
-  return { data, loading, refresh };
+  return { data, loading, hasLoaded, error, refresh };
 }

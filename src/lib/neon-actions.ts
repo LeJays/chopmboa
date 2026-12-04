@@ -8,7 +8,7 @@ export const api = new Proxy({}, {
   }),
 }) as Record<string, Record<string, ActionRef>>;
 
-export function useAction<TArgs extends Record<string, unknown>, TResult>(actionRef: ActionRef) {
+export function useAction<TArgs extends object = Record<string, unknown>, TResult = unknown>(actionRef: ActionRef) {
   return useCallback(async (args?: TArgs): Promise<TResult> => {
     const response = await fetch(`/api/actions/${actionRef}`, {
       method: "POST",
@@ -30,6 +30,6 @@ export function useAction<TArgs extends Record<string, unknown>, TResult>(action
   }, [actionRef]);
 }
 
-export function useMutation<TArgs extends Record<string, unknown>, TResult>(actionRef: ActionRef) {
+export function useMutation<TArgs extends object = Record<string, unknown>, TResult = unknown>(actionRef: ActionRef) {
   return useAction<TArgs, TResult>(actionRef);
 }

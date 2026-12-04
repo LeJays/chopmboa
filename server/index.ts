@@ -25,6 +25,9 @@ export interface Env {
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_EMAIL?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
+  APP_URL?: string;
 }
 
 /* ======================================================================
@@ -42,7 +45,47 @@ export function createApp(env: Env) {
   if (!jwtSecret) throw new Error("JWT_SECRET is required");
 
   // Connexion Neon (compatible CF Workers via fetch)
-  const sql = neon(databaseUrl);
+  const neonSql = neon(databaseUrl);
+  const isTransientDatabaseError = (error: unknown) => {
+    let current: unknown = error;
+    for (let depth = 0; current && depth < 5; depth++) {
+      if (typeof current !== "object") return false;
+      const candidate = current as {
+        code?: unknown;
+        message?: unknown;
+        cause?: unknown;
+        sourceError?: unknown;
+      };
+      if (
+        candidate.code === "UND_ERR_CONNECT_TIMEOUT" ||
+        candidate.code === "ETIMEDOUT" ||
+        candidate.code === "ECONNRESET" ||
+        candidate.code === "EAI_AGAIN"
+      ) return true;
+      if (
+        typeof candidate.message === "string" &&
+        /fetch failed|connect timeout/i.test(candidate.message)
+      ) return true;
+      current = candidate.cause ?? candidate.sourceError;
+    }
+    return false;
+  };
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const sql = async <T = any>(query: string, params?: unknown[]): Promise<T> => {
+    const isReadOnlySelect = /^\s*SELECT\b/i.test(query);
+    const maxAttempts = isReadOnlySelect ? 3 : 1;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const rows = await neonSql.query(query, params);
+        return rows as unknown as T;
+      } catch (error) {
+        if (attempt >= maxAttempts || !isTransientDatabaseError(error)) throw error;
+        const delayMs = 250 * 2 ** (attempt - 1) + Math.floor(Math.random() * 100);
+        console.warn(`Temporary Neon connection failure; retrying read in ${delayMs}ms (attempt ${attempt + 1}/${maxAttempts}).`);
+        await wait(delayMs);
+      }
+    }
+  };
 
   /* ====================================================================
      Web Push — désactivé sur Cloudflare Workers (web-push nécessite Node.js)
@@ -208,6 +251,17 @@ export function createApp(env: Env) {
         created_at TIMESTAMPTZ DEFAULT NOW()
       )`);
     } catch (err) { console.warn("push_subscriptions:", err); }
+    try {
+      await sql(`CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await sql(`CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
+        ON password_reset_tokens (user_id, created_at DESC)`);
+    } catch (err) { console.warn("password_reset_tokens:", err); }
     console.log("Database schema migration complete.");
   }
 
@@ -223,6 +277,13 @@ export function createApp(env: Env) {
   }));
 
   app.onError((err, c) => {
+    if (isTransientDatabaseError(err)) {
+      console.error("Neon database is temporarily unreachable:", err);
+      return c.json(
+        { error: "La base de données est temporairement indisponible. Réessayez dans quelques instants." },
+        503,
+      );
+    }
     console.error("Hono error:", err);
     return c.json({ error: "Internal Server Error", details: err.message }, 500);
   });
@@ -235,8 +296,16 @@ export function createApp(env: Env) {
     try {
       await sql("SELECT 1");
       return c.json({ ok: true, database: "connected" });
-    } catch (error: any) {
-      return c.json({ ok: false, database: "unavailable", error: String(error) }, 503);
+    } catch (error) {
+      console.error("Database health check failed:", error);
+      return c.json(
+        {
+          ok: false,
+          database: "unavailable",
+          error: "Connexion à Neon temporairement indisponible. Vérifiez le réseau puis réessayez.",
+        },
+        503,
+      );
     }
   });
 
@@ -262,6 +331,13 @@ export function createApp(env: Env) {
       return c.json({ ok: true });
     } catch (error: any) {
       if (error?.code === "23505") return c.json({ error: "Un compte existe déjà avec cet email." }, 409);
+      if (isTransientDatabaseError(error)) {
+        console.error("Signup temporarily unavailable because Neon cannot be reached:", error);
+        return c.json(
+          { error: "La base de données est temporairement indisponible. Réessayez dans quelques instants." },
+          503,
+        );
+      }
       console.error("Signup failed", error);
       return c.json({ error: "Création du compte impossible." }, 500);
     }
@@ -279,6 +355,127 @@ export function createApp(env: Env) {
     }
     const token = await signToken({ sub: user.id, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 });
     c.header("Set-Cookie", issueSessionHeader(token), { append: true });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/password-reset/request", async (c) => {
+    const body = await c.req.json<{ email?: string }>();
+    const email = body.email?.trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ error: "Entrez une adresse email valide." }, 400);
+    }
+
+    const resendApiKey = env.RESEND_API_KEY?.trim();
+    const emailFrom = env.EMAIL_FROM?.trim();
+    const appUrl = env.APP_URL?.trim();
+    if (!resendApiKey || !emailFrom || !appUrl) {
+      console.error("Password reset email is not configured; set RESEND_API_KEY, EMAIL_FROM, and APP_URL.");
+      return c.json({ error: "La réinitialisation par email n'est pas configurée." }, 503);
+    }
+
+    const baseUrl = new URL(appUrl);
+    if (baseUrl.protocol !== "https:" && baseUrl.hostname !== "localhost") {
+      return c.json({ error: "APP_URL doit utiliser HTTPS." }, 500);
+    }
+
+    const users = await sql<{ id: string; email: string }[]>(
+      `SELECT id, email FROM users WHERE email = $1 AND is_active = true LIMIT 1`,
+      [email],
+    );
+    const user = users[0];
+    if (!user?.email) {
+      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+    }
+
+    const recentRequests = await sql<{ count: number }[]>(
+      `SELECT COUNT(*)::int AS count FROM password_reset_tokens
+       WHERE user_id = $1::uuid AND created_at > NOW() - INTERVAL '15 minutes'`,
+      [user.id],
+    );
+    if ((recentRequests[0]?.count ?? 0) >= 3) {
+      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+    }
+
+    const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
+    const token = Array.from(tokenBytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+    const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+
+    await sql(
+      `INSERT INTO password_reset_tokens (token_hash, user_id, expires_at)
+       VALUES ($1, $2::uuid, NOW() + INTERVAL '30 minutes')`,
+      [tokenHashHex, user.id],
+    );
+
+    const resetUrl = new URL("/auth", `${baseUrl.origin}/`);
+    resetUrl.searchParams.set("mode", "reset");
+    resetUrl.searchParams.set("token", token);
+    let emailResponse: Response;
+    try {
+      emailResponse = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: emailFrom,
+          to: [user.email],
+          subject: "Réinitialiser votre mot de passe ChopMboa",
+          text: `Pour définir un nouveau mot de passe, ouvrez ce lien (valable 30 minutes) : ${resetUrl.toString()}`,
+          html: `<p>Vous avez demandé à réinitialiser votre mot de passe ChopMboa.</p><p><a href="${resetUrl.toString()}">Choisir un nouveau mot de passe</a></p><p>Ce lien expire dans 30 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`,
+        }),
+      });
+    } catch (error) {
+      console.error("Password reset email delivery failed:", error);
+      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+    }
+    if (!emailResponse.ok) {
+      console.error("Password reset email delivery failed:", emailResponse.status, await emailResponse.text());
+      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+    }
+
+    return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+  });
+
+  app.post("/api/auth/password-reset/confirm", async (c) => {
+    const body = await c.req.json<{ token?: string; password?: string }>();
+    if (!body.token || body.token.length > 128) {
+      return c.json({ error: "Ce lien de réinitialisation est invalide ou expiré." }, 400);
+    }
+    if (!body.password || body.password.length < 8) {
+      return c.json({ error: "Le mot de passe doit contenir au moins 8 caractères." }, 400);
+    }
+
+    const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.token));
+    const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const passwordHash = await hashPassword(body.password);
+    const updatedUsers = await sql<{ id: string }[]>(
+      `WITH consumed_token AS (
+         UPDATE password_reset_tokens
+         SET used_at = NOW()
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+         RETURNING user_id
+       )
+       UPDATE users
+       SET password_hash = $2
+       WHERE id = (SELECT user_id FROM consumed_token)
+       RETURNING id`,
+      [tokenHashHex, passwordHash],
+    );
+    const user = updatedUsers[0];
+    if (!user) {
+      return c.json({ error: "Ce lien de réinitialisation est invalide ou expiré." }, 400);
+    }
+    await sql(
+      `UPDATE password_reset_tokens SET used_at = NOW()
+       WHERE user_id = $1::uuid AND used_at IS NULL`,
+      [user.id],
+    );
     return c.json({ ok: true });
   });
 

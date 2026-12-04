@@ -39,6 +39,16 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify({ fullName, email, password }),
     }),
+  requestPasswordReset: (email: string) =>
+    request<{ ok: true; message: string }>("/api/auth/password-reset/request", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
+  resetPassword: (token: string, password: string) =>
+    request<{ ok: true }>("/api/auth/password-reset/confirm", {
+      method: "POST",
+      body: JSON.stringify({ token, password }),
+    }),
   signOut: () =>
     request<{ ok: true }>("/api/auth/signout", { method: "POST" }),
 };

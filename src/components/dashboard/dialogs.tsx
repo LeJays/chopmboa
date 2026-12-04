@@ -52,10 +52,12 @@ export function CreateRestaurantDialog({
   const [phone, setPhone] = useState("");
   const [description, setDescription] = useState("");
   const [pending, setPending] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const submit = async () => {
     if (!name.trim() || pending) return;
     setPending(true);
+    setSubmitError(null);
     try {
       await onCreate({
         name,
@@ -69,6 +71,8 @@ export function CreateRestaurantDialog({
       setAddress("");
       setPhone("");
       setDescription("");
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : "La création du restaurant a échoué.");
     } finally {
       setPending(false);
     }
@@ -131,6 +135,11 @@ export function CreateRestaurantDialog({
               placeholder="La spécialité de la maison"
             />
           </div>
+          {submitError && (
+            <p role="alert" className="rounded-md bg-destructive/8 px-3 py-2 text-sm text-destructive">
+              {submitError}
+            </p>
+          )}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
