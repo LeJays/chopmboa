@@ -23,7 +23,7 @@ import { mapRestaurant, mapOrder, mapItem, mapCategory, mapTable, mapAudit, type
 import { usePollAction } from "@/hooks/use-poll";
 import { useStaffContext, ROLE_HOME, type StaffContext } from "@/hooks/use-staff-context";
 import logo from "@/assets/logo.svg";
-import { CreateRestaurantDialog, CreateItemDialog, EditItemDialog, CreateTableDialog, CreateCategoryDialog, CreateOrderDialog, StaffDialog, EditStaffDialog, STAFF_ROLES, type StaffDraft, type EditStaffDraft } from "@/components/dashboard/dialogs";
+import { CreateRestaurantDialog, CreateItemDialog, EditItemDialog, CreateTableDialog, CreateCategoryDialog, CreateOrderDialog, StaffDialog, EditStaffDialog, STAFF_ROLES, type RestaurantDraft, type StaffDraft, type EditStaffDraft } from "@/components/dashboard/dialogs";
 import { KpiCard, EmptyState, RevenueBars, StatusBadge } from "@/components/dashboard/widgets";
 import { KitchenView, PosView, WaiterView, DeliveriesView } from "./RoleWorkspaces";
 import { DriverMap, type DriverLocation } from "@/components/delivery/DriverMap";
@@ -204,7 +204,7 @@ export default function Dashboard() {
     return { id: row.id, role: row.role, fullName: row.full_name, email: row.email, phone: row.phone ?? null, avatarUrl: row.avatar_url ?? null, userId: row.user_id, isOwner: row.is_owner };
   });
 
-  const createRestaurant    = useAction(api.restaurants.create);
+  const createRestaurant    = useAction<RestaurantDraft>(api.restaurants.create);
   const createCategoryAction= useAction(api.menu.createCategory);
   const createOrderAction   = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; paymentMethod: "cash" | "mobile_money"; notes?: string; items: { menuItemId: string; quantity: number }[] }, { orderNumber: string; totalFcfa: number }>(api.orders.create);
   const createStaff         = useAction<{ restaurantId: string; fullName: string; email: string | null; phone: string | null; password: string | null; role: StaffRoleValue; avatarUrl: string | null }, { id: string; role: StaffRoleValue; accountCreated: boolean }>(api.staff.createAndAssign);
