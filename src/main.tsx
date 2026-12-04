@@ -34,6 +34,7 @@ const ReportsPage = lazy(() =>
   import("./pages/Reports.tsx").then((m) => ({ default: m.Reports })),
 );
 const RestaurantSettingsPage = lazy(() => import("./pages/RestaurantSettings.tsx"));
+const SuperAdminPage = lazy(() => import("./pages/SuperAdmin.tsx"));
 
 // Simple loading fallback for route transitions
 function RouteLoading() {
@@ -123,6 +124,14 @@ createRoot(document.getElementById("root")!).render(
                 element={
                   <RequireAuth>
                     <Dashboard />
+                  </RequireAuth>
+                }
+              />
+              <Route
+                path="/admin"
+                element={
+                  <RequireAuth>
+                    <SuperAdminPage />
                   </RequireAuth>
                 }
               />

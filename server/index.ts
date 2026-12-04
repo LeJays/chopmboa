@@ -28,6 +28,7 @@ export interface Env {
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
   APP_URL?: string;
+  SUPER_ADMIN_EMAILS?: string;
 }
 
 /* ======================================================================
@@ -40,6 +41,12 @@ export function createApp(env: Env) {
 
   const databaseUrl = env.DATABASE_URL?.replace(/^"|"$/g, "");
   const jwtSecret = env.JWT_SECRET?.replace(/^"|"$/g, "");
+  const superAdminEmails = new Set(
+    (env.SUPER_ADMIN_EMAILS ?? "")
+      .split(/[;,]/)
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean),
+  );
 
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   if (!jwtSecret) throw new Error("JWT_SECRET is required");
@@ -211,6 +218,7 @@ export function createApp(env: Env) {
      ==================================================================== */
   async function ensureSchema() {
     const alterations = [
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_by_admin BOOLEAN NOT NULL DEFAULT false`,
       `ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT`,
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS logo_url TEXT`,
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION`,
@@ -234,6 +242,40 @@ export function createApp(env: Env) {
     for (const stmt of alterations) {
       try { await sql(stmt); } catch (err) { console.warn(`Schema migration warning: ${err}`); }
     }
+    await sql(`CREATE TABLE IF NOT EXISTS saas_usage_daily (
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      action_count INTEGER NOT NULL DEFAULT 0,
+      last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, activity_date)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_restaurant_usage_daily (
+      restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+      activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      action_count INTEGER NOT NULL DEFAULT 0,
+      last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (restaurant_id, activity_date)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_admin_audit_log (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      admin_user_id UUID NOT NULL REFERENCES users(id),
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT,
+      details JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await sql(`CREATE INDEX IF NOT EXISTS saas_admin_audit_log_created_idx
+      ON saas_admin_audit_log (created_at DESC)`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_subscription_overrides (
+      owner_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      max_restaurants INTEGER,
+      max_tables_per_restaurant INTEGER,
+      expires_at TIMESTAMPTZ,
+      reason TEXT NOT NULL,
+      updated_by UUID NOT NULL REFERENCES users(id),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
     try {
       await sql(`CREATE TABLE IF NOT EXISTS driver_locations (
         user_id UUID PRIMARY KEY REFERENCES users(id),
@@ -275,6 +317,127 @@ export function createApp(env: Env) {
     allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization"],
   }));
+
+  const isAllowlistedAdmin = async (userId: string) => {
+    if (superAdminEmails.size === 0) return false;
+    const users = await sql<{ email: string | null }[]>(
+      `SELECT email FROM users WHERE id = $1::uuid LIMIT 1`,
+      [userId],
+    );
+    return Boolean(users[0]?.email && superAdminEmails.has(users[0].email.toLowerCase()));
+  };
+
+  const isSuperAdmin = async (userId: string) => {
+    if (!await isAllowlistedAdmin(userId)) return false;
+    const users = await sql<{ is_active: boolean }[]>(
+      `SELECT is_active FROM users WHERE id = $1::uuid LIMIT 1`,
+      [userId],
+    );
+    return users[0]?.is_active === true;
+  };
+
+  const recordSaasUsage = async (userId: string, restaurantId?: string) => {
+    try {
+      await sql(
+        `INSERT INTO saas_usage_daily (user_id, activity_date, action_count, last_active_at)
+         VALUES ($1::uuid, CURRENT_DATE, 1, NOW())
+         ON CONFLICT (user_id, activity_date)
+         DO UPDATE SET action_count = saas_usage_daily.action_count + 1,
+                       last_active_at = NOW()`,
+        [userId],
+      );
+      if (restaurantId) {
+        await sql(
+          `INSERT INTO saas_restaurant_usage_daily
+             (restaurant_id, activity_date, action_count, last_active_at)
+           VALUES ($1::uuid, CURRENT_DATE, 1, NOW())
+           ON CONFLICT (restaurant_id, activity_date)
+           DO UPDATE SET action_count = saas_restaurant_usage_daily.action_count + 1,
+                         last_active_at = NOW()`,
+          [restaurantId],
+        );
+      }
+    } catch (error) {
+      console.error("Could not record aggregated SaaS usage:", error);
+    }
+  };
+
+  const enforceRestaurantAccess = async (
+    userId: string,
+    restaurantId: string,
+    isOwner: boolean,
+  ) => {
+    const restaurants = await sql<{ owner_id: string; is_active: boolean }[]>(
+      `SELECT owner_id, is_active FROM restaurants
+       WHERE id = $1::uuid AND deleted_at IS NULL LIMIT 1`,
+      [restaurantId],
+    );
+    const restaurant = restaurants[0];
+    if (!restaurant || !restaurant.is_active) return false;
+    if (restaurant.owner_id === userId && isOwner) return true;
+    const memberships = await sql<{ id: string }[]>(
+      `SELECT id FROM restaurant_staff
+       WHERE restaurant_id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL LIMIT 1`,
+      [restaurantId, userId],
+    );
+    return memberships.length > 0;
+  };
+
+  const getMaxTablesForRestaurant = async (restaurantId: string) => {
+    const limits = await sql<{ max_tables_per_restaurant: number | null }[]>(
+      `SELECT CASE
+         WHEN o.owner_id IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
+           AND o.max_tables_per_restaurant IS NOT NULL THEN o.max_tables_per_restaurant
+         ELSE p.max_tables_per_restaurant
+       END AS max_tables_per_restaurant
+       FROM restaurants r
+       LEFT JOIN LATERAL (
+         SELECT plan_id, owner_id FROM subscriptions
+         WHERE owner_id = r.owner_id ORDER BY created_at DESC LIMIT 1
+       ) s ON true
+       LEFT JOIN subscription_plans p ON p.id = s.plan_id
+       LEFT JOIN saas_subscription_overrides o ON o.owner_id = r.owner_id
+       WHERE r.id = $1::uuid AND r.deleted_at IS NULL`,
+      [restaurantId],
+    );
+    return limits[0]?.max_tables_per_restaurant ?? 5;
+  };
+
+  app.use("/api/actions/*", async (c, next) => {
+    const payload = await verifyToken(getCookie(c, "chopmboa_session"));
+    const isAdminAction = c.req.path.startsWith("/api/actions/superAdmin.");
+    if (payload) {
+      const activeUsers = await sql<{ id: string }[]>(
+        `SELECT id FROM users WHERE id = $1::uuid AND is_active = true LIMIT 1`,
+        [payload.sub],
+      );
+      if (!activeUsers.length) {
+        return c.json({ error: "Ce compte est désactivé." }, 401);
+      }
+    }
+    const superAdmin = payload ? await isSuperAdmin(payload.sub) : false;
+    if (superAdmin && !isAdminAction) {
+      return c.json(
+        { error: "Le compte super-admin ne peut pas accéder aux données opérationnelles des restaurants." },
+        403,
+      );
+    }
+    let usageRestaurantId: string | undefined;
+    if (payload && !superAdmin && !isAdminAction && c.req.header("content-type")?.includes("application/json")) {
+      const body = await c.req.json<{ restaurantId?: string }>();
+      if (body.restaurantId) {
+        usageRestaurantId = body.restaurantId;
+        const access = await enforceRestaurantAccess(payload.sub, body.restaurantId, true);
+        if (!access) {
+          return c.json({ error: "Accès à ce restaurant refusé ou établissement désactivé." }, 403);
+        }
+      }
+    }
+    if (payload && !superAdmin && !isAdminAction && c.req.method === "POST") {
+      await recordSaasUsage(payload.sub, usageRestaurantId);
+    }
+    await next();
+  });
 
   app.onError((err, c) => {
     if (isTransientDatabaseError(err)) {
@@ -355,6 +518,7 @@ export function createApp(env: Env) {
     }
     const token = await signToken({ sub: user.id, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 });
     c.header("Set-Cookie", issueSessionHeader(token), { append: true });
+    await recordSaasUsage(user.id);
     return c.json({ ok: true });
   });
 
@@ -487,7 +651,18 @@ export function createApp(env: Env) {
       [payload.sub],
     );
     const user = result[0];
-    return c.json({ user: user ? { id: user.id, name: user.full_name, email: user.email, role: user.global_role } : null });
+    const admin = user ? await isSuperAdmin(user.id) : false;
+    return c.json({
+      user: user
+        ? {
+            id: user.id,
+            name: user.full_name,
+            email: user.email,
+            role: admin ? "super_admin" : user.global_role,
+            isSuperAdmin: admin,
+          }
+        : null,
+    });
   });
 
   app.post("/api/auth/signout", (c) => {
@@ -505,6 +680,351 @@ export function createApp(env: Env) {
     const actionRef = c.req.param("actionRef");
     // Résolution du payload JWT (lazy, chaque action qui en a besoin l'utilise)
     const getAuth = async () => verifyToken(getCookie(c, "chopmboa_session"));
+
+    if (actionRef.startsWith("superAdmin.")) {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      if (!(await isSuperAdmin(payload.sub))) {
+        return c.json({ error: "Accès réservé au super-administrateur." }, 403);
+      }
+
+      const audit = async (
+        action: string,
+        targetType: string,
+        targetId: string | null,
+        details: Record<string, unknown> = {},
+      ) => {
+        await sql(
+          `INSERT INTO saas_admin_audit_log (admin_user_id, action, target_type, target_id, details)
+           VALUES ($1::uuid, $2, $3, $4, $5::jsonb)`,
+          [payload.sub, action, targetType, targetId, JSON.stringify(details)],
+        );
+      };
+
+      if (actionRef === "superAdmin.overview") {
+        const [accounts, restaurants, usage, plans] = await Promise.all([
+          sql<{ total: number; active: number; adminCreated: number }[]>(
+            `SELECT COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE is_active)::int AS active,
+                    COUNT(*) FILTER (WHERE created_by_admin)::int AS admin_created
+             FROM users
+             WHERE global_role = 'owner' OR id IN (SELECT owner_id FROM restaurants WHERE deleted_at IS NULL)`,
+          ),
+          sql<{ total: number; active: number; located: number }[]>(
+            `SELECT COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE is_active)::int AS active,
+                    COUNT(*) FILTER (WHERE latitude IS NOT NULL AND longitude IS NOT NULL)::int AS located
+             FROM restaurants WHERE deleted_at IS NULL`,
+          ),
+          sql<{ activeToday: number; active30Days: number; actions30Days: number }[]>(
+            `SELECT COUNT(DISTINCT user_id) FILTER (WHERE activity_date = CURRENT_DATE)::int AS active_today,
+                    COUNT(DISTINCT user_id)::int AS active_30_days,
+                    COALESCE(SUM(action_count), 0)::int AS actions_30_days
+             FROM saas_usage_daily
+             WHERE activity_date >= CURRENT_DATE - INTERVAL '29 days'`,
+          ),
+          sql<{ total: number; trial: number; expired: number }[]>(
+            `SELECT COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE status = 'trial' AND trial_ends_at > NOW())::int AS trial,
+                    COUNT(*) FILTER (WHERE status = 'expired' OR (status = 'trial' AND trial_ends_at <= NOW()))::int AS expired
+             FROM subscriptions`,
+          ),
+        ]);
+        return c.json({
+          accounts: accounts[0],
+          restaurants: restaurants[0],
+          usage: usage[0],
+          subscriptions: plans[0],
+        });
+      }
+
+      if (actionRef === "superAdmin.listAccounts") {
+        const rows = await sql(
+          `SELECT u.id, u.full_name, u.email, u.is_active, u.created_by_admin, u.created_at,
+                  COALESCE(rc.restaurant_count, 0)::int AS restaurant_count,
+                  COALESCE(ua.actions_30_days, 0)::int AS actions_30_days,
+                  ua.last_active_at,
+                  s.plan_id, p.code AS plan_code, p.name AS plan_name,
+                  s.status AS subscription_status, s.trial_ends_at,
+                  o.max_restaurants AS override_max_restaurants,
+                  o.max_tables_per_restaurant AS override_max_tables,
+                  o.expires_at AS override_expires_at, o.reason AS override_reason
+           FROM users u
+           LEFT JOIN LATERAL (
+             SELECT COUNT(*) AS restaurant_count FROM restaurants r
+             WHERE r.owner_id = u.id AND r.deleted_at IS NULL
+           ) rc ON true
+           LEFT JOIN LATERAL (
+             SELECT SUM(action_count) AS actions_30_days, MAX(last_active_at) AS last_active_at
+             FROM saas_usage_daily WHERE user_id = u.id
+               AND activity_date >= CURRENT_DATE - INTERVAL '29 days'
+           ) ua ON true
+           LEFT JOIN LATERAL (
+             SELECT plan_id, status, trial_ends_at FROM subscriptions
+             WHERE owner_id = u.id ORDER BY created_at DESC LIMIT 1
+           ) s ON true
+           LEFT JOIN subscription_plans p ON p.id = s.plan_id
+           LEFT JOIN saas_subscription_overrides o ON o.owner_id = u.id
+           WHERE u.global_role = 'owner'
+              OR EXISTS (SELECT 1 FROM restaurants r WHERE r.owner_id = u.id AND r.deleted_at IS NULL)
+           ORDER BY u.created_at DESC`,
+        );
+        return c.json(rows);
+      }
+
+      if (actionRef === "superAdmin.listPlans") {
+        return c.json(await sql(
+          `SELECT id, code, name, max_restaurants, max_tables_per_restaurant
+           FROM subscription_plans ORDER BY max_restaurants NULLS LAST, name`,
+        ));
+      }
+
+      if (actionRef === "superAdmin.listRestaurants") {
+        return c.json(await sql(
+          `SELECT r.id, r.name, r.address, r.phone, r.latitude, r.longitude,
+                  r.is_active, r.created_at, r.owner_id,
+                  u.full_name AS owner_name, u.email AS owner_email,
+                  COALESCE(ua.actions_30_days, 0)::int AS actions_30_days,
+                  ua.last_active_at
+           FROM restaurants r
+           LEFT JOIN users u ON u.id = r.owner_id
+           LEFT JOIN LATERAL (
+             SELECT SUM(action_count) AS actions_30_days, MAX(last_active_at) AS last_active_at
+               FROM saas_restaurant_usage_daily
+               WHERE restaurant_id = r.id
+                 AND activity_date >= CURRENT_DATE - INTERVAL '29 days'
+           ) ua ON true
+           WHERE r.deleted_at IS NULL
+           ORDER BY r.created_at DESC`,
+        ));
+      }
+
+      if (actionRef === "superAdmin.listAudit") {
+        return c.json(await sql(
+          `SELECT a.id, a.action, a.target_type, a.target_id, a.details, a.created_at,
+                  u.full_name AS admin_name, u.email AS admin_email
+           FROM saas_admin_audit_log a
+           JOIN users u ON u.id = a.admin_user_id
+           ORDER BY a.created_at DESC LIMIT 100`,
+        ));
+      }
+
+      if (actionRef === "superAdmin.updateAccountStatus") {
+        const body = await c.req.json<{ userId?: string; active?: boolean; reason?: string }>();
+        if (!body.userId || typeof body.active !== "boolean" || !body.reason?.trim()) {
+          return c.json({ error: "Compte, statut et motif sont requis." }, 400);
+        }
+        if (body.userId === payload.sub) {
+          return c.json({ error: "Vous ne pouvez pas désactiver votre propre compte." }, 400);
+        }
+        if (await isAllowlistedAdmin(body.userId)) {
+          return c.json({ error: "Un compte super-admin ne peut pas être modifié ici." }, 400);
+        }
+        const updated = await sql<{ id: string }[]>(
+          `UPDATE users SET is_active = $1
+           WHERE id = $2::uuid AND (
+             global_role = 'owner' OR EXISTS (
+               SELECT 1 FROM restaurants r WHERE r.owner_id = users.id AND r.deleted_at IS NULL
+             )
+           ) RETURNING id`,
+          [body.active, body.userId],
+        );
+        if (!updated.length) return c.json({ error: "Propriétaire introuvable." }, 404);
+        await audit(body.active ? "ACCOUNT_ACTIVATED" : "ACCOUNT_SUSPENDED", "user", body.userId, { reason: body.reason.trim() });
+        return c.json({ ok: true });
+      }
+
+      if (actionRef === "superAdmin.updateRestaurantStatus") {
+        const body = await c.req.json<{ restaurantId?: string; active?: boolean; reason?: string }>();
+        if (!body.restaurantId || typeof body.active !== "boolean" || !body.reason?.trim()) {
+          return c.json({ error: "Restaurant, statut et motif sont requis." }, 400);
+        }
+        const updated = await sql<{ id: string }[]>(
+          `UPDATE restaurants SET is_active = $1 WHERE id = $2::uuid AND deleted_at IS NULL RETURNING id`,
+          [body.active, body.restaurantId],
+        );
+        if (!updated.length) return c.json({ error: "Restaurant introuvable." }, 404);
+        await audit(body.active ? "RESTAURANT_ACTIVATED" : "RESTAURANT_SUSPENDED", "restaurant", body.restaurantId, { reason: body.reason.trim() });
+        return c.json({ ok: true });
+      }
+
+      if (actionRef === "superAdmin.updateSubscription") {
+        const body = await c.req.json<{
+          ownerId?: string;
+          planId?: string;
+          status?: "trial" | "active" | "expired" | "cancelled";
+          trialEndsAt?: string | null;
+          reason?: string;
+        }>();
+        const allowedStatuses = new Set(["trial", "active", "expired", "cancelled"]);
+        if (!body.ownerId || !body.planId || !body.status || !allowedStatuses.has(body.status) || !body.reason?.trim()) {
+          return c.json({ error: "Propriétaire, plan, statut et motif sont requis." }, 400);
+        }
+        const plan = await sql<{ id: string }[]>(`SELECT id FROM subscription_plans WHERE id = $1::uuid`, [body.planId]);
+        const owner = await sql<{ id: string }[]>(`SELECT id FROM users WHERE id = $1::uuid`, [body.ownerId]);
+        if (!plan.length || !owner.length) return c.json({ error: "Propriétaire ou plan introuvable." }, 404);
+        const trialEndsAt = body.trialEndsAt ? new Date(body.trialEndsAt) : null;
+        if (body.trialEndsAt && Number.isNaN(trialEndsAt?.getTime())) {
+          return c.json({ error: "La date d’expiration est invalide." }, 400);
+        }
+        const current = await sql<{ id: string }[]>(
+          `SELECT id FROM subscriptions WHERE owner_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
+          [body.ownerId],
+        );
+        if (current[0]) {
+          await sql(
+            `UPDATE subscriptions SET plan_id = $1::uuid, status = $2, trial_ends_at = $3
+             WHERE id = $4::uuid`,
+            [body.planId, body.status, trialEndsAt, current[0].id],
+          );
+        } else {
+          await sql(
+            `INSERT INTO subscriptions (owner_id, plan_id, status, trial_ends_at)
+             VALUES ($1::uuid, $2::uuid, $3, $4)`,
+            [body.ownerId, body.planId, body.status, trialEndsAt],
+          );
+        }
+        await audit("SUBSCRIPTION_UPDATED", "user", body.ownerId, {
+          planId: body.planId,
+          status: body.status,
+          trialEndsAt: trialEndsAt?.toISOString() ?? null,
+          reason: body.reason.trim(),
+        });
+        return c.json({ ok: true });
+      }
+
+      if (actionRef === "superAdmin.updateEntitlements") {
+        const body = await c.req.json<{
+          ownerId?: string;
+          maxRestaurants?: number | null;
+          maxTablesPerRestaurant?: number | null;
+          expiresAt?: string | null;
+          reason?: string;
+        }>();
+        const isValidLimit = (value: number | null | undefined) =>
+          value == null || (Number.isInteger(value) && value >= -1 && value <= 10000);
+        if (
+          !body.ownerId ||
+          !body.reason?.trim() ||
+          !isValidLimit(body.maxRestaurants) ||
+          !isValidLimit(body.maxTablesPerRestaurant)
+        ) {
+          return c.json({ error: "Propriétaire, limites valides et motif sont requis." }, 400);
+        }
+        const expiry = body.expiresAt ? new Date(body.expiresAt) : null;
+        if (body.expiresAt && Number.isNaN(expiry?.getTime())) {
+          return c.json({ error: "La date d’expiration est invalide." }, 400);
+        }
+        const owner = await sql<{ id: string }[]>(`SELECT id FROM users WHERE id = $1::uuid`, [body.ownerId]);
+        if (!owner.length) return c.json({ error: "Propriétaire introuvable." }, 404);
+        await sql(
+          `INSERT INTO saas_subscription_overrides
+             (owner_id, max_restaurants, max_tables_per_restaurant, expires_at, reason, updated_by)
+           VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid)
+           ON CONFLICT (owner_id) DO UPDATE SET
+             max_restaurants = EXCLUDED.max_restaurants,
+             max_tables_per_restaurant = EXCLUDED.max_tables_per_restaurant,
+             expires_at = EXCLUDED.expires_at,
+             reason = EXCLUDED.reason,
+             updated_by = EXCLUDED.updated_by,
+             updated_at = NOW()`,
+          [
+            body.ownerId,
+            body.maxRestaurants ?? null,
+            body.maxTablesPerRestaurant ?? null,
+            expiry,
+            body.reason.trim(),
+            payload.sub,
+          ],
+        );
+        await audit("ENTITLEMENTS_UPDATED", "user", body.ownerId, {
+          maxRestaurants: body.maxRestaurants ?? null,
+          maxTablesPerRestaurant: body.maxTablesPerRestaurant ?? null,
+          expiresAt: expiry?.toISOString() ?? null,
+          reason: body.reason.trim(),
+        });
+        return c.json({ ok: true });
+      }
+
+      if (actionRef === "superAdmin.assignRestaurantOwner") {
+        const body = await c.req.json<{ restaurantId?: string; ownerId?: string; reason?: string }>();
+        if (!body.restaurantId || !body.ownerId || !body.reason?.trim()) {
+          return c.json({ error: "Restaurant, propriétaire et motif sont requis." }, 400);
+        }
+        const owner = await sql<{ id: string }[]>(
+          `SELECT id FROM users WHERE id = $1::uuid AND global_role = 'owner' AND is_active = true`,
+          [body.ownerId],
+        );
+        if (!owner.length) return c.json({ error: "Propriétaire actif introuvable." }, 404);
+        const updated = await sql<{ id: string }[]>(
+          `UPDATE restaurants SET owner_id = $1::uuid
+           WHERE id = $2::uuid AND deleted_at IS NULL RETURNING id`,
+          [body.ownerId, body.restaurantId],
+        );
+        if (!updated.length) return c.json({ error: "Restaurant introuvable." }, 404);
+        await audit("RESTAURANT_OWNER_CHANGED", "restaurant", body.restaurantId, {
+          ownerId: body.ownerId,
+          reason: body.reason.trim(),
+        });
+        return c.json({ ok: true });
+      }
+
+      if (actionRef === "superAdmin.createOwner") {
+        const body = await c.req.json<{
+          fullName?: string;
+          email?: string;
+          restaurantName?: string;
+          city?: string;
+          address?: string;
+          phone?: string;
+          latitude?: number;
+          longitude?: number;
+        }>();
+        const fullName = body.fullName?.trim();
+        const email = body.email?.trim().toLowerCase();
+        if (!fullName || fullName.length < 2 || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return c.json({ error: "Nom complet et adresse email valide requis." }, 400);
+        }
+        if (superAdminEmails.has(email)) {
+          return c.json({ error: "Cette adresse est réservée au compte super-admin." }, 400);
+        }
+        const existing = await sql<{ id: string }[]>(`SELECT id FROM users WHERE email = $1 LIMIT 1`, [email]);
+        if (existing.length) return c.json({ error: "Un compte existe déjà avec cet email." }, 409);
+        const initialPassword = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+        const passwordHash = await hashPassword(initialPassword);
+        const userRows = await sql<{ id: string }[]>(
+          `INSERT INTO users (full_name, email, password_hash, global_role, is_active, created_by_admin)
+           VALUES ($1, $2, $3, 'owner', true, true) RETURNING id`,
+          [fullName, email, passwordHash],
+        );
+        const ownerId = userRows[0].id;
+        let restaurantId: string | null = null;
+        if (body.restaurantName?.trim()) {
+          const formattedAddress = body.city?.trim()
+            ? `${body.address?.trim() || ""} — ${body.city.trim()}`.replace(/^ — /, "")
+            : body.address?.trim() || null;
+          const restaurantRows = await sql<{ id: string }[]>(
+            `INSERT INTO restaurants (owner_id, name, address, phone, latitude, longitude)
+             VALUES ($1::uuid, $2, $3, $4, $5, $6) RETURNING id`,
+            [
+              ownerId,
+              body.restaurantName.trim(),
+              formattedAddress,
+              body.phone?.trim() || null,
+              body.latitude ?? null,
+              body.longitude ?? null,
+            ],
+          );
+          restaurantId = restaurantRows[0].id;
+        }
+        await audit("OWNER_CREATED", "user", ownerId, { email, restaurantId });
+        return c.json({ ok: true, ownerId, restaurantId, mustResetPassword: true });
+      }
+
+      return c.json({ error: "Action super-admin inconnue." }, 404);
+    }
 
     /* ── staff.whoAmI ── */
     if (actionRef === "staff.whoAmI") {
@@ -547,6 +1067,31 @@ export function createApp(env: Env) {
       if (!userRows[0] || userRows[0].global_role !== "owner") {
         return c.json({ error: "Seul le propriétaire a le droit de créer un restaurant." }, 403);
       }
+      const currentRestaurantCount = await sql<{ count: number }[]>(
+        `SELECT COUNT(*)::int AS count FROM restaurants
+         WHERE owner_id = $1::uuid AND deleted_at IS NULL`,
+        [payload.sub],
+      );
+      const restaurantLimit = await sql<{ max_restaurants: number | null }[]>(
+        `SELECT CASE
+           WHEN o.owner_id IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
+             AND o.max_restaurants IS NOT NULL THEN o.max_restaurants
+           ELSE p.max_restaurants
+         END AS max_restaurants
+         FROM subscriptions s
+         JOIN subscription_plans p ON p.id = s.plan_id
+         LEFT JOIN saas_subscription_overrides o ON o.owner_id = s.owner_id
+         WHERE s.owner_id = $1::uuid
+         ORDER BY s.created_at DESC LIMIT 1`,
+        [payload.sub],
+      );
+      const maxRestaurants = restaurantLimit[0]?.max_restaurants ?? 1;
+      if (maxRestaurants >= 0 && currentRestaurantCount[0].count >= maxRestaurants) {
+        return c.json(
+          { error: `La limite de votre abonnement est de ${maxRestaurants} restaurant(s).` },
+          403,
+        );
+      }
       const body = await c.req.json<{ name?: string; city?: string; address?: string; phone?: string; description?: string; logoUrl?: string; latitude?: number; longitude?: number; landmark?: string }>();
       if (!body.name?.trim()) return c.json({ error: "Le nom du restaurant est requis" }, 400);
       const formattedAddress = body.city
@@ -577,7 +1122,7 @@ export function createApp(env: Env) {
          FROM restaurants r
          WHERE (r.owner_id = $1::uuid OR r.id IN (
            SELECT restaurant_id FROM restaurant_staff WHERE user_id = $1::uuid AND deleted_at IS NULL
-         )) AND r.deleted_at IS NULL
+         )) AND r.deleted_at IS NULL AND r.is_active = true
          ORDER BY r.created_at DESC`,
         [payload.sub]
       );
@@ -859,6 +1404,15 @@ export function createApp(env: Env) {
     if (actionRef === "tables.create") {
       const body = await c.req.json<{ restaurantId?: string; tableNumber?: string; capacity?: number }>();
       if (!body.restaurantId || !body.tableNumber?.trim()) return c.json({ error: "Numéro de table requis" }, 400);
+      const usage = await sql<{ count: number }[]>(
+        `SELECT COUNT(*)::int AS count FROM restaurant_tables
+         WHERE restaurant_id = $1::uuid AND deleted_at IS NULL`,
+        [body.restaurantId],
+      );
+      const maxTables = await getMaxTablesForRestaurant(body.restaurantId);
+      if (maxTables >= 0 && usage[0].count >= maxTables) {
+        return c.json({ error: `La limite de votre abonnement est de ${maxTables} table(s) par restaurant.` }, 403);
+      }
       const result = await sql(`INSERT INTO restaurant_tables (restaurant_id, table_number, capacity) VALUES ($1::uuid, $2, $3) RETURNING id, table_number, qr_code_token, capacity, status`, [body.restaurantId, body.tableNumber.trim(), body.capacity || 4]);
       return c.json(result[0]);
     }
@@ -874,7 +1428,9 @@ export function createApp(env: Env) {
       const body = await c.req.json<{ restaurantId?: string }>();
       if (!body.restaurantId) return c.json({ count: 0, max: -1, canAdd: true });
       const countRes = await sql<{ count: number }[]>(`SELECT COUNT(*)::int as count FROM restaurant_tables WHERE restaurant_id = $1::uuid AND deleted_at IS NULL`, [body.restaurantId]);
-      return c.json({ count: countRes[0]?.count || 0, max: -1, canAdd: true });
+      const count = countRes[0]?.count || 0;
+      const max = await getMaxTablesForRestaurant(body.restaurantId);
+      return c.json({ count, max, canAdd: max < 0 || count < max });
     }
     if (actionRef === "tables.resolveByToken") {
       const body = await c.req.json<{ token?: string }>();
@@ -890,7 +1446,8 @@ export function createApp(env: Env) {
                 r.om_active as "omActive", r.om_number as "omNumber", r.om_name as "omName",
                 r.cash_active as "cashActive", r.payment_instructions as "paymentInstructions"
          FROM restaurant_tables t JOIN restaurants r ON t.restaurant_id = r.id
-         WHERE t.qr_code_token = $1::uuid AND t.deleted_at IS NULL AND r.deleted_at IS NULL`,
+         WHERE t.qr_code_token = $1::uuid AND t.deleted_at IS NULL
+           AND r.deleted_at IS NULL AND r.is_active = true`,
         [body.token]
       );
       return c.json(rows[0] || null);
@@ -1150,7 +1707,18 @@ export function createApp(env: Env) {
     if (actionRef === "plans.effective") {
       const payload = await getAuth();
       if (payload) {
-        const result = await sql(`SELECT p.code, p.name, p.max_restaurants, p.max_tables_per_restaurant, s.status, s.trial_ends_at FROM subscriptions s JOIN subscription_plans p ON s.plan_id = p.id WHERE s.owner_id = $1::uuid ORDER BY s.created_at DESC LIMIT 1`, [payload.sub]);
+        const result = await sql(`SELECT p.code, p.name,
+          CASE WHEN o.owner_id IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
+                    AND o.max_restaurants IS NOT NULL
+               THEN o.max_restaurants ELSE p.max_restaurants END AS max_restaurants,
+          CASE WHEN o.owner_id IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
+                    AND o.max_tables_per_restaurant IS NOT NULL
+               THEN o.max_tables_per_restaurant ELSE p.max_tables_per_restaurant END AS max_tables_per_restaurant,
+          s.status, s.trial_ends_at
+          FROM subscriptions s
+          JOIN subscription_plans p ON s.plan_id = p.id
+          LEFT JOIN saas_subscription_overrides o ON o.owner_id = s.owner_id
+          WHERE s.owner_id = $1::uuid ORDER BY s.created_at DESC LIMIT 1`, [payload.sub]);
         if (result.length > 0) {
           const sub = result[0] as { code: string; name: string; max_restaurants: number | null; max_tables_per_restaurant: number | null; status: string; trial_ends_at: string | null };
           const now = new Date();

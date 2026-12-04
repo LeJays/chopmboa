@@ -29,6 +29,7 @@ const env: Env = {
   RESEND_API_KEY: process.env.RESEND_API_KEY,
   EMAIL_FROM: process.env.EMAIL_FROM,
   APP_URL: process.env.APP_URL,
+  SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
 };
 
 // Configure web-push VAPID

@@ -69,9 +69,9 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
 
   const goToRoleHome = useCallback(
     async (explicitReturnTo: string | null) => {
-      navigate(explicitReturnTo ?? redirect);
+      navigate(explicitReturnTo ?? (user?.isSuperAdmin ? "/admin" : redirect));
     },
-    [navigate, redirect],
+    [navigate, redirect, user?.isSuperAdmin],
   );
 
   const validate = (): string | null => {
@@ -121,7 +121,12 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
         flow: mode === "signup" ? "signUp" : "signIn",
       });
       setPassword(""); setConfirmPassword("");
-      await goToRoleHome(searchParams.get("returnTo"));
+      const { user: signedInUser } = await apiClient.me();
+      if (signedInUser?.isSuperAdmin) {
+        navigate(searchParams.get("returnTo") ?? "/admin");
+      } else {
+        await goToRoleHome(searchParams.get("returnTo"));
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(passwordErrorMessage(msg, mode));

@@ -39,6 +39,20 @@ to the Vite SPA. Configure `DATABASE_URL` and `JWT_SECRET` as Vercel
 environment variables. Set `RESEND_API_KEY`, `EMAIL_FROM`, and `APP_URL` as
 well to enable password reset emails.
 
+## Super-admin
+
+Set `SUPER_ADMIN_EMAILS` to a comma-separated allowlist of existing account
+emails (for example, your own account email) in the server environment. Only
+those active accounts can use `/admin`; authorization is checked by the API,
+and their account is blocked from restaurant operational actions.
+
+Before deploying the super-admin features to Cloudflare, apply
+[`server/super-admin-migration.sql`](./server/super-admin-migration.sql) to
+Neon. The Node and Vercel servers also create the additive tables at startup.
+The admin area manages owner accounts, restaurant metadata and GPS locations,
+subscriptions, per-owner restaurant/table limits, aggregated daily API usage,
+and an audit trail. It does not expose order, menu, customer, or sales details.
+
 ## Neon connection resilience
 
 The API retries transient network failures twice, with a short backoff, for

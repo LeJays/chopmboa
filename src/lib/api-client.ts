@@ -3,6 +3,7 @@ export interface SessionUser {
   name: string;
   email: string | null;
   role: string;
+  isSuperAdmin?: boolean;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
