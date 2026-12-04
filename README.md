@@ -33,11 +33,11 @@ against the Neon database once.
 
 ## Vercel deployment
 
-The Vercel function in [`api/[...path].ts`](./api/[...path].ts) serves the Hono
-API under `/api/*`; `vercel.json` sends client-side routes to the Vite SPA
-without intercepting API requests. Configure `DATABASE_URL` and `JWT_SECRET`
-as Vercel environment variables. Set `RESEND_API_KEY`, `EMAIL_FROM`, and
-`APP_URL` as well to enable password reset emails.
+The Vercel function in [`api/index.ts`](./api/index.ts) serves the Hono API;
+`vercel.json` routes `/api/*` requests through it and sends client-side routes
+to the Vite SPA. Configure `DATABASE_URL` and `JWT_SECRET` as Vercel
+environment variables. Set `RESEND_API_KEY`, `EMAIL_FROM`, and `APP_URL` as
+well to enable password reset emails.
 
 ## Neon connection resilience
 
