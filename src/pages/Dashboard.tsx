@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
-  BarChart3, Check, ChefHat, ClipboardList, Loader2, Pencil, Plus,
+  BarChart3, Check, ChefHat, ClipboardList, Loader2, Pencil, Plus, Printer,
   QrCode, Settings, Sparkles, Store, TrendingUp, UtensilsCrossed,
   Wallet, Zap, CreditCard, ShoppingBag, Star, Mail, Phone,
   ChevronDown, LogOut,
@@ -32,6 +32,111 @@ const ROLE_LABELS: Record<string, string> = {
   manager: "Gérant", kitchen: "Cuisine", cashier: "Caisse",
   delivery: "Livreur", waiter: "Serveur",
 };
+
+function escapeHtml(value: string) {
+  return value.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character]!);
+}
+
+function printTablePoster({
+  restaurant,
+  table,
+  qrDataUrl,
+  fallbackLogo,
+}: {
+  restaurant: UIRestaurant;
+  table: UITable;
+  qrDataUrl: string;
+  fallbackLogo: string;
+}) {
+  const printWindow = window.open("", "_blank");
+  if (!printWindow) {
+    toast.error("Autorisez les fenêtres pop-up pour imprimer l’affiche.");
+    return;
+  }
+  printWindow.opener = null;
+
+  const restaurantLogo = restaurant.logoUrl || fallbackLogo;
+  const details = [restaurant.address, restaurant.city, restaurant.phone]
+    .filter((value): value is string => Boolean(value?.trim()));
+  const description = restaurant.description?.trim();
+
+  printWindow.document.open();
+  printWindow.document.write(`<!doctype html>
+    <html lang="fr">
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Menu QR — ${escapeHtml(restaurant.name)} — Table ${escapeHtml(table.tableNumber)}</title>
+        <style>
+          @page { size: A5 portrait; margin: 0; }
+          * { box-sizing: border-box; }
+          html, body { width: 148mm; height: 210mm; margin: 0; }
+          body {
+            display: grid;
+            place-items: center;
+            padding: 10mm;
+            color: #17211d;
+            background: #f4f3ee;
+            font-family: Arial, Helvetica, sans-serif;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+          }
+          .poster {
+            display: flex;
+            width: 100%;
+            height: 100%;
+            flex-direction: column;
+            align-items: center;
+            padding: 10mm 8mm;
+            border: 0.5mm solid #e4e6df;
+            border-radius: 5mm;
+            background: #fff;
+            text-align: center;
+          }
+          .logo { width: 22mm; height: 22mm; object-fit: cover; border-radius: 6mm; }
+          h1 { margin: 5mm 0 0; font-size: 23pt; line-height: 1.1; }
+          .description { max-width: 100%; margin: 3mm 0 0; color: #66716b; font-size: 10pt; line-height: 1.4; }
+          .details { margin: 3mm 0 0; color: #66716b; font-size: 9pt; line-height: 1.5; }
+          .table { margin: 7mm 0 4mm; color: #8a4b31; font-size: 11pt; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; }
+          .qr { display: block; width: 82mm; height: 82mm; padding: 3mm; border: 0.4mm solid #e7e8e4; border-radius: 4mm; }
+          .callout { margin: 6mm 0 0; font-size: 17pt; font-weight: 700; line-height: 1.2; }
+          .hint { margin: 2mm 0 0; color: #66716b; font-size: 10pt; }
+          .footer { margin-top: auto; padding-top: 5mm; color: #8b948e; font-size: 8pt; letter-spacing: 0.08em; }
+          @media screen {
+            body { margin: 12px auto; box-shadow: 0 8px 40px #17211d22; }
+          }
+        </style>
+      </head>
+      <body>
+        <main class="poster">
+          <img class="logo" src="${escapeHtml(restaurantLogo)}" alt="">
+          <h1>${escapeHtml(restaurant.name)}</h1>
+          ${description ? `<p class="description">${escapeHtml(description)}</p>` : ""}
+          ${details.length ? `<p class="details">${details.map(escapeHtml).join(" · ")}</p>` : ""}
+          <p class="table">Table ${escapeHtml(table.tableNumber)}</p>
+          <img class="qr" src="${escapeHtml(qrDataUrl)}" alt="QR code pour ouvrir le menu">
+          <p class="callout">Scannez pour découvrir<br>notre menu</p>
+          <p class="hint">Commandez directement depuis votre téléphone.</p>
+          <p class="footer">MERCI DE VOTRE VISITE</p>
+        </main>
+        <script>
+          window.addEventListener("load", () => {
+            const images = Array.from(document.images);
+            Promise.all(images.map((image) => image.decode().catch(() => undefined)))
+              .then(() => { window.focus(); window.print(); });
+          });
+          window.addEventListener("afterprint", () => window.close());
+        </script>
+      </body>
+    </html>`);
+  printWindow.document.close();
+}
 
 type PlanInfo = {
   planCode: "free" | "pro" | "business";
@@ -168,7 +273,16 @@ export default function Dashboard() {
   const openQr = (t: UITable) => {
     const url = `${window.location.origin}/t/${t.qrCodeToken}`;
     setQrMenuUrl(url);
-    QRCode.toDataURL(url, { width: 320, margin: 2, color: { dark: "#0B0B0C", light: "#FFFFFF" } }).then(setQrDataUrl).catch(() => setQrDataUrl(null));
+    setQrDataUrl(null);
+    QRCode.toDataURL(url, {
+      width: 900,
+      margin: 2,
+      errorCorrectionLevel: "H",
+      color: { dark: "#17211D", light: "#FFFFFF" },
+    }).then(setQrDataUrl).catch(() => {
+      setQrDataUrl(null);
+      toast.error("Impossible de générer le QR code de cette table.");
+    });
     setQrTable(t);
   };
   const handleSignOut = async () => { await signOut(); navigate("/auth?mode=signin"); };
@@ -902,19 +1016,71 @@ export default function Dashboard() {
 
       {/* QR Dialog */}
       <Dialog open={!!qrTable} onOpenChange={(o) => !o && setQrTable(null)}>
-        <DialogContent className="max-w-xs text-center">
+        <DialogContent className="max-h-[92vh] max-w-sm overflow-y-auto text-center">
           <DialogHeader>
-            <DialogTitle>QR Code — Table {qrTable?.tableNumber}</DialogTitle>
-            <DialogDescription>Collez sur la table : vos clients scannent et commandent.</DialogDescription>
+            <DialogTitle>Affiche de table</DialogTitle>
+            <DialogDescription>
+              Une affiche personnalisée à imprimer et à placer sur votre table.
+            </DialogDescription>
           </DialogHeader>
-          {qrDataUrl
-            ? <img src={qrDataUrl} alt="QR" className="mx-auto size-56 rounded-lg border border-border" />
-            : <Skeleton className="mx-auto size-56" />}
-          <p className="break-all text-[10px] text-muted-foreground">{qrMenuUrl}</p>
-          <DialogFooter className="justify-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => window.open(qrMenuUrl, "_blank")}>Aperçu</Button>
-            <Button size="sm" disabled={!qrDataUrl} onClick={() => { if (!qrDataUrl) return; const a = document.createElement("a"); a.href = qrDataUrl; a.download = `qr-table-${qrTable?.tableNumber}.png`; a.click(); }}>
-              Télécharger
+          <div className="mx-auto w-full max-w-[280px] rounded-xl border border-border bg-[#f4f3ee] p-3">
+            <div className="flex min-h-[390px] flex-col items-center rounded-lg border border-[#e4e6df] bg-white px-4 py-5 text-[#17211d] shadow-sm">
+              <img
+                src={activeRestaurant.logoUrl || logo}
+                alt=""
+                className="size-12 rounded-xl object-cover"
+              />
+              <h3 className="mt-3 max-w-full truncate text-lg font-bold">
+                {activeRestaurant.name}
+              </h3>
+              {activeRestaurant.description && (
+                <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#66716b]">
+                  {activeRestaurant.description}
+                </p>
+              )}
+              {(activeRestaurant.address || activeRestaurant.city || activeRestaurant.phone) && (
+                <p className="mt-2 text-[10px] leading-relaxed text-[#66716b]">
+                  {[activeRestaurant.address, activeRestaurant.city, activeRestaurant.phone]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              )}
+              <p className="mb-2 mt-4 text-[10px] font-semibold uppercase tracking-[0.18em] text-[#8a4b31]">
+                Table {qrTable?.tableNumber}
+              </p>
+              {qrDataUrl
+                ? <img src={qrDataUrl} alt={`QR code de la table ${qrTable?.tableNumber}`} className="size-44 rounded-lg border border-[#e7e8e4] p-1" />
+                : <Skeleton className="size-44 rounded-lg" />}
+              <p className="mt-3 text-sm font-bold">Scannez pour découvrir notre menu</p>
+              <p className="mt-1 text-[10px] text-[#66716b]">Commandez depuis votre téléphone.</p>
+              <p className="mt-auto pt-3 text-[8px] font-medium tracking-[0.12em] text-[#8b948e]">
+                MERCI DE VOTRE VISITE
+              </p>
+            </div>
+          </div>
+          <DialogFooter className="justify-center gap-2 sm:justify-center">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => window.open(qrMenuUrl, "_blank", "noopener,noreferrer")}
+            >
+              Aperçu du menu
+            </Button>
+            <Button
+              size="sm"
+              disabled={!qrDataUrl || !qrTable}
+              onClick={() => {
+                if (!qrDataUrl || !qrTable) return;
+                printTablePoster({
+                  restaurant: activeRestaurant,
+                  table: qrTable,
+                  qrDataUrl,
+                  fallbackLogo: logo,
+                });
+              }}
+            >
+              <Printer className="size-3.5" />
+              Imprimer l’affiche
             </Button>
           </DialogFooter>
         </DialogContent>
