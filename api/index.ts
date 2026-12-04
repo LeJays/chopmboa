@@ -37,6 +37,7 @@ export default async function vercelHandler(
         EMAIL_FROM: process.env.EMAIL_FROM,
         APP_URL: process.env.APP_URL,
         SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
+        SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
       };
       const instance = createApp(env);
       app = instance.app;

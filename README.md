@@ -41,10 +41,23 @@ well to enable password reset emails.
 
 ## Super-admin
 
-Set `SUPER_ADMIN_EMAILS` to a comma-separated allowlist of existing account
-emails (for example, your own account email) in the server environment. Only
-those active accounts can use `/admin`; authorization is checked by the API,
-and their account is blocked from restaurant operational actions.
+Set `SUPER_ADMIN_EMAILS` to the comma-separated allowlist of super-admin email
+addresses in the server environment. For first-time setup, also set
+`SUPER_ADMIN_SETUP_TOKEN` to a random secret of at least 32 characters. Generate
+one locally with:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+After deploying those variables, open `/admin` and create the account using an
+allowlisted email, the setup token, and a unique password of at least 12
+characters. Bootstrap is one-time and serialized by the database. Once the
+account is created, remove `SUPER_ADMIN_SETUP_TOKEN` from the server environment
+and redeploy; keep `SUPER_ADMIN_EMAILS` configured. Only active allowlisted
+accounts can use `/admin`; authorization is checked by the API, and their
+accounts are blocked from restaurant operational actions. The regular signup
+endpoint cannot register an allowlisted super-admin email.
 
 Before deploying the super-admin features to Cloudflare, apply
 [`server/super-admin-migration.sql`](./server/super-admin-migration.sql) to

@@ -1,6 +1,7 @@
 import { useAuth } from "@/hooks/use-auth";
 import { useAction, api } from "@/lib/neon-actions";
 import { usePollAction } from "@/hooks/use-poll";
+import { apiClient, type SessionUser } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -119,7 +120,254 @@ function askReason(action: string) {
 }
 
 export default function SuperAdminPage() {
-  const { user, signOut } = useAuth();
+  const { user, isLoading: authLoading, signOut } = useAuth();
+  const [setupStatus, setSetupStatus] = useState<{
+    configured: boolean;
+    available: boolean;
+    completed: boolean;
+  } | null>(null);
+  const [setupLoading, setSetupLoading] = useState(true);
+  const [setupError, setSetupError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void apiClient.superAdminSetupStatus()
+      .then((status) => {
+        if (active) setSetupStatus(status);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setSetupError(error instanceof Error ? error.message : "Impossible de vérifier l’initialisation.");
+        }
+      })
+      .finally(() => {
+        if (active) setSetupLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (authLoading || setupLoading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-background">
+        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+      </main>
+    );
+  }
+
+  if (user) {
+    return <SuperAdminDashboard user={user} signOut={signOut} />;
+  }
+
+  if (setupError) {
+    return (
+      <AdminSetupNotice
+        title="Impossible de vérifier l’initialisation"
+        message={setupError}
+        action={<Button variant="outline" onClick={() => window.location.reload()}>Réessayer</Button>}
+      />
+    );
+  }
+
+  if (!setupStatus?.configured) {
+    return (
+      <AdminSetupNotice
+        title="Configuration requise"
+        message="Définissez SUPER_ADMIN_EMAILS avec votre adresse et SUPER_ADMIN_SETUP_TOKEN avec un code secret d’au moins 32 caractères dans les variables d’environnement du serveur, puis redéployez."
+      />
+    );
+  }
+
+  if (setupStatus.available) {
+    return <SuperAdminBootstrapForm />;
+  }
+
+  if (setupStatus.completed) {
+    return (
+      <AdminSetupNotice
+        title="Le compte super-admin existe déjà"
+        message="Connectez-vous avec le compte super-admin existant pour ouvrir le tableau de bord."
+        action={
+          <Button asChild>
+            <Link to="/auth?mode=signin&returnTo=%2Fadmin">Se connecter</Link>
+          </Button>
+        }
+      />
+    );
+  }
+
+  return (
+    <AdminSetupNotice
+      title="Initialisation non disponible"
+      message="SUPER_ADMIN_SETUP_TOKEN doit être défini avec un code secret d’au moins 32 caractères. Après l’initialisation du compte, vous pourrez supprimer cette variable."
+    />
+  );
+}
+
+function AdminSetupNotice({
+  title,
+  message,
+  action,
+}: {
+  title: string;
+  message: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-background p-6">
+      <Card className="w-full max-w-lg">
+        <CardHeader>
+          <ShieldCheck className="size-8 text-primary" />
+          <CardTitle>{title}</CardTitle>
+          <CardDescription>{message}</CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap gap-2">
+          {action}
+          <Button asChild variant="outline"><Link to="/"><ArrowLeft /> Retour à l’accueil</Link></Button>
+        </CardContent>
+      </Card>
+    </main>
+  );
+}
+
+function SuperAdminBootstrapForm() {
+  const [fullName, setFullName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [setupToken, setSetupToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError(null);
+    if (password !== confirmPassword) {
+      setError("Les deux mots de passe ne correspondent pas.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await apiClient.bootstrapSuperAdmin({
+        fullName: fullName.trim(),
+        email: email.trim(),
+        password,
+        setupToken,
+      });
+      window.location.assign("/admin");
+    } catch (submitError) {
+      setError(
+        submitError instanceof Error
+          ? submitError.message
+          : "La création du compte super-admin a échoué.",
+      );
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-background p-6">
+      <Card className="w-full max-w-md">
+        <CardHeader>
+          <div className="flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
+            <ShieldCheck className="size-5" />
+          </div>
+          <CardTitle>Créer le compte super-admin</CardTitle>
+          <CardDescription>
+            Première configuration de ChopMboa. Utilisez l’adresse autorisée dans
+            SUPER_ADMIN_EMAILS et choisissez un mot de passe unique d’au moins 12 caractères.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-full-name">Nom complet</Label>
+              <Input
+                id="admin-full-name"
+                autoComplete="name"
+                value={fullName}
+                onChange={(event) => setFullName(event.target.value)}
+                minLength={2}
+                required
+                disabled={submitting}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-email">Adresse e-mail autorisée</Label>
+              <Input
+                id="admin-email"
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                required
+                disabled={submitting}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-password">Mot de passe</Label>
+              <Input
+                id="admin-password"
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                minLength={12}
+                required
+                disabled={submitting}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-password-confirm">Confirmer le mot de passe</Label>
+              <Input
+                id="admin-password-confirm"
+                type="password"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(event) => setConfirmPassword(event.target.value)}
+                minLength={12}
+                required
+                disabled={submitting}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-setup-token">Code privé d’initialisation</Label>
+              <Input
+                id="admin-setup-token"
+                type="password"
+                autoComplete="off"
+                value={setupToken}
+                onChange={(event) => setSetupToken(event.target.value)}
+                minLength={32}
+                required
+                disabled={submitting}
+              />
+            </div>
+            {error && (
+              <p role="alert" className="rounded-md bg-destructive/8 px-3 py-2 text-sm text-destructive">
+                {error}
+              </p>
+            )}
+            <Button className="w-full" type="submit" disabled={submitting}>
+              {submitting && <Loader2 className="size-4 animate-spin" />}
+              Créer mon compte et ouvrir l’administration
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+    </main>
+  );
+}
+
+function SuperAdminDashboard({
+  user,
+  signOut,
+}: {
+  user: SessionUser | null;
+  signOut: () => Promise<void>;
+}) {
   const [createOpen, setCreateOpen] = useState(false);
   const [overrideAccount, setOverrideAccount] = useState<AdminAccount | null>(null);
   const [busy, setBusy] = useState(false);

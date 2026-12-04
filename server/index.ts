@@ -29,6 +29,7 @@ export interface Env {
   EMAIL_FROM?: string;
   APP_URL?: string;
   SUPER_ADMIN_EMAILS?: string;
+  SUPER_ADMIN_SETUP_TOKEN?: string;
 }
 
 /* ======================================================================
@@ -47,6 +48,7 @@ export function createApp(env: Env) {
       .map((email) => email.trim().toLowerCase())
       .filter(Boolean),
   );
+  const superAdminSetupToken = env.SUPER_ADMIN_SETUP_TOKEN?.trim() ?? "";
 
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   if (!jwtSecret) throw new Error("JWT_SECRET is required");
@@ -143,6 +145,18 @@ export function createApp(env: Env) {
     let diff = 0;
     for (let i = 0; i < derivedHex.length; i++) {
       diff |= derivedHex.charCodeAt(i) ^ storedHash.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
+  function secureStringEqual(left: string, right: string): boolean {
+    const encoder = new TextEncoder();
+    const leftBytes = encoder.encode(left);
+    const rightBytes = encoder.encode(right);
+    let diff = leftBytes.length ^ rightBytes.length;
+    const maxLength = Math.max(leftBytes.length, rightBytes.length);
+    for (let i = 0; i < maxLength; i++) {
+      diff |= (leftBytes[i] ?? 0) ^ (rightBytes[i] ?? 0);
     }
     return diff === 0;
   }
@@ -482,6 +496,9 @@ export function createApp(env: Env) {
     if (!fullName || fullName.length < 2 || !email?.includes("@") || password.length < 8) {
       return c.json({ error: "Nom, email valide et mot de passe de 8 caractères minimum requis." }, 400);
     }
+    if (superAdminEmails.has(email)) {
+      return c.json({ error: "Cette adresse est réservée à l’initialisation du compte super-admin." }, 403);
+    }
     try {
       const passwordHash = await hashPassword(password);
       const result = await sql<{ id: string }[]>(
@@ -503,6 +520,98 @@ export function createApp(env: Env) {
       }
       console.error("Signup failed", error);
       return c.json({ error: "Création du compte impossible." }, 500);
+    }
+  });
+
+  app.get("/api/auth/super-admin/setup-status", async (c) => {
+    const configured = superAdminEmails.size > 0;
+    if (!configured) {
+      return c.json({
+        configured: false,
+        available: false,
+        completed: false,
+      });
+    }
+
+    const existingAdmins = await sql<{ id: string }[]>(
+      `SELECT id FROM users WHERE lower(email) = ANY($1::text[]) LIMIT 1`,
+      [Array.from(superAdminEmails)],
+    );
+    const completed = existingAdmins.length > 0;
+    return c.json({
+      configured: true,
+      available: superAdminSetupToken.length >= 32 && !completed,
+      completed,
+    });
+  });
+
+  app.post("/api/auth/super-admin/bootstrap", async (c) => {
+    const body = await c.req.json<{
+      fullName?: string;
+      email?: string;
+      password?: string;
+      setupToken?: string;
+    }>();
+    const fullName = body.fullName?.trim();
+    const email = body.email?.trim().toLowerCase();
+    const password = body.password ?? "";
+    const setupToken = body.setupToken ?? "";
+
+    if (!superAdminSetupToken || superAdminSetupToken.length < 32) {
+      return c.json({ error: "L’initialisation super-admin n’est pas configurée." }, 503);
+    }
+    if (!secureStringEqual(setupToken, superAdminSetupToken)) {
+      return c.json({ error: "Code d’initialisation invalide." }, 403);
+    }
+    if (!fullName || fullName.length < 2 || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ error: "Indiquez un nom et une adresse email valides." }, 400);
+    }
+    if (!superAdminEmails.has(email)) {
+      return c.json({ error: "Cette adresse n’est pas autorisée pour le compte super-admin." }, 403);
+    }
+    if (password.length < 12) {
+      return c.json({ error: "Le mot de passe doit contenir au moins 12 caractères." }, 400);
+    }
+
+    try {
+      const passwordHash = await hashPassword(password);
+      const result = await sql<{ id: string }[]>(
+        `WITH bootstrap_lock AS MATERIALIZED (
+           SELECT pg_advisory_xact_lock(684217903)
+         )
+         INSERT INTO users (full_name, email, password_hash, global_role, is_active)
+         SELECT $1, $2, $3, 'owner', true
+         FROM bootstrap_lock
+         WHERE NOT EXISTS (
+           SELECT 1 FROM users WHERE lower(email) = ANY($4::text[])
+         )
+         RETURNING id`,
+        [fullName, email, passwordHash, Array.from(superAdminEmails)],
+      );
+      const user = result[0];
+      if (!user) {
+        return c.json({ error: "Le compte super-admin est déjà initialisé." }, 409);
+      }
+
+      const token = await signToken({
+        sub: user.id,
+        exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7,
+      });
+      c.header("Set-Cookie", issueSessionHeader(token), { append: true });
+      return c.json({ ok: true });
+    } catch (error: any) {
+      if (error?.code === "23505") {
+        return c.json({ error: "Un compte existe déjà avec cette adresse email." }, 409);
+      }
+      if (isTransientDatabaseError(error)) {
+        console.error("Super-admin bootstrap temporarily unavailable because Neon cannot be reached:", error);
+        return c.json(
+          { error: "La base de données est temporairement indisponible. Réessayez dans quelques instants." },
+          503,
+        );
+      }
+      console.error("Super-admin bootstrap failed", error);
+      return c.json({ error: "Initialisation du compte super-admin impossible." }, 500);
     }
   });
 

@@ -30,6 +30,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   me: () => request<{ user: SessionUser | null }>("/api/auth/me"),
+  superAdminSetupStatus: () =>
+    request<{ configured: boolean; available: boolean; completed: boolean }>(
+      "/api/auth/super-admin/setup-status",
+    ),
+  bootstrapSuperAdmin: (data: {
+    fullName: string;
+    email: string;
+    password: string;
+    setupToken: string;
+  }) =>
+    request<{ ok: true }>("/api/auth/super-admin/bootstrap", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   signIn: (email: string, password: string) =>
     request<{ ok: true }>("/api/auth/signin", {
       method: "POST",

@@ -129,11 +129,7 @@ createRoot(document.getElementById("root")!).render(
               />
               <Route
                 path="/admin"
-                element={
-                  <RequireAuth>
-                    <SuperAdminPage />
-                  </RequireAuth>
-                }
+                element={<SuperAdminPage />}
               />
               <Route
                 path="/reports"
