@@ -1,6 +1,6 @@
 import { handle } from "@hono/node-server/vercel";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createApp, type Env } from "../server/index.ts";
+import { createApp, type Env } from "../server/index.js";
 
 let app: ReturnType<typeof createApp>["app"] | undefined;
 let schemaReady: Promise<void> | undefined;
