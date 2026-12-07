@@ -31,9 +31,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const apiClient = {
   me: () => request<{ user: SessionUser | null }>("/api/auth/me"),
   superAdminSetupStatus: () =>
-    request<{ configured: boolean; available: boolean; completed: boolean }>(
-      "/api/auth/super-admin/setup-status",
-    ),
+    request<{
+      configured: boolean;
+      available: boolean;
+      completed: boolean;
+      missingSuperAdminEmails: boolean;
+      missingSetupToken: boolean;
+    }>("/api/auth/super-admin/setup-status"),
   bootstrapSuperAdmin: (data: {
     fullName: string;
     email: string;

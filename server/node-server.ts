@@ -38,10 +38,21 @@ const vapidPublicKey = env.VAPID_PUBLIC_KEY?.replace(/^"|"$/g, "");
 const vapidPrivateKey = env.VAPID_PRIVATE_KEY?.replace(/^"|"$/g, "");
 const vapidEmail = env.VAPID_EMAIL?.replace(/^"|"$/g, "") ?? "mailto:admin@chopmboa.cm";
 if (vapidPublicKey && vapidPrivateKey) {
-  webPush.setVapidDetails(vapidEmail, vapidPublicKey, vapidPrivateKey);
-  console.log("Web Push VAPID configured.");
+  try {
+    webPush.setVapidDetails(vapidEmail, vapidPublicKey, vapidPrivateKey);
+    console.log("Web Push VAPID configured.");
+  } catch (error) {
+    console.error(
+      "Invalid VAPID configuration; the server will start with push notifications disabled. Generate a matching key pair and configure VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VITE_VAPID_PUBLIC_KEY.",
+      error,
+    );
+  }
 } else {
-  console.warn("VAPID keys not set — push notifications disabled.");
+  console.warn(
+    vapidPublicKey || vapidPrivateKey
+      ? "VAPID configuration is incomplete — set both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY to enable push notifications."
+      : "VAPID keys not set — push notifications disabled.",
+  );
 }
 
 const { app, ensureSchema } = createApp(env);

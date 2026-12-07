@@ -34,8 +34,10 @@ type AdminPlan = {
   id: string;
   code: string;
   name: string;
+  price_fcfa: number;
   max_restaurants: number | null;
   max_tables_per_restaurant: number | null;
+  max_users_per_restaurant: number | null;
 };
 
 type AdminAccount = {
@@ -51,10 +53,13 @@ type AdminAccount = {
   plan_id: string | null;
   plan_code: string | null;
   plan_name: string | null;
+  effective_price_fcfa: number | null;
+  custom_price_fcfa: number | null;
   subscription_status: string | null;
   trial_ends_at: string | null;
   override_max_restaurants: number | null;
   override_max_tables: number | null;
+  override_max_users: number | null;
   override_expires_at: string | null;
   override_reason: string | null;
 };
@@ -125,6 +130,8 @@ export default function SuperAdminPage() {
     configured: boolean;
     available: boolean;
     completed: boolean;
+    missingSuperAdminEmails: boolean;
+    missingSetupToken: boolean;
   } | null>(null);
   const [setupLoading, setSetupLoading] = useState(true);
   const [setupError, setSetupError] = useState<string | null>(null);
@@ -156,10 +163,6 @@ export default function SuperAdminPage() {
     );
   }
 
-  if (user) {
-    return <SuperAdminDashboard user={user} signOut={signOut} />;
-  }
-
   if (setupError) {
     return (
       <AdminSetupNotice
@@ -170,17 +173,65 @@ export default function SuperAdminPage() {
     );
   }
 
-  if (!setupStatus?.configured) {
+  if (setupStatus?.available) {
+    return <SuperAdminBootstrapForm />;
+  }
+
+  if (user?.isSuperAdmin) {
+    return <SuperAdminDashboard user={user} signOut={signOut} />;
+  }
+
+  if (user) {
     return (
       <AdminSetupNotice
-        title="Configuration requise"
-        message="Définissez SUPER_ADMIN_EMAILS avec votre adresse et SUPER_ADMIN_SETUP_TOKEN avec un code secret d’au moins 32 caractères dans les variables d’environnement du serveur, puis redéployez."
+        title="Ce compte n’est pas autorisé comme super-admin"
+        message={`Session ouverte avec ${user.email ?? "un compte sans adresse e-mail autorisée"}. Vérifiez que cette adresse figure exactement dans SUPER_ADMIN_EMAILS sur Vercel, que la variable s’applique à Production et que le dernier déploiement a été effectué. Déconnectez-vous ensuite et reconnectez-vous avec le compte autorisé.`}
+        action={
+          <Button
+            variant="outline"
+            onClick={() => {
+              void (async () => {
+                try {
+                  await signOut();
+                  window.location.assign("/auth?mode=signin&returnTo=%2Fadmin");
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : "La déconnexion a échoué.");
+                }
+              })();
+            }}
+          >
+            <LogOut className="size-4" /> Changer de compte
+          </Button>
+        }
       />
     );
   }
 
-  if (setupStatus.available) {
-    return <SuperAdminBootstrapForm />;
+  if (!setupStatus?.configured) {
+    if (setupStatus?.missingSuperAdminEmails) {
+      return (
+        <AdminSetupNotice
+          title="Adresse super-admin absente"
+          message="Dans Vercel, ajoutez la variable SUPER_ADMIN_EMAILS avec l’adresse e-mail que vous voulez utiliser, sélectionnez Production, puis effectuez un nouveau déploiement."
+        />
+      );
+    }
+
+    if (setupStatus?.missingSetupToken) {
+      return (
+        <AdminSetupNotice
+          title="Code d’initialisation absent"
+          message="Dans Vercel, ajoutez SUPER_ADMIN_SETUP_TOKEN avec un secret aléatoire d’au moins 32 caractères, sélectionnez Production, puis redéployez. Ne mettez pas ce token dans le code ni dans le dépôt."
+        />
+      );
+    }
+
+    return (
+      <AdminSetupNotice
+        title="Configuration requise"
+        message="Configurez les variables SUPER_ADMIN_EMAILS et SUPER_ADMIN_SETUP_TOKEN sur le serveur, puis redéployez."
+      />
+    );
   }
 
   if (setupStatus.completed) {
@@ -381,6 +432,8 @@ function SuperAdminDashboard({
   const [restaurantPhone, setRestaurantPhone] = useState("");
   const [overrideRestaurants, setOverrideRestaurants] = useState("");
   const [overrideTables, setOverrideTables] = useState("");
+  const [overrideUsers, setOverrideUsers] = useState("");
+  const [overridePrice, setOverridePrice] = useState("");
   const [overrideExpiry, setOverrideExpiry] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
 
@@ -420,6 +473,8 @@ function SuperAdminDashboard({
     ownerId: string;
     maxRestaurants: number | null;
     maxTablesPerRestaurant: number | null;
+    maxUsersPerRestaurant: number | null;
+    customPriceFcfa: number | null;
     expiresAt: string | null;
     reason: string;
   }, { ok: true }>(api.superAdmin.updateEntitlements);
@@ -512,21 +567,32 @@ function SuperAdminDashboard({
     };
     const maxRestaurants = parseLimit(overrideRestaurants);
     const maxTablesPerRestaurant = parseLimit(overrideTables);
-    if (Number.isNaN(maxRestaurants) || Number.isNaN(maxTablesPerRestaurant)) {
+    const maxUsersPerRestaurant = parseLimit(overrideUsers);
+    const customPriceFcfa = overridePrice.trim() ? Number(overridePrice) : null;
+    if (Number.isNaN(maxRestaurants) || Number.isNaN(maxTablesPerRestaurant) || Number.isNaN(maxUsersPerRestaurant)) {
       toast.error("Les limites doivent être des entiers entre -1 et 10 000.");
       return;
     }
-    await runAdminAction(
+    if (
+      customPriceFcfa !== null &&
+      (!Number.isSafeInteger(customPriceFcfa) || customPriceFcfa < 0 || customPriceFcfa > 1_000_000_000)
+    ) {
+      toast.error("Le prix personnalisé doit être un montant entier entre 0 et 1 000 000 000 FCFA.");
+      return;
+    }
+    const saved = await runAdminAction(
       () => updateEntitlements({
         ownerId: overrideAccount.id,
         maxRestaurants,
         maxTablesPerRestaurant,
+        maxUsersPerRestaurant,
+        customPriceFcfa,
         expiresAt: overrideExpiry ? new Date(overrideExpiry).toISOString() : null,
         reason: overrideReason.trim(),
       }),
-      "Limites personnalisées enregistrées.",
+      "Abonnement personnalisé enregistré.",
     );
-    setOverrideAccount(null);
+    if (saved) setOverrideAccount(null);
   };
 
   const openOverride = (account: AdminAccount) => {
@@ -536,6 +602,12 @@ function SuperAdminDashboard({
     );
     setOverrideTables(
       account.override_max_tables == null ? "" : String(account.override_max_tables),
+    );
+    setOverrideUsers(
+      account.override_max_users == null ? "" : String(account.override_max_users),
+    );
+    setOverridePrice(
+      account.custom_price_fcfa == null ? "" : String(account.custom_price_fcfa),
     );
     setOverrideExpiry(
       account.override_expires_at
@@ -674,7 +746,17 @@ function SuperAdminDashboard({
                         <TableCell>{account.created_by_admin ? "Admin" : "Inscription"}</TableCell>
                         <TableCell>{account.restaurant_count}</TableCell>
                         <TableCell>
-                          <p className="font-medium">{account.plan_name ?? "FREE"}</p>
+                          <p className="font-medium">{account.plan_name ?? "Aucun plan actif"}</p>
+                          {account.effective_price_fcfa != null && (
+                            <p className="text-xs text-muted-foreground">
+                              {Number(account.effective_price_fcfa).toLocaleString("fr-FR")} FCFA/mois
+                              {account.custom_price_fcfa != null &&
+                                account.override_expires_at != null &&
+                                new Date(account.override_expires_at).getTime() <= Date.now()
+                                ? " · prix personnalisé expiré"
+                                : account.custom_price_fcfa != null ? " · prix personnalisé" : ""}
+                            </p>
+                          )}
                           <p className="text-xs text-muted-foreground">{account.subscription_status ?? "sans abonnement"}</p>
                         </TableCell>
                         <TableCell>{account.actions_30_days}</TableCell>
@@ -710,7 +792,9 @@ function SuperAdminDashboard({
                               }}
                             >
                               <option value="" disabled>Choisir un plan</option>
-                              {plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}</option>)}
+                              {plans.map((plan) => <option key={plan.id} value={plan.id}>
+                                {plan.name} · {Number(plan.price_fcfa).toLocaleString("fr-FR")} FCFA/mois
+                              </option>)}
                             </select>
                             <select
                               className="h-8 rounded-md border border-input bg-background px-2 text-xs"
@@ -741,7 +825,7 @@ function SuperAdminDashboard({
                               <option value="cancelled">Annulé</option>
                             </select>
                             <div className="flex gap-1">
-                              <Button size="sm" variant="outline" onClick={() => openOverride(account)}>Limites</Button>
+                              <Button size="sm" variant="outline" onClick={() => openOverride(account)}>Personnaliser</Button>
                               <Button
                                 size="sm"
                                 variant={account.is_active ? "destructive" : "default"}
@@ -1009,9 +1093,9 @@ function SuperAdminDashboard({
       <Dialog open={!!overrideAccount} onOpenChange={(open) => !open && setOverrideAccount(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Limites personnalisées</DialogTitle>
+            <DialogTitle>Abonnement personnalisé</DialogTitle>
             <DialogDescription>
-              {overrideAccount?.full_name} · laissez une limite vide pour hériter du plan, ou mettez -1 pour illimité.
+              {overrideAccount?.full_name} · laissez un champ vide pour conserver le tarif ou la limite du plan. Le propriétaire est exclu du quota utilisateurs.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleOverride} className="space-y-4">
@@ -1023,6 +1107,14 @@ function SuperAdminDashboard({
               <div className="space-y-2">
                 <Label htmlFor="override-tables">Tables par restaurant</Label>
                 <Input id="override-tables" type="number" min={-1} max={10000} value={overrideTables} onChange={(event) => setOverrideTables(event.target.value)} placeholder="Hériter du plan" />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="override-users">Utilisateurs par restaurant</Label>
+                <Input id="override-users" type="number" min={-1} max={10000} value={overrideUsers} onChange={(event) => setOverrideUsers(event.target.value)} placeholder="Hériter du plan" />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="override-price">Prix mensuel personnalisé (FCFA)</Label>
+                <Input id="override-price" type="number" min={0} max={1000000000} step={1} value={overridePrice} onChange={(event) => setOverridePrice(event.target.value)} placeholder="Hériter du tarif du plan" />
               </div>
             </div>
             <div className="space-y-2">

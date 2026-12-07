@@ -84,7 +84,7 @@ export function CreateRestaurantDialog({
         <DialogHeader>
           <DialogTitle>Nouveau restaurant</DialogTitle>
           <DialogDescription>
-            Action réservée au propriétaire. Multi-restaurants selon votre plan : FREE 1, PRO 3, BUSINESS illimité.
+            Action réservée au propriétaire. Limites : Découverte 2, Pro 5, Business illimité.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">

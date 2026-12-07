@@ -139,18 +139,26 @@ function printTablePoster({
 }
 
 type PlanInfo = {
-  planCode: "free" | "pro" | "business";
+  planCode: "discovery" | "pro" | "business";
   planName: string;
+  priceFcfa: number;
   maxRestaurants: number;
   maxTablesPerRestaurant: number;
+  maxUsersPerRestaurant: number;
   status: "trial" | "active" | "expired" | "cancelled";
   inTrial: boolean;
+  readOnly: boolean;
+  hasDelivery: boolean;
+  hasFullReports: boolean;
   trialEndsAt?: number;
   trialDaysLeft?: number;
+  currentPeriodEnd?: number;
 };
 
 export default function Dashboard() {
   const { user, signOut } = useAuth();
+  const { context: staffContext } = useStaffContext();
+  const isOwner = staffContext?.role === "owner" || (user as any)?.role === "owner";
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const paramRestaurantId = searchParams.get("restaurantId");
@@ -180,7 +188,7 @@ export default function Dashboard() {
     api.plans.effective,
     {},
     undefined,
-    !newRestaurantOpen && (restaurantsPoll.data?.length ?? 0) > 0,
+    !newRestaurantOpen && isOwner,
   );
   const membersPoll     = usePollAction<unknown[]>(api.restaurants.listMembers, selectedId ? { restaurantId: selectedId } : null);
   const kpisPoll        = usePollAction<UIKpis>(api.restaurants.kpis, selectedId ? { restaurantId: selectedId } : null);
@@ -190,7 +198,7 @@ export default function Dashboard() {
   const tablesPoll      = usePollAction<unknown[]>(api.tables.list, selectedId ? { restaurantId: selectedId } : null);
   const tableUsagePoll  = usePollAction<{ count: number; max: number; canAdd: boolean }>(api.tables.usage, selectedId ? { restaurantId: selectedId } : null);
   const auditPoll       = usePollAction<unknown[]>(api.audit.listByRestaurant, selectedId ? { restaurantId: selectedId } : null);
-  const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000);
+  const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, Boolean(planPoll.data?.hasDelivery));
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -218,16 +226,15 @@ export default function Dashboard() {
   const removeTable         = useAction(api.tables.remove);
   const setOrderStatus      = useAction(api.orders.setStatus);
   const markPaid            = useAction(api.orders.markPaid);
-  const activatePlan        = useAction(api.plans.activate);
   const seedDemo            = useAction(api.demoSeed.seedForCurrentUser);
   const ensurePlansAction   = useAction(api.plans.ensure);
-  const startTrial          = useAction(api.plans.startTrialIfMissing);
   const syncPlan            = useAction(api.plans.sync);
 
   const firstRestaurantId = restaurants?.[0]?.id ?? null;
   const activeId = selectedId ?? firstRestaurantId;
-  const { context: staffContext } = useStaffContext();
-  const isOwner = staffContext?.role === "owner" || (user as any)?.role === "owner";
+  const billableStaffCount = members.filter((member) =>
+    !member.isOwner && (planInfo?.planCode !== "discovery" || member.role !== "delivery"),
+  ).length;
 
   useEffect(() => {
     if (staffContext?.role && staffContext.role !== "owner" && staffContext.role !== "manager") {
@@ -241,12 +248,16 @@ export default function Dashboard() {
   }, [restaurants, selectedId, paramRestaurantId]);
 
   useEffect(() => {
-    if (!restaurantsPoll.data?.length) return;
+    if (!isOwner) return;
     void (async () => {
-      try { await ensurePlansAction(); await startTrial(); await syncPlan(); }
+      try {
+        await ensurePlansAction();
+        await syncPlan();
+        planPoll.refresh();
+      }
       catch (err) { console.warn("Plan bootstrap:", err); }
     })();
-  }, [restaurantsPoll.data?.length, ensurePlansAction, startTrial, syncPlan]);
+  }, [isOwner, user?.id, ensurePlansAction, syncPlan, planPoll.refresh]);
 
   const refreshAll = () => {
     restaurantsPoll.refresh(); planPoll.refresh(); ordersPoll.refresh();
@@ -364,10 +375,10 @@ export default function Dashboard() {
           </p>
           {isOwner && (
             <div className="mt-6 flex gap-2">
-              <Button size="sm" onClick={() => setNewRestaurantOpen(true)}>
+              <Button size="sm" disabled={planInfo?.readOnly} onClick={() => setNewRestaurantOpen(true)}>
                 <Plus className="size-3.5" /> Créer un restaurant
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setConfirmSeedOpen(true)}>
+              <Button size="sm" variant="outline" disabled={planInfo?.readOnly} onClick={() => setConfirmSeedOpen(true)}>
                 <Sparkles className="size-3.5" /> Charger la démo
               </Button>
             </div>
@@ -490,13 +501,13 @@ export default function Dashboard() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => setNewOrderOpen(true)}>
+            <Button size="sm" disabled={planInfo?.readOnly} onClick={() => setNewOrderOpen(true)}>
               <ClipboardList className="size-3.5" /> Commande
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setNewItemOpen(true)}>
+            <Button size="sm" variant="outline" disabled={planInfo?.readOnly} onClick={() => setNewItemOpen(true)}>
               <Plus className="size-3.5" /> Plat
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setNewTableOpen(true)}>
+            <Button size="sm" variant="outline" disabled={planInfo?.readOnly} onClick={() => setNewTableOpen(true)}>
               <Plus className="size-3.5" /> Table
             </Button>
           </div>
@@ -512,6 +523,16 @@ export default function Dashboard() {
             </p>
           </div>
         )}
+        {planInfo?.readOnly && (
+          <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+            <p className="text-sm font-semibold text-amber-800 dark:text-amber-300">Compte en lecture seule</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {planInfo.status === "expired" && planInfo.trialEndsAt
+                ? `Votre essai est terminé depuis le ${formatDateTime(planInfo.trialEndsAt)}.`
+                : "Aucun abonnement payé n’est actif."} Les données restent consultables. Contactez l’administration pour activer un abonnement après validation du paiement.
+            </p>
+          </div>
+        )}
 
         {/* Quick-access workspace buttons */}
         <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -520,7 +541,7 @@ export default function Dashboard() {
             { label: "Cuisine",   sub: "KDS",           tab: "cuisine",  emoji: "🍳" },
             { label: "Service",   sub: "Salle",         tab: "serveur",  emoji: "🏃" },
             { label: "Livraison", sub: "GPS livreurs",  tab: "livraison",emoji: "🛵" },
-          ].map((w) => (
+          ].filter((w) => w.tab !== "livraison" || planInfo?.hasDelivery).map((w) => (
             <button
               key={w.tab}
               onClick={() => setTab(w.tab)}
@@ -543,14 +564,14 @@ export default function Dashboard() {
               { value: "orders",      label: "Commandes" },
               { value: "menu",        label: "Menu" },
               { value: "tables",      label: "Tables" },
-              { value: "staff",       label: `Équipe (${members.length})` },
+              { value: "staff",       label: `Équipe (${billableStaffCount}${(planInfo?.maxUsersPerRestaurant ?? -1) >= 0 ? `/${planInfo?.maxUsersPerRestaurant}` : ""})` },
               { value: "caisse",      label: "💰 Caisse" },
               { value: "cuisine",     label: "🍳 Cuisine" },
               { value: "serveur",     label: "🏃 Service" },
               { value: "livraison",   label: "🛵 Livraison" },
               { value: "abonnement",  label: "Abonnement" },
               { value: "audit",       label: "Journal" },
-            ].map((t) => (
+            ].filter((t) => t.value !== "livraison" || planInfo?.hasDelivery).map((t) => (
               <TabsTrigger key={t.value} value={t.value} className="h-7 rounded-md px-3 py-1.5 text-xs font-medium transition-colors">
                 {t.label}
               </TabsTrigger>
@@ -795,7 +816,7 @@ export default function Dashboard() {
               <p className="text-xs text-muted-foreground">
                 {tableUsagePoll.data ? `${tableUsagePoll.data.count} table${tableUsagePoll.data.count !== 1 ? "s" : ""}` : "—"}
               </p>
-              <Button size="sm" disabled={tableUsagePoll.data ? !tableUsagePoll.data.canAdd : false} onClick={() => setNewTableOpen(true)}>
+              <Button size="sm" disabled={planInfo?.readOnly || (tableUsagePoll.data ? !tableUsagePoll.data.canAdd : false)} onClick={() => setNewTableOpen(true)}>
                 <Plus className="size-3.5" /> Ajouter
               </Button>
             </div>
@@ -829,8 +850,14 @@ export default function Dashboard() {
           {/* ── Staff ────────────────────────────────────────────────── */}
           <TabsContent value="staff" className="mt-5 space-y-3">
             <div className="flex items-center justify-between">
-              <p className="text-sm font-semibold">Équipe du restaurant</p>
-              <Button size="sm" onClick={() => setNewStaffOpen(true)}><Plus className="size-3.5" /> Ajouter</Button>
+              <div>
+                <p className="text-sm font-semibold">Équipe du restaurant</p>
+                <p className="text-xs text-muted-foreground">
+                  {billableStaffCount} utilisateur{billableStaffCount !== 1 ? "s" : ""} comptabilisé{billableStaffCount !== 1 ? "s" : ""}, propriétaire exclu
+                  {planInfo && planInfo.maxUsersPerRestaurant >= 0 ? ` · limite ${planInfo.maxUsersPerRestaurant}` : ""}
+                </p>
+              </div>
+              <Button size="sm" disabled={planInfo?.readOnly || Boolean(planInfo && planInfo.maxUsersPerRestaurant >= 0 && billableStaffCount >= planInfo.maxUsersPerRestaurant)} onClick={() => setNewStaffOpen(true)}><Plus className="size-3.5" /> Ajouter</Button>
             </div>
             {members.map((m) => (
               <div key={m.id} className="flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3">
@@ -876,7 +903,9 @@ export default function Dashboard() {
           </TabsContent>
 
           {/* ── Workspace tabs ───────────────────────────────────────── */}
-          {(["caisse", "cuisine", "serveur", "livraison"] as const).map((ws) => (
+          {(["caisse", "cuisine", "serveur", "livraison"] as const)
+            .filter((ws) => ws !== "livraison" || planInfo?.hasDelivery)
+            .map((ws) => (
             <TabsContent key={ws} value={ws} className="mt-5">
               {activeId ? (
                 ws === "caisse"    ? <PosView        restaurantId={activeId} context={staffContext || fakeContext} embedded /> :
@@ -906,16 +935,20 @@ export default function Dashboard() {
             <div className="rounded-lg border border-border bg-muted/30 px-4 py-3">
               <p className="text-xs text-muted-foreground">
                 <span className="font-semibold text-foreground">Essai BUSINESS :</span> tous les nouveaux comptes démarrent avec 14 jours d'accès BUSINESS.
-                Après l'essai, le plan FREE reste gratuit (1 restaurant, 5 tables).
+                Après l'essai, le compte passe en lecture seule jusqu'à l'activation d'un abonnement payé par l'administration.
               </p>
             </div>
             <div className="grid gap-4 lg:grid-cols-3">
               {PLANS.map((plan) => {
-                const isCurrent = !planInfo?.inTrial && planInfo?.planCode === plan.code;
+                const isCurrent = !planInfo?.readOnly && planInfo?.planCode === plan.code;
                 return (
                   <div key={plan.code} className={["rounded-lg border p-5", isCurrent ? "border-primary/40 ring-1 ring-primary/20 bg-card" : "border-border bg-card"].join(" ")}>
                     <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">{plan.name}</p>
-                    <p className="mt-2 text-2xl font-bold">{plan.priceFcfa === 0 ? "0" : plan.priceFcfa.toLocaleString("fr-FR")} <span className="text-xs font-normal text-muted-foreground">FCFA/mois</span></p>
+                    <p className="mt-2 text-2xl font-bold">
+                      {plan.startingPrice && !(isCurrent && planInfo?.priceFcfa !== plan.priceFcfa) ? "À partir de " : ""}
+                      {(isCurrent ? planInfo?.priceFcfa ?? plan.priceFcfa : plan.priceFcfa).toLocaleString("fr-FR")}
+                      <span className="text-xs font-normal text-muted-foreground"> FCFA/mois</span>
+                    </p>
                     <ul className="mt-4 space-y-1.5">
                       {plan.features.map((f) => (
                         <li key={f} className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -923,12 +956,8 @@ export default function Dashboard() {
                         </li>
                       ))}
                     </ul>
-                    <Button className="mt-5 w-full" size="sm" variant={isCurrent ? "secondary" : plan.highlight ? "default" : "outline"} disabled={isCurrent}
-                      onClick={async () => {
-                        try { await activatePlan({ planCode: plan.code }); toast.success(`Plan ${plan.name} activé.`); refreshAll(); }
-                        catch (err) { toast.error(err instanceof Error ? err.message : "Échec."); }
-                      }}>
-                      {isCurrent ? "Plan actuel" : "Activer"}
+                    <Button className="mt-5 w-full" size="sm" variant={isCurrent ? "secondary" : plan.highlight ? "default" : "outline"} disabled>
+                      {isCurrent ? (planInfo?.inTrial ? `Essai en cours · ${planInfo.trialDaysLeft} j` : "Plan actif") : "Activation après validation du paiement"}
                     </Button>
                   </div>
                 );

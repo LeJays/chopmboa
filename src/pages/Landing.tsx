@@ -201,7 +201,7 @@ export default function Landing() {
           <motion.div {...fade} className="mb-12 text-center">
             <h2 className="text-3xl font-bold tracking-tight">Tarifs en FCFA, sans surprise</h2>
             <p className="mt-2 text-sm text-muted-foreground">
-              Commencez gratuitement. Évoluez quand vos restaurants grandissent.
+              Un essai complet de 14 jours, puis choisissez l’abonnement adapté à votre activité.
             </p>
           </motion.div>
 
@@ -235,7 +235,8 @@ export default function Landing() {
                     </p>
                     <div className="mt-3 flex items-baseline gap-1">
                       <span className="text-3xl font-bold">
-                        {plan.priceFcfa === 0 ? "0" : plan.priceFcfa.toLocaleString("fr-FR")}
+                        {plan.startingPrice ? "À partir de " : ""}
+                        {plan.priceFcfa.toLocaleString("fr-FR")}
                       </span>
                       <span className="text-sm text-muted-foreground">FCFA/mois</span>
                     </div>
@@ -258,7 +259,7 @@ export default function Landing() {
                     size="sm"
                   >
                     <a href={`/auth?returnTo=%2Fdashboard%3Fplan%3D${plan.code}`}>
-                      {plan.priceFcfa === 0 ? "Commencer gratuitement" : `Essayer ${plan.name}`}
+                      Démarrer l’essai de 14 jours
                     </a>
                   </Button>
                 </div>
@@ -267,7 +268,7 @@ export default function Landing() {
           </div>
 
           <p className="mt-8 text-center text-xs text-muted-foreground">
-            Tous les plans incluent 14 jours BUSINESS · Plan FREE gratuit à vie · Paiement Mobile Money · Résiliable à tout moment
+            Aucun plan gratuit · L’essai BUSINESS de 14 jours est sans engagement · L’abonnement est activé après validation du paiement
           </p>
         </div>
       </section>

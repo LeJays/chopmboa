@@ -1,60 +1,65 @@
 /** Shared ChopMboa domain constants, plan limits and formatting helpers. */
 
-export type PlanCode = "free" | "pro" | "business";
+export type PlanCode = "discovery" | "pro" | "business";
 
 export const PLANS: {
   code: PlanCode;
   name: string;
   priceFcfa: number;
+  startingPrice?: boolean;
   maxRestaurants: number; // -1 = unlimited
   maxTablesPerRestaurant: number; // -1 = unlimited
-  deliveryCommissionPct: number;
+  maxUsersPerRestaurant: number; // -1 = unlimited; owner excluded
   features: string[];
   highlight?: boolean;
 }[] = [
   {
-    code: "free",
-    name: "FREE",
-    priceFcfa: 0,
-    maxRestaurants: 1,
-    maxTablesPerRestaurant: 5,
-    deliveryCommissionPct: 15,
+    code: "discovery",
+    name: "Découverte",
+    priceFcfa: 5_000,
+    maxRestaurants: 2,
+    maxTablesPerRestaurant: 6,
+    maxUsersPerRestaurant: 6,
     features: [
-      "1 restaurant",
-      "5 tables maximum",
-      "3 utilisateurs",
-      "Fonctionnalités de base",
+      "2 restaurants maximum",
+      "6 tables par restaurant",
+      "6 utilisateurs par restaurant (propriétaire exclu)",
+      "QR code de commande, service et paiements",
+      "Rapports de ventes sur les 3 derniers jours",
+      "Pas de comparatif consolidé multi-restaurants",
     ],
   },
   {
     code: "pro",
-    name: "PRO",
+    name: "Pro",
     priceFcfa: 10_000,
-    maxRestaurants: 3,
-    maxTablesPerRestaurant: -1,
-    deliveryCommissionPct: 12,
+    maxRestaurants: 5,
+    maxTablesPerRestaurant: 8,
+    maxUsersPerRestaurant: 8,
     features: [
-      "Jusqu'à 3 restaurants",
-      "Tables illimitées",
-      "Gestion du stock",
-      "Analytics & rapports",
+      "5 restaurants maximum",
+      "8 tables par restaurant",
+      "8 utilisateurs par restaurant (propriétaire exclu)",
+      "Rapports complets et historiques",
       "Module de livraison",
-      "Support prioritaire",
+      "Gestion du stock (module à déployer)",
+      "Suggestions IA (module à déployer)",
     ],
     highlight: true,
   },
   {
     code: "business",
-    name: "BUSINESS",
-    priceFcfa: 25_000,
+    name: "Business",
+    priceFcfa: 30_000,
+    startingPrice: true,
     maxRestaurants: -1,
     maxTablesPerRestaurant: -1,
-    deliveryCommissionPct: 10,
+    maxUsersPerRestaurant: -1,
     features: [
-      "Multi-restaurants illimité",
-      "KDS avancé",
-      "Accès API",
-      "Permissions sur-mesure",
+      "Restaurants, tables et utilisateurs illimités",
+      "KDS avancé (module à déployer)",
+      "Permissions sur-mesure (module à déployer)",
+      "Rapports complets, livraison, stock et suggestions IA",
     ],
   },
 ];

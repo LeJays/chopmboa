@@ -37,8 +37,13 @@ CREATE TABLE IF NOT EXISTS saas_subscription_overrides (
   owner_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   max_restaurants INTEGER,
   max_tables_per_restaurant INTEGER,
+  max_users_per_restaurant INTEGER,
+  custom_price_fcfa INTEGER,
   expires_at TIMESTAMPTZ,
   reason TEXT NOT NULL,
   updated_by UUID NOT NULL REFERENCES users(id),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE saas_subscription_overrides
+  ADD COLUMN IF NOT EXISTS custom_price_fcfa INTEGER;

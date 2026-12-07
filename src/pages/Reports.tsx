@@ -106,6 +106,8 @@ interface OwnerComparisonData {
   };
   restaurants: RestaurantComparisonItem[];
   chartData: Record<string, any>[];
+  reportWindowDays: number | null;
+  comparisonAvailable: boolean;
 }
 
 const PALETTE = [
@@ -208,10 +210,12 @@ export function Reports() {
               </div>
               <div>
                 <h1 className="text-base font-bold leading-none tracking-tight sm:text-lg">
-                  Rapport comparatif multi-restaurants
+                  {data?.comparisonAvailable ? "Rapport comparatif multi-restaurants" : "Rapport de ventes — 3 jours"}
                 </h1>
                 <p className="hidden text-xs text-muted-foreground sm:block">
-                  Synthèse et comparatif consolidé de tous vos établissements
+                  {data?.comparisonAvailable
+                    ? "Synthèse et comparatif consolidé de tous vos établissements"
+                    : "Données récentes du premier restaurant, sans comparaison multi-restaurants"}
                 </p>
               </div>
             </div>
@@ -294,12 +298,20 @@ export function Reports() {
         {/* Data view */}
         {!isLoading && data && data.restaurants.length > 0 && (
           <div className="space-y-8">
+            {!data.comparisonAvailable && (
+              <div className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
+                Le plan Découverte conserve les rapports pendant 3 jours et ne comprend pas le comparatif entre restaurants.
+                Passez à Pro ou Business pour consulter l’historique complet et les données consolidées.
+              </div>
+            )}
             {/* Global consolidated KPI Cards */}
             <section>
               <div className="mb-3 flex items-center justify-between">
                 <div>
                   <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
-                    Performance globale consolidée ({data.summary.totalRestaurants} établissement{data.summary.totalRestaurants > 1 ? "s" : ""})
+                    {data.comparisonAvailable
+                      ? `Performance globale consolidée (${data.summary.totalRestaurants} établissement${data.summary.totalRestaurants > 1 ? "s" : ""})`
+                      : `Activité sur les ${data.reportWindowDays ?? 3} derniers jours`}
                   </h2>
                 </div>
               </div>
@@ -357,7 +369,7 @@ export function Reports() {
                       {formatFcfa(data.summary.overallAvgTicket)}
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Moyenne tous restaurants confondus
+                      {data.comparisonAvailable ? "Moyenne tous restaurants confondus" : "Moyenne sur la période disponible"}
                     </p>
                   </CardContent>
                 </Card>

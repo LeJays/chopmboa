@@ -59,12 +59,45 @@ accounts can use `/admin`; authorization is checked by the API, and their
 accounts are blocked from restaurant operational actions. The regular signup
 endpoint cannot register an allowlisted super-admin email.
 
-Before deploying the super-admin features to Cloudflare, apply
-[`server/super-admin-migration.sql`](./server/super-admin-migration.sql) to
-Neon. The Node and Vercel servers also create the additive tables at startup.
+Before deploying the super-admin and subscription features to Cloudflare, apply
+[`server/super-admin-migration.sql`](./server/super-admin-migration.sql), then
+[`server/subscription-plans-migration.sql`](./server/subscription-plans-migration.sql),
+to Neon. The Node server also creates the additive schema and seeds the plans
+at startup; Vercel/Cloudflare deployments should run both migrations explicitly.
 The admin area manages owner accounts, restaurant metadata and GPS locations,
-subscriptions, per-owner restaurant/table limits, aggregated daily API usage,
-and an audit trail. It does not expose order, menu, customer, or sales details.
+subscriptions, per-owner restaurant/table/user limits, aggregated daily API
+usage, and an audit trail. It does not expose order, menu, customer, or sales
+details.
+
+## SaaS subscription plans
+
+The monthly plans are Découverte (5,000 FCFA), Pro (10,000 FCFA), and Business
+(starting at 30,000 FCFA). New owner accounts created by signup or by the
+super-admin receive a 14-day Business trial. Existing accounts do not receive a
+new trial retroactively; the super-admin must assign them a plan.
+When the trial or a paid term expires, the restaurant account becomes read-only
+until an administrator activates a plan. The super-admin should set a paid
+subscription to **Active only after confirming payment**; each such activation
+sets its period end one calendar month ahead. No payment gateway is currently
+integrated, so the owner dashboard does not claim that a payment or renewal was
+processed automatically.
+From the super-admin account list, **Personnaliser** can also set an
+owner-specific monthly price in FCFA. Leave it empty to use the plan price;
+the existing optional override expiry controls how long both the custom price
+and custom quotas apply. The plan's public price is not changed.
+
+Existing active subscriptions without a period end are preserved during this
+migration to avoid unexpectedly locking existing restaurants. Review those
+legacy subscriptions in the super-admin area; new administrator activations
+always have a one-month period end.
+
+The migration retires the old `free` plan and marks existing free subscriptions
+expired rather than silently converting them to a paid tier. Existing restaurant
+data is retained. The API enforces restaurant, table, user, delivery, report
+window, and expired-account limits; the three-day Découverte report is
+restricted server-side. Inventory, AI suggestions, advanced KDS, and custom
+permissions are identified as future modules in the pricing UI; they are not
+implemented in the current application yet.
 
 ## Neon connection resilience
 
