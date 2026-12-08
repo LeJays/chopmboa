@@ -1,6 +1,9 @@
 -- Monthly SaaS plans and enforceable per-restaurant quotas.
 ALTER TABLE subscriptions
-  ADD COLUMN IF NOT EXISTS current_period_end TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS current_period_start TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS current_period_end TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS billing_months INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS billing_total_fcfa BIGINT;
 
 ALTER TABLE subscription_plans
   ADD COLUMN IF NOT EXISTS max_users_per_restaurant INTEGER,
@@ -8,7 +11,8 @@ ALTER TABLE subscription_plans
   ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
 
 ALTER TABLE saas_subscription_overrides
-  ADD COLUMN IF NOT EXISTS max_users_per_restaurant INTEGER;
+  ADD COLUMN IF NOT EXISTS max_users_per_restaurant INTEGER,
+  ADD COLUMN IF NOT EXISTS custom_features JSONB;
 
 INSERT INTO subscription_plans
   (code, name, price_fcfa, max_restaurants, max_tables_per_restaurant,

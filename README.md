@@ -66,8 +66,11 @@ to Neon. The Node server also creates the additive schema and seeds the plans
 at startup; Vercel/Cloudflare deployments should run both migrations explicitly.
 The admin area manages owner accounts, restaurant metadata and GPS locations,
 subscriptions, per-owner restaurant/table/user limits, aggregated daily API
-usage, and an audit trail. It does not expose order, menu, customer, or sales
-details.
+usage, and an audit trail. Its home dashboard summarizes SaaS growth, active
+and expiring subscriptions, manually confirmed subscription revenue, and
+administrative activity. It does not expose order, menu, customer, or restaurant
+sales details. The revenue tab tracks SaaS subscription payments recorded and
+confirmed manually by an administrator; it does not read restaurant sales.
 
 ## SaaS subscription plans
 
@@ -77,14 +80,19 @@ super-admin receive a 14-day Business trial. Existing accounts do not receive a
 new trial retroactively; the super-admin must assign them a plan.
 When the trial or a paid term expires, the restaurant account becomes read-only
 until an administrator activates a plan. The super-admin should set a paid
-subscription to **Active only after confirming payment**; each such activation
-sets its period end one calendar month ahead. No payment gateway is currently
-integrated, so the owner dashboard does not claim that a payment or renewal was
-processed automatically.
-From the super-admin account list, **Personnaliser** can also set an
-owner-specific monthly price in FCFA. Leave it empty to use the plan price;
-the existing optional override expiry controls how long both the custom price
-and custom quotas apply. The plan's public price is not changed.
+subscription to **Active only after confirming payment**. In the owner details,
+the super-admin can adjust features and quotas, set an owner-specific monthly
+price, choose a term of 1–120 months (one month by default), and see the total
+before saving. Empty price and quota fields inherit the selected plan. The
+custom price and entitlements expire with the subscription term; activating the
+account again later starts with the base plan unless the administrator
+customizes it again. The plan's public price is not changed.
+No payment gateway is currently integrated, so the saved period total is an
+administrative amount, not proof that payment or renewal was processed.
+Administrators can record a payment only after confirming receipt. The
+subscription revenue view separates these recorded receipts from the forecast
+for currently active paid periods; forecast amounts are not treated as
+collected revenue.
 
 Existing active subscriptions without a period end are preserved during this
 migration to avoid unexpectedly locking existing restaurants. Review those

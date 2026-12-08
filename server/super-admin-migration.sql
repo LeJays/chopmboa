@@ -1,5 +1,5 @@
 -- SaaS administration metadata. This migration intentionally adds no access
--- to restaurant orders, menu contents, customers, or payment details.
+-- to restaurant orders, menu contents, customers, or restaurant sales/payment records.
 
 ALTER TABLE users
   ADD COLUMN IF NOT EXISTS created_by_admin BOOLEAN NOT NULL DEFAULT false;
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS saas_subscription_overrides (
   max_tables_per_restaurant INTEGER,
   max_users_per_restaurant INTEGER,
   custom_price_fcfa INTEGER,
+  custom_features JSONB,
   expires_at TIMESTAMPTZ,
   reason TEXT NOT NULL,
   updated_by UUID NOT NULL REFERENCES users(id),
@@ -46,4 +47,25 @@ CREATE TABLE IF NOT EXISTS saas_subscription_overrides (
 );
 
 ALTER TABLE saas_subscription_overrides
-  ADD COLUMN IF NOT EXISTS custom_price_fcfa INTEGER;
+  ADD COLUMN IF NOT EXISTS custom_price_fcfa INTEGER,
+  ADD COLUMN IF NOT EXISTS custom_features JSONB;
+
+CREATE TABLE IF NOT EXISTS saas_subscription_payments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  subscription_id UUID REFERENCES subscriptions(id) ON DELETE SET NULL,
+  plan_name TEXT NOT NULL,
+  amount_fcfa BIGINT NOT NULL CHECK (amount_fcfa > 0),
+  payment_method TEXT NOT NULL
+    CHECK (payment_method IN ('cash', 'mobile_money', 'bank_transfer', 'other')),
+  reference TEXT,
+  note TEXT,
+  paid_at TIMESTAMPTZ NOT NULL,
+  recorded_by UUID NOT NULL REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS saas_subscription_payments_paid_at_idx
+  ON saas_subscription_payments (paid_at DESC);
+CREATE INDEX IF NOT EXISTS saas_subscription_payments_owner_paid_at_idx
+  ON saas_subscription_payments (owner_id, paid_at DESC);

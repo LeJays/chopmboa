@@ -9,10 +9,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
-  BarChart3, Check, ChefHat, ClipboardList, Loader2, Pencil, Plus, Printer,
-  QrCode, Settings, Sparkles, Store, TrendingUp, UtensilsCrossed,
+  BarChart3, Check, ChefHat, ClipboardList, LayoutDashboard, Loader2, Pencil, Plus, Printer,
+  QrCode, ScrollText, Settings, Sparkles, Store, TrendingUp, Truck, Users, UtensilsCrossed,
   Wallet, Zap, CreditCard, ShoppingBag, Star, Mail, Phone,
-  ChevronDown, LogOut,
+  ChevronDown, Ellipsis, LogOut,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
@@ -427,91 +427,180 @@ export default function Dashboard() {
   }
 
   const activeRestaurant = restaurants.find((r) => r.id === activeId) ?? restaurants[0];
+  const navItems = [
+    { value: "overview", label: "Aperçu", icon: LayoutDashboard },
+    { value: "orders", label: "Commandes", icon: ClipboardList },
+    { value: "menu", label: "Menu", icon: UtensilsCrossed },
+    { value: "tables", label: "Tables", icon: QrCode },
+    { value: "staff", label: `Équipe (${billableStaffCount}${(planInfo?.maxUsersPerRestaurant ?? -1) >= 0 ? `/${planInfo?.maxUsersPerRestaurant}` : ""})`, icon: Users },
+    { value: "caisse", label: "Caisse", icon: Wallet },
+    { value: "cuisine", label: "Cuisine", icon: ChefHat },
+    { value: "serveur", label: "Service", icon: ShoppingBag },
+    ...(planInfo?.hasDelivery ? [{ value: "livraison", label: "Livraison", icon: Truck }] : []),
+    { value: "abonnement", label: "Abonnement", icon: CreditCard },
+    { value: "audit", label: "Journal", icon: ScrollText },
+  ];
+  const activeNavItem = navItems.find((item) => item.value === tab) ?? navItems[0];
+  const mobilePrimaryItems = navItems.filter((item) =>
+    ["overview", "orders", "caisse", "menu"].includes(item.value),
+  );
+  const mobileMoreItems = navItems.filter((item) => !mobilePrimaryItems.includes(item));
+  const roleLabel = isOwner ? "Espace propriétaire" : "Espace manager";
 
   /* ── Main dashboard ───────────────────────────────────────────────── */
   return (
-    <main className="min-h-screen bg-background">
+    <main className="min-h-screen bg-muted/40">
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col border-r bg-card lg:flex">
+        <a href="/dashboard" className="flex h-16 items-center gap-3 border-b px-5">
+          <img src={logo} alt="ChopMboa" className="size-9 rounded-xl" />
+          <div className="min-w-0">
+            <p className="truncate text-sm font-bold">ChopMboa</p>
+            <p className="text-xs text-muted-foreground">{roleLabel}</p>
+          </div>
+        </a>
 
-      {/* ── Header ──────────────────────────────────────────────────── */}
-      <header className="sticky top-0 z-40 border-b border-border/60 bg-background/95 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-5xl items-center justify-between gap-3 px-4">
-          <div className="flex items-center gap-3">
-            <a href="/dashboard" className="flex items-center gap-2">
-              <img src={logo} alt="ChopMboa" className="size-7 rounded-lg" />
-            </a>
-
-            {/* Restaurant switcher */}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="sm" className="gap-1.5 font-medium">
-                  <Store className="size-3.5 text-muted-foreground" />
-                  <span className="max-w-32 truncate text-sm">{activeRestaurant.name}</span>
-                  {restaurants.length > 1 && <ChevronDown className="size-3 text-muted-foreground" />}
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-56">
-                <DropdownMenuLabel className="text-xs text-muted-foreground">Mes restaurants</DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                {restaurants.map((r) => (
-                  <DropdownMenuItem key={r.id} onClick={() => setSelectedId(r.id)}>
-                    <span className="flex-1 truncate">{r.name}</span>
-                    {r.id === activeId && <Check className="size-3.5 text-primary" />}
-                  </DropdownMenuItem>
-                ))}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => navigate(activeId ? `/settings?restaurantId=${activeId}` : "/settings")}>
-                  <Settings className="mr-2 size-3.5 text-muted-foreground" /> Paramètres
+        <div className="border-b p-3">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" className="h-auto w-full justify-between gap-2 px-3 py-2 text-left">
+                <span className="flex min-w-0 items-center gap-2">
+                  <Store className="size-4 shrink-0 text-primary" />
+                  <span className="min-w-0">
+                    <span className="block truncate text-xs font-semibold">{activeRestaurant.name}</span>
+                    <span className="block truncate text-[10px] text-muted-foreground">Restaurant actif</span>
+                  </span>
+                </span>
+                {restaurants.length > 1 && <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-56">
+              <DropdownMenuLabel className="text-xs text-muted-foreground">Mes restaurants</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              {restaurants.map((restaurant) => (
+                <DropdownMenuItem key={restaurant.id} onClick={() => setSelectedId(restaurant.id)}>
+                  <span className="flex-1 truncate">{restaurant.name}</span>
+                  {restaurant.id === activeId && <Check className="size-3.5 text-primary" />}
                 </DropdownMenuItem>
-                {isOwner && (
-                  <>
-                    <DropdownMenuItem onClick={() => navigate("/reports")}>
-                      <BarChart3 className="mr-2 size-3.5 text-muted-foreground" /> Rapports
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => setNewRestaurantOpen(true)}>
-                      <Plus className="mr-2 size-3.5" /> Nouveau restaurant
-                    </DropdownMenuItem>
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {planInfo && (
-              <span className="hidden rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground sm:block">
-                {planInfo.inTrial ? `Essai · ${planInfo.trialDaysLeft}j` : planInfo.planName}
-              </span>
-            )}
-            <Button variant="ghost" size="sm" onClick={handleSignOut} className="gap-1.5 text-muted-foreground">
-              <LogOut className="size-3.5" />
-              <span className="hidden sm:inline">Déconnexion</span>
-            </Button>
-          </div>
+              ))}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => navigate(`/settings?restaurantId=${activeId}`)}>
+                <Settings className="mr-2 size-3.5 text-muted-foreground" /> Paramètres
+              </DropdownMenuItem>
+              {isOwner && (
+                <>
+                  <DropdownMenuItem onClick={() => navigate("/reports")}>
+                    <BarChart3 className="mr-2 size-3.5 text-muted-foreground" /> Rapports
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setNewRestaurantOpen(true)}>
+                    <Plus className="mr-2 size-3.5" /> Nouveau restaurant
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
-      </header>
 
-      <div className="mx-auto max-w-5xl px-4 py-6">
-
-        {/* Page title + actions */}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <h1 className="text-lg font-bold tracking-tight">{activeRestaurant.name}</h1>
-            <p className="text-xs text-muted-foreground">
-              {activeRestaurant.city ?? "Cameroun"} · {activeRestaurant.isActive ? "Ouvert" : "Fermé"}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={planInfo?.readOnly} onClick={() => setNewOrderOpen(true)}>
-              <ClipboardList className="size-3.5" /> Commande
-            </Button>
-            <Button size="sm" variant="outline" disabled={planInfo?.readOnly} onClick={() => setNewItemOpen(true)}>
-              <Plus className="size-3.5" /> Plat
-            </Button>
-            <Button size="sm" variant="outline" disabled={planInfo?.readOnly} onClick={() => setNewTableOpen(true)}>
-              <Plus className="size-3.5" /> Table
-            </Button>
-          </div>
+        <div className="px-3 pt-5">
+          <p className="px-3 pb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+            Gestion
+          </p>
+          <nav className="space-y-1" aria-label="Navigation du restaurant">
+            {navItems.map(({ value, label, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setTab(value)}
+                aria-current={tab === value ? "page" : undefined}
+                className={[
+                  "flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors",
+                  tab === value
+                    ? "bg-primary/10 font-medium text-primary"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                ].join(" ")}
+              >
+                <Icon className="size-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </nav>
         </div>
+
+        <div className="mt-auto border-t p-4">
+          <p className="truncate text-xs font-medium">{staffContext?.fullName ?? user?.name ?? roleLabel}</p>
+          <p className="truncate text-[11px] text-muted-foreground" title={staffContext?.email ?? user?.email ?? undefined}>
+            {staffContext?.email ?? user?.email}
+          </p>
+          <Button variant="ghost" size="sm" className="mt-3 w-full justify-start text-muted-foreground" onClick={handleSignOut}>
+            <LogOut className="size-4" /> Déconnexion
+          </Button>
+        </div>
+      </aside>
+
+      <div className="min-w-0 lg:pl-64">
+        <header className="sticky top-0 z-20 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
+          <div className="flex min-h-16 items-center justify-between gap-4 px-4 sm:px-6">
+            <div className="flex min-w-0 items-center gap-3">
+              <img src={logo} alt="" className="size-9 shrink-0 rounded-xl lg:hidden" />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" className="h-auto max-w-[45vw] flex-col items-start gap-0 px-2 text-left lg:hidden">
+                    <span className="flex max-w-full items-center gap-1.5 truncate text-xs font-semibold">
+                      <Store className="size-3.5 shrink-0 text-primary" />
+                      <span className="truncate">{activeRestaurant.name}</span>
+                      {restaurants.length > 1 && <ChevronDown className="size-3 shrink-0" />}
+                    </span>
+                    <span className="truncate pl-5 text-[11px] text-muted-foreground">{activeNavItem.label}</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="w-56">
+                  <DropdownMenuLabel className="text-xs text-muted-foreground">Mes restaurants</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {restaurants.map((restaurant) => (
+                    <DropdownMenuItem key={restaurant.id} onClick={() => setSelectedId(restaurant.id)}>
+                      <span className="flex-1 truncate">{restaurant.name}</span>
+                      {restaurant.id === activeId && <Check className="size-3.5 text-primary" />}
+                    </DropdownMenuItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => navigate(`/settings?restaurantId=${activeId}`)}>
+                    <Settings className="mr-2 size-3.5 text-muted-foreground" /> Paramètres
+                  </DropdownMenuItem>
+                  {isOwner && (
+                    <>
+                      <DropdownMenuItem onClick={() => navigate("/reports")}>
+                        <BarChart3 className="mr-2 size-3.5 text-muted-foreground" /> Rapports
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setNewRestaurantOpen(true)}>
+                        <Plus className="mr-2 size-3.5" /> Nouveau restaurant
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <div className="hidden min-w-0 lg:block">
+                <p className="truncate text-xs text-muted-foreground">
+                  {activeRestaurant.name} / {activeNavItem.label}
+                </p>
+                <h1 className="truncate text-base font-semibold sm:text-lg">{activeNavItem.label}</h1>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {planInfo && (
+                <Badge variant="secondary" className="hidden sm:inline-flex">
+                  {planInfo.inTrial ? `Essai · ${planInfo.trialDaysLeft}j` : planInfo.planName}
+                </Badge>
+              )}
+              <Button size="sm" disabled={planInfo?.readOnly} onClick={() => setNewOrderOpen(true)}>
+                <ClipboardList className="size-4" /><span className="hidden sm:inline">Nouvelle commande</span>
+              </Button>
+              <Button variant="ghost" size="icon" className="lg:hidden" aria-label="Déconnexion" title="Déconnexion" onClick={handleSignOut}>
+                <LogOut className="size-4" />
+              </Button>
+            </div>
+          </div>
+        </header>
+
+      <div className="mx-auto max-w-[1600px] space-y-6 px-4 py-6 pb-24 sm:px-6 lg:px-8 lg:pb-8">
 
         {/* Trial banner */}
         {planInfo?.inTrial && (
@@ -534,85 +623,93 @@ export default function Dashboard() {
           </div>
         )}
 
-        {/* Quick-access workspace buttons */}
-        <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {[
-            { label: "Caisse",    sub: "POS",           tab: "caisse",   emoji: "💰" },
-            { label: "Cuisine",   sub: "KDS",           tab: "cuisine",  emoji: "🍳" },
-            { label: "Service",   sub: "Salle",         tab: "serveur",  emoji: "🏃" },
-            { label: "Livraison", sub: "GPS livreurs",  tab: "livraison",emoji: "🛵" },
-          ].filter((w) => w.tab !== "livraison" || planInfo?.hasDelivery).map((w) => (
-            <button
-              key={w.tab}
-              onClick={() => setTab(w.tab)}
-              className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-card px-3 py-2.5 text-left hover:border-primary/30 hover:bg-primary/3 transition-colors"
-            >
-              <span className="text-lg leading-none">{w.emoji}</span>
-              <div>
-                <p className="text-xs font-semibold">{w.label}</p>
-                <p className="text-[10px] text-muted-foreground">{w.sub}</p>
-              </div>
-            </button>
-          ))}
-        </div>
-
         {/* Tabs */}
-        <Tabs value={tab} onValueChange={setTab} className="mt-6">
-          <TabsList className="h-8 w-full justify-start overflow-x-auto rounded-md border border-border bg-muted/30 p-0.5 sm:w-auto">
-            {[
-              { value: "overview",    label: "Aperçu" },
-              { value: "orders",      label: "Commandes" },
-              { value: "menu",        label: "Menu" },
-              { value: "tables",      label: "Tables" },
-              { value: "staff",       label: `Équipe (${billableStaffCount}${(planInfo?.maxUsersPerRestaurant ?? -1) >= 0 ? `/${planInfo?.maxUsersPerRestaurant}` : ""})` },
-              { value: "caisse",      label: "💰 Caisse" },
-              { value: "cuisine",     label: "🍳 Cuisine" },
-              { value: "serveur",     label: "🏃 Service" },
-              { value: "livraison",   label: "🛵 Livraison" },
-              { value: "abonnement",  label: "Abonnement" },
-              { value: "audit",       label: "Journal" },
-            ].filter((t) => t.value !== "livraison" || planInfo?.hasDelivery).map((t) => (
-              <TabsTrigger key={t.value} value={t.value} className="h-7 rounded-md px-3 py-1.5 text-xs font-medium transition-colors">
-                {t.label}
-              </TabsTrigger>
-            ))}
+        <Tabs value={tab} onValueChange={setTab}>
+          <TabsList className="hidden">
+            {navItems.map(({ value, label }) => <TabsTrigger key={value} value={value}>{label}</TabsTrigger>)}
           </TabsList>
 
           {/* ── Overview ─────────────────────────────────────────────── */}
           <TabsContent value="overview" className="mt-5 space-y-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <p className="text-sm font-semibold">
+                  Bonjour{staffContext?.fullName ? `, ${staffContext.fullName.trim().split(/\s+/)[0]}` : ""}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Voici le résumé de l’activité de {activeRestaurant.name}.
+                </p>
+              </div>
+              <Badge
+                variant="outline"
+                className={activeRestaurant.isActive
+                  ? "w-fit border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  : "w-fit border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"}
+              >
+                <span className={`mr-1.5 size-1.5 rounded-full ${activeRestaurant.isActive ? "bg-emerald-500" : "bg-amber-500"}`} />
+                {activeRestaurant.isActive ? "Ouvert" : "Fermé"}
+              </Badge>
+            </div>
+
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-lg border border-border bg-card p-4">
-                <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">CA aujourd'hui</p>
-                <p className="mt-1.5 text-2xl font-bold">{kpisPoll.data ? formatFcfa(kpisPoll.data.revenueTodayFcfa) : "—"}</p>
-                <p className="mt-0.5 text-xs text-muted-foreground">{kpisPoll.data?.ordersToday ?? 0} commandes</p>
-              </div>
-              <div className="rounded-lg border border-border bg-card p-4">
-                <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Ticket moyen</p>
-                <p className="mt-1.5 text-2xl font-bold">{kpisPoll.data ? formatFcfa(kpisPoll.data.avgTicketFcfa) : "—"}</p>
-                <p className="mt-0.5 text-xs text-muted-foreground">aujourd'hui</p>
-              </div>
-              <div className="rounded-lg border border-border bg-card p-4">
-                <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Commandes actives</p>
-                <p className="mt-1.5 text-2xl font-bold">{String(kpisPoll.data?.activeOrders ?? 0)}</p>
-                <p className="mt-0.5 text-xs text-muted-foreground">en cours</p>
-              </div>
-              <div className="rounded-lg border border-border bg-card p-4">
-                <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Tables occupées</p>
-                <p className="mt-1.5 text-2xl font-bold">{kpisPoll.data ? `${kpisPoll.data.occupiedTables}/${kpisPoll.data.tableCount}` : "—"}</p>
-                <p className="mt-0.5 text-xs text-muted-foreground">{kpisPoll.data?.menuCount ?? 0} plats au menu</p>
-              </div>
+              {[
+                {
+                  label: "Chiffre d’affaires",
+                  value: kpisPoll.data ? formatFcfa(kpisPoll.data.revenueTodayFcfa) : "—",
+                  detail: `${kpisPoll.data?.ordersToday ?? 0} commandes aujourd’hui`,
+                  icon: Wallet,
+                  iconClass: "bg-primary/10 text-primary",
+                },
+                {
+                  label: "Ticket moyen",
+                  value: kpisPoll.data ? formatFcfa(kpisPoll.data.avgTicketFcfa) : "—",
+                  detail: "Aujourd’hui",
+                  icon: CreditCard,
+                  iconClass: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                },
+                {
+                  label: "Commandes actives",
+                  value: String(kpisPoll.data?.activeOrders ?? 0),
+                  detail: "À traiter",
+                  icon: ClipboardList,
+                  iconClass: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                },
+                {
+                  label: "Tables occupées",
+                  value: kpisPoll.data ? `${kpisPoll.data.occupiedTables}/${kpisPoll.data.tableCount}` : "—",
+                  detail: `${kpisPoll.data?.menuCount ?? 0} plats au menu`,
+                  icon: Store,
+                  iconClass: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                },
+              ].map(({ label, value, detail, icon: Icon, iconClass }) => (
+                <div key={label} className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-muted-foreground">{label}</p>
+                      <p className="mt-2 truncate text-xl font-bold tracking-tight sm:text-2xl">{value}</p>
+                      <p className="mt-1 text-xs text-muted-foreground">{detail}</p>
+                    </div>
+                    <span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${iconClass}`}>
+                      <Icon className="size-4" />
+                    </span>
+                  </div>
+                </div>
+              ))}
             </div>
 
             {/* Revenue chart */}
-            <div className="rounded-lg border border-border bg-card p-4">
-              <p className="mb-3 text-xs font-medium uppercase tracking-widest text-muted-foreground">CA — 7 derniers jours</p>
+            <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02] sm:p-5">
+              <div className="mb-4">
+                <p className="text-sm font-semibold">Évolution du chiffre d’affaires</p>
+                <p className="mt-1 text-xs text-muted-foreground">Sur les 7 derniers jours</p>
+              </div>
               {kpisPoll.data ? <RevenueBars data={kpisPoll.data.revenueSeries} /> : <Skeleton className="h-40" />}
             </div>
 
             {/* Stats row */}
             <div className="grid gap-3 md:grid-cols-3">
               {/* Paiements */}
-              <div className="rounded-lg border border-border bg-card p-4">
+              <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
                 <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold">
                   <CreditCard className="size-3.5 text-muted-foreground" /> Paiements aujourd'hui
                 </p>
@@ -635,7 +732,7 @@ export default function Dashboard() {
               </div>
 
               {/* Canaux */}
-              <div className="rounded-lg border border-border bg-card p-4">
+              <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
                 <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold">
                   <ShoppingBag className="size-3.5 text-muted-foreground" /> Canaux
                 </p>
@@ -656,7 +753,7 @@ export default function Dashboard() {
               </div>
 
               {/* Top plats */}
-              <div className="rounded-lg border border-border bg-card p-4">
+              <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
                 <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold">
                   <Star className="size-3.5 text-muted-foreground" /> Top plats
                 </p>
@@ -677,7 +774,7 @@ export default function Dashboard() {
 
             {/* Recent orders + Team */}
             <div className="grid gap-4 lg:grid-cols-2">
-              <div className="rounded-lg border border-border bg-card p-4">
+              <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
                 <p className="mb-3 text-sm font-semibold">Dernières commandes</p>
                 <div className="space-y-2">
                   {orders.slice(0, 5).map((o) => (
@@ -696,7 +793,7 @@ export default function Dashboard() {
                 </div>
               </div>
 
-              <div className="rounded-lg border border-border bg-card p-4">
+              <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
                 <div className="mb-3 flex items-center justify-between">
                   <p className="text-sm font-semibold">Équipe</p>
                   <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setNewStaffOpen(true)}>
@@ -980,6 +1077,67 @@ export default function Dashboard() {
           </TabsContent>
         </Tabs>
       </div>
+      </div>
+
+      <nav
+        className="fixed inset-x-0 bottom-0 z-40 border-t bg-background/95 px-2 pt-2 backdrop-blur lg:hidden"
+        style={{ paddingBottom: "max(env(safe-area-inset-bottom), 0.5rem)" }}
+        aria-label="Navigation principale"
+      >
+        <div className="mx-auto grid max-w-lg grid-cols-5 gap-1">
+          {mobilePrimaryItems.map(({ value, label, icon: Icon }) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => setTab(value)}
+              aria-current={tab === value ? "page" : undefined}
+              className={[
+                "flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-medium transition-colors",
+                tab === value ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted",
+              ].join(" ")}
+            >
+              <Icon className="size-4" />
+              <span className="max-w-full truncate">{label}</span>
+            </button>
+          ))}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="Plus de sections"
+                aria-current={mobileMoreItems.some((item) => item.value === tab) ? "page" : undefined}
+                className={[
+                  "flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-medium transition-colors",
+                  mobileMoreItems.some((item) => item.value === tab)
+                    ? "bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:bg-muted",
+                ].join(" ")}
+              >
+                <Ellipsis className="size-4" />
+                <span>Plus</span>
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" side="top" className="mb-2 w-56">
+              {mobileMoreItems.map(({ value, label, icon: Icon }) => (
+                <DropdownMenuItem key={value} onClick={() => setTab(value)}>
+                  <Icon className="mr-2 size-4" />
+                  <span className="flex-1">{label}</span>
+                  {tab === value && <Check className="size-3.5 text-primary" />}
+                </DropdownMenuItem>
+              ))}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => navigate(`/settings?restaurantId=${activeId}`)}>
+                <Settings className="mr-2 size-4" /> Paramètres
+              </DropdownMenuItem>
+              {isOwner && (
+                <DropdownMenuItem onClick={() => navigate("/reports")}>
+                  <BarChart3 className="mr-2 size-4" /> Rapports
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </nav>
 
       {/* ── Dialogs ───────────────────────────────────────────────────── */}
       <CreateRestaurantDialog open={newRestaurantOpen} onOpenChange={setNewRestaurantOpen}

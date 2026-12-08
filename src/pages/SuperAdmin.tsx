@@ -14,9 +14,17 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  ArrowLeft, Building2, CircleAlert, Loader2, LogOut, MapPin, RefreshCw,
-  ShieldCheck, Store, Users,
+  Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle,
+} from "@/components/ui/sheet";
+import {
+  ArrowLeft, BadgeDollarSign, Building2, CircleAlert, Clock3, LayoutDashboard,
+  Loader2, LogOut, MapPin, MapPinned, RefreshCw, ScrollText, ShieldCheck, Store, Users,
+  TrendingUp,
 } from "lucide-react";
+import {
+  Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip as RechartsTooltip,
+  XAxis, YAxis,
+} from "recharts";
 import { CircleMarker, MapContainer, Popup, TileLayer, useMap } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 import { useEffect, useMemo, useState } from "react";
@@ -38,6 +46,7 @@ type AdminPlan = {
   max_restaurants: number | null;
   max_tables_per_restaurant: number | null;
   max_users_per_restaurant: number | null;
+  features: string[] | string | null;
 };
 
 type AdminAccount = {
@@ -55,6 +64,15 @@ type AdminAccount = {
   plan_name: string | null;
   effective_price_fcfa: number | null;
   custom_price_fcfa: number | null;
+  effective_max_restaurants: number | null;
+  effective_max_tables: number | null;
+  effective_max_users: number | null;
+  current_period_end: string | null;
+  billing_months: number | null;
+  billing_total_fcfa: string | null;
+  plan_features: string[] | string | null;
+  effective_features: string[] | string | null;
+  custom_features: string[] | string | null;
   subscription_status: string | null;
   trial_ends_at: string | null;
   override_max_restaurants: number | null;
@@ -63,6 +81,31 @@ type AdminAccount = {
   override_expires_at: string | null;
   override_reason: string | null;
 };
+
+const subscriptionFeatures = [
+  { code: "qr_orders", label: "Commande par QR code", category: "Fonctionnalités principales" },
+  { code: "service", label: "Service en salle", category: "Fonctionnalités principales" },
+  { code: "cash_payment", label: "Paiement en espèces", category: "Fonctionnalités principales" },
+  { code: "mobile_money", label: "Paiement Mobile Money", category: "Fonctionnalités principales" },
+  { code: "basic_reports", label: "Rapports des 3 derniers jours", category: "Rapports" },
+  { code: "full_reports", label: "Rapports complets et historiques", category: "Rapports" },
+  { code: "delivery", label: "Module de livraison", category: "Modules" },
+  { code: "inventory", label: "Gestion du stock (à déployer)", category: "Modules" },
+  { code: "ai_suggestions", label: "Suggestions IA (à déployer)", category: "Modules" },
+  { code: "advanced_kds", label: "KDS avancé (à déployer)", category: "Modules" },
+  { code: "custom_permissions", label: "Permissions sur-mesure (à déployer)", category: "Modules" },
+] as const;
+
+function parseFeatureList(value: string[] | string | null | undefined): string[] {
+  if (Array.isArray(value)) return value.filter((feature) => typeof feature === "string");
+  if (!value) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((feature): feature is string => typeof feature === "string") : [];
+  } catch {
+    throw new Error("Les fonctionnalités de l’abonnement sont illisibles.");
+  }
+}
 
 type AdminRestaurant = {
   id: string;
@@ -91,6 +134,112 @@ type AuditEntry = {
   admin_email: string;
 };
 
+type AdminSubscriptionPayment = {
+  id: string;
+  owner_id: string;
+  owner_name: string;
+  owner_email: string;
+  plan_name: string;
+  amount_fcfa: string;
+  payment_method: "cash" | "mobile_money" | "bank_transfer" | "other";
+  reference: string | null;
+  note: string | null;
+  paid_at: string;
+  created_at: string;
+  recorded_by_name: string;
+};
+
+type AdminFinancialOverview = {
+  period: "month" | "30days" | "year" | "all";
+  collected: { total_fcfa: string; payment_count: number };
+  byPlan: {
+    plan_name: string;
+    collected_fcfa: string;
+    payment_count: number;
+    forecast_fcfa: string;
+    active_count: number;
+  }[];
+  payments: AdminSubscriptionPayment[];
+  activeSubscriptions: {
+    owner_id: string;
+    owner_name: string;
+    owner_email: string;
+    plan_name: string;
+    monthly_price_fcfa: string;
+    billing_months: number;
+    forecast_fcfa: string;
+    current_period_end: string | null;
+  }[];
+};
+
+type AdminDashboardData = {
+  period: "7days" | "30days" | "12months";
+  metrics: {
+    new_accounts: number;
+    previous_accounts: number;
+    new_restaurants: number;
+    previous_restaurants: number;
+    active_subscriptions: number;
+    trial_subscriptions: number;
+    expiring_soon: number;
+    expired_subscriptions: number;
+    cancelled_subscriptions: number;
+    suspended_accounts: number;
+    monthly_recurring_fcfa: string;
+    current_period_forecast_fcfa: string;
+    collected_fcfa: string;
+    payment_count: number;
+  };
+  byPlan: {
+    plan_name: string;
+    active_count: number;
+    trial_count: number;
+    monthly_recurring_fcfa: string;
+  }[];
+  trends: {
+    bucket: string;
+    new_accounts: number;
+    subscription_changes: number;
+    collected_fcfa: string;
+  }[];
+  alerts: {
+    owner_id: string;
+    owner_name: string;
+    owner_email: string;
+    plan_name: string | null;
+    type: "suspended" | "trial_ending" | "subscription_ending" | "expired";
+    due_at: string | null;
+  }[];
+  recentPayments: AdminSubscriptionPayment[];
+};
+
+function formatFcfa(value: string | number | null | undefined) {
+  const amount = Number(value ?? 0);
+  return Number.isFinite(amount) ? `${amount.toLocaleString("fr-FR")} FCFA` : "—";
+}
+
+function formatTrendDate(value: string, period: AdminDashboardData["period"]) {
+  const date = new Date(`${value.slice(0, 10)}T12:00:00`);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleDateString("fr-FR", period === "12months"
+    ? { month: "short", year: "2-digit" }
+    : { day: "2-digit", month: "short" });
+}
+
+function paymentMethodLabel(method: AdminSubscriptionPayment["payment_method"]) {
+  switch (method) {
+    case "cash": return "Espèces";
+    case "mobile_money": return "Mobile Money";
+    case "bank_transfer": return "Virement";
+    case "other": return "Autre";
+  }
+}
+
+function localDateInputValue(date = new Date()) {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 10);
+}
+
 function FitRestaurantMarkers({ restaurants }: { restaurants: AdminRestaurant[] }) {
   const map = useMap();
   useEffect(() => {
@@ -117,6 +266,33 @@ function formatDate(value: string | null | undefined) {
   return Number.isNaN(date.getTime())
     ? "—"
     : date.toLocaleString("fr-FR", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function formatRemaining(value: string | null | undefined) {
+  if (!value) return "Échéance inconnue";
+  const timestamp = new Date(value).getTime();
+  if (Number.isNaN(timestamp)) return "Échéance inconnue";
+  const difference = timestamp - Date.now();
+  if (difference <= 0) return "Expiré";
+  const days = Math.floor(difference / 86_400_000);
+  const hours = Math.floor((difference % 86_400_000) / 3_600_000);
+  if (days === 0) return `Moins d’un jour (${hours} h restantes)`;
+  return `${days} jour${days === 1 ? "" : "s"}${hours ? ` et ${hours} h` : ""} restants`;
+}
+
+function formatLimit(value: number | null | undefined) {
+  if (value == null || value < 0) return "Illimité";
+  return value.toLocaleString("fr-FR");
+}
+
+function subscriptionStatusLabel(status: string | null | undefined) {
+  switch (status) {
+    case "trial": return "Essai";
+    case "active": return "Actif";
+    case "expired": return "Expiré";
+    case "cancelled": return "Annulé";
+    default: return "Sans abonnement";
+  }
 }
 
 function askReason(action: string) {
@@ -420,7 +596,22 @@ function SuperAdminDashboard({
   signOut: () => Promise<void>;
 }) {
   const [createOpen, setCreateOpen] = useState(false);
-  const [overrideAccount, setOverrideAccount] = useState<AdminAccount | null>(null);
+  const [paymentOpen, setPaymentOpen] = useState(false);
+  const [paymentOwnerId, setPaymentOwnerId] = useState("");
+  const [paymentAmount, setPaymentAmount] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState<AdminSubscriptionPayment["payment_method"]>("mobile_money");
+  const [paymentDate, setPaymentDate] = useState(localDateInputValue());
+  const [paymentReference, setPaymentReference] = useState("");
+  const [paymentNote, setPaymentNote] = useState("");
+  const [paymentConfirmed, setPaymentConfirmed] = useState(false);
+  const [revenuePeriod, setRevenuePeriod] = useState<AdminFinancialOverview["period"]>("month");
+  const [dashboardPeriod, setDashboardPeriod] = useState<AdminDashboardData["period"]>("30days");
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [selectedAccount, setSelectedAccount] = useState<AdminAccount | null>(null);
+  const [detailPlanId, setDetailPlanId] = useState("");
+  const [detailStatus, setDetailStatus] = useState<"trial" | "active" | "expired" | "cancelled">("active");
+  const [detailFeatures, setDetailFeatures] = useState<string[]>([]);
+  const [detailMonths, setDetailMonths] = useState("1");
   const [busy, setBusy] = useState(false);
   const [accountSearch, setAccountSearch] = useState("");
   const [restaurantSearch, setRestaurantSearch] = useState("");
@@ -434,14 +625,24 @@ function SuperAdminDashboard({
   const [overrideTables, setOverrideTables] = useState("");
   const [overrideUsers, setOverrideUsers] = useState("");
   const [overridePrice, setOverridePrice] = useState("");
-  const [overrideExpiry, setOverrideExpiry] = useState("");
-  const [overrideReason, setOverrideReason] = useState("");
 
   const overviewPoll = usePollAction<AdminOverview>(api.superAdmin.overview, {});
   const accountsPoll = usePollAction<AdminAccount[]>(api.superAdmin.listAccounts, {});
   const restaurantsPoll = usePollAction<AdminRestaurant[]>(api.superAdmin.listRestaurants, {});
   const plansPoll = usePollAction<AdminPlan[]>(api.superAdmin.listPlans, {});
   const auditPoll = usePollAction<AuditEntry[]>(api.superAdmin.listAudit, {});
+  const financialPoll = usePollAction<AdminFinancialOverview>(
+    api.superAdmin.financialOverview,
+    { period: revenuePeriod },
+    15_000,
+    activeTab === "revenue",
+  );
+  const dashboardPoll = usePollAction<AdminDashboardData>(
+    api.superAdmin.dashboardOverview,
+    { period: dashboardPeriod },
+    30_000,
+    activeTab === "dashboard",
+  );
 
   const createOwner = useAction<{
     fullName: string;
@@ -467,17 +668,23 @@ function SuperAdminDashboard({
     ownerId: string;
     planId: string;
     status: "trial" | "active" | "expired" | "cancelled";
+    durationMonths?: number;
+    customPriceFcfa?: number | null;
+    maxRestaurants?: number | null;
+    maxTablesPerRestaurant?: number | null;
+    maxUsersPerRestaurant?: number | null;
+    features?: string[];
     reason: string;
   }, { ok: true }>(api.superAdmin.updateSubscription);
-  const updateEntitlements = useAction<{
+  const recordSubscriptionPayment = useAction<{
     ownerId: string;
-    maxRestaurants: number | null;
-    maxTablesPerRestaurant: number | null;
-    maxUsersPerRestaurant: number | null;
-    customPriceFcfa: number | null;
-    expiresAt: string | null;
-    reason: string;
-  }, { ok: true }>(api.superAdmin.updateEntitlements);
+    amountFcfa: number;
+    paymentMethod: AdminSubscriptionPayment["payment_method"];
+    reference: string | null;
+    note: string | null;
+    paidAt: string;
+    confirmed: true;
+  }, { ok: true; paymentId: string }>(api.superAdmin.recordSubscriptionPayment);
   const assignRestaurantOwner = useAction<{
     restaurantId: string;
     ownerId: string;
@@ -488,6 +695,25 @@ function SuperAdminDashboard({
   const restaurants = restaurantsPoll.data ?? [];
   const plans = plansPoll.data ?? [];
   const overview = overviewPoll.data;
+  const financialOverview = financialPoll.data;
+  const dashboard = dashboardPoll.data;
+  const detailAccount = selectedAccount
+    ? accounts.find((account) => account.id === selectedAccount.id) ?? selectedAccount
+    : null;
+  const detailRestaurants = detailAccount
+    ? restaurants.filter((restaurant) => restaurant.owner_id === detailAccount.id)
+    : [];
+  const currentPlan = plans.find((plan) => plan.id === detailAccount?.plan_id);
+  const currentLimits = [
+    ["Restaurants", detailAccount?.effective_max_restaurants ?? currentPlan?.max_restaurants],
+    ["Tables par restaurant", detailAccount?.effective_max_tables ?? currentPlan?.max_tables_per_restaurant],
+    ["Utilisateurs par restaurant", detailAccount?.effective_max_users ?? currentPlan?.max_users_per_restaurant],
+  ] as const;
+  const detailPlan = plans.find((plan) => plan.id === detailPlanId);
+  const detailMonthlyPrice = overridePrice.trim()
+    ? Number(overridePrice)
+    : Number(detailPlan?.price_fcfa ?? detailAccount?.effective_price_fcfa ?? 0);
+  const detailTotal = detailMonthlyPrice * Number(detailMonths);
   const locatedRestaurants = useMemo(
     () => restaurants.filter((restaurant) =>
       restaurant.latitude !== null &&
@@ -512,6 +738,8 @@ function SuperAdminDashboard({
     restaurantsPoll.refresh();
     plansPoll.refresh();
     auditPoll.refresh();
+    financialPoll.refresh();
+    dashboardPoll.refresh();
   };
 
   const runAdminAction = async (action: () => Promise<unknown>, successMessage: string) => {
@@ -555,66 +783,119 @@ function SuperAdminDashboard({
     setRestaurantPhone("");
   };
 
-  const handleOverride = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleRecordPayment = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!overrideAccount || !overrideReason.trim()) return;
+    const amountFcfa = Number(paymentAmount);
+    if (
+      !paymentOwnerId ||
+      !Number.isSafeInteger(amountFcfa) ||
+      amountFcfa <= 0 ||
+      amountFcfa > 1_000_000_000 ||
+      !paymentDate ||
+      !paymentConfirmed
+    ) {
+      toast.error("Choisissez un client, un montant valide et confirmez la réception du paiement.");
+      return;
+    }
+    const paidAt = new Date(`${paymentDate}T12:00:00`);
+    if (Number.isNaN(paidAt.getTime())) {
+      toast.error("La date de réception du paiement est invalide.");
+      return;
+    }
+    const saved = await runAdminAction(
+      () => recordSubscriptionPayment({
+        ownerId: paymentOwnerId,
+        amountFcfa,
+        paymentMethod,
+        reference: paymentReference.trim() || null,
+        note: paymentNote.trim() || null,
+        paidAt: paidAt.toISOString(),
+        confirmed: true,
+      }),
+      "Paiement reçu enregistré.",
+    );
+    if (saved) {
+      setPaymentOpen(false);
+      setPaymentOwnerId("");
+      setPaymentAmount("");
+      setPaymentMethod("mobile_money");
+      setPaymentDate(localDateInputValue());
+      setPaymentReference("");
+      setPaymentNote("");
+      setPaymentConfirmed(false);
+    }
+  };
+
+  const openAccountDetails = (account: AdminAccount) => {
+    setSelectedAccount(account);
+    setDetailPlanId(account.plan_id ?? plans[0]?.id ?? "");
+    setDetailFeatures(parseFeatureList(account.effective_features ?? account.plan_features));
+    setDetailMonths("1");
+    const hasActiveOverride = !account.override_expires_at ||
+      new Date(account.override_expires_at).getTime() > Date.now();
+    setOverrideRestaurants(
+      !hasActiveOverride || account.override_max_restaurants == null ? "" : String(account.override_max_restaurants),
+    );
+    setOverrideTables(
+      !hasActiveOverride || account.override_max_tables == null ? "" : String(account.override_max_tables),
+    );
+    setOverrideUsers(
+      !hasActiveOverride || account.override_max_users == null ? "" : String(account.override_max_users),
+    );
+    setOverridePrice(
+      account.custom_price_fcfa != null &&
+        hasActiveOverride
+        ? String(account.custom_price_fcfa)
+        : "",
+    );
+    setDetailStatus(
+      account.subscription_status === "trial" ||
+        account.subscription_status === "expired" ||
+        account.subscription_status === "cancelled"
+        ? account.subscription_status
+        : "active",
+    );
+  };
+
+  const applyDetailSubscription = async () => {
+    if (!selectedAccount || !detailPlanId) {
+      toast.error("Choisissez un plan avant d’enregistrer.");
+      return;
+    }
     const parseLimit = (value: string) => {
       if (!value.trim()) return null;
       const parsed = Number(value);
-      return Number.isInteger(parsed) && parsed >= -1 && parsed <= 10000
-        ? parsed
-        : Number.NaN;
+      return Number.isInteger(parsed) && parsed >= -1 && parsed <= 10000 ? parsed : Number.NaN;
     };
     const maxRestaurants = parseLimit(overrideRestaurants);
     const maxTablesPerRestaurant = parseLimit(overrideTables);
     const maxUsersPerRestaurant = parseLimit(overrideUsers);
-    const customPriceFcfa = overridePrice.trim() ? Number(overridePrice) : null;
-    if (Number.isNaN(maxRestaurants) || Number.isNaN(maxTablesPerRestaurant) || Number.isNaN(maxUsersPerRestaurant)) {
-      toast.error("Les limites doivent être des entiers entre -1 et 10 000.");
-      return;
-    }
     if (
-      customPriceFcfa !== null &&
-      (!Number.isSafeInteger(customPriceFcfa) || customPriceFcfa < 0 || customPriceFcfa > 1_000_000_000)
+      Number.isNaN(maxRestaurants) || Number.isNaN(maxTablesPerRestaurant) ||
+      Number.isNaN(maxUsersPerRestaurant) ||
+      !Number.isInteger(Number(detailMonths)) || Number(detailMonths) < 1 || Number(detailMonths) > 120 ||
+      !Number.isSafeInteger(detailMonthlyPrice) || detailMonthlyPrice < 0 || detailMonthlyPrice > 1_000_000_000
     ) {
-      toast.error("Le prix personnalisé doit être un montant entier entre 0 et 1 000 000 000 FCFA.");
+      toast.error("Vérifiez le prix, la durée et les limites saisis.");
       return;
     }
-    const saved = await runAdminAction(
-      () => updateEntitlements({
-        ownerId: overrideAccount.id,
+    const reason = askReason(`modifier l’abonnement de ${selectedAccount.full_name}`);
+    if (!reason) return;
+    await runAdminAction(
+      () => updateSubscription({
+        ownerId: selectedAccount.id,
+        planId: detailPlanId,
+        status: detailStatus,
+        durationMonths: Number(detailMonths),
+        customPriceFcfa: overridePrice.trim() ? detailMonthlyPrice : null,
         maxRestaurants,
         maxTablesPerRestaurant,
         maxUsersPerRestaurant,
-        customPriceFcfa,
-        expiresAt: overrideExpiry ? new Date(overrideExpiry).toISOString() : null,
-        reason: overrideReason.trim(),
+        features: detailFeatures,
+        reason,
       }),
-      "Abonnement personnalisé enregistré.",
+      "Abonnement mis à jour.",
     );
-    if (saved) setOverrideAccount(null);
-  };
-
-  const openOverride = (account: AdminAccount) => {
-    setOverrideAccount(account);
-    setOverrideRestaurants(
-      account.override_max_restaurants == null ? "" : String(account.override_max_restaurants),
-    );
-    setOverrideTables(
-      account.override_max_tables == null ? "" : String(account.override_max_tables),
-    );
-    setOverrideUsers(
-      account.override_max_users == null ? "" : String(account.override_max_users),
-    );
-    setOverridePrice(
-      account.custom_price_fcfa == null ? "" : String(account.custom_price_fcfa),
-    );
-    setOverrideExpiry(
-      account.override_expires_at
-        ? new Date(account.override_expires_at).toISOString().slice(0, 10)
-        : "",
-    );
-    setOverrideReason("");
   };
 
   if (!user?.isSuperAdmin) {
@@ -636,47 +917,125 @@ function SuperAdminDashboard({
     );
   }
 
-  const loading = !overviewPoll.hasLoaded && !overviewPoll.error;
   const pollError = overviewPoll.error || accountsPoll.error || restaurantsPoll.error || plansPoll.error;
+  const navItems = [
+    { value: "dashboard", label: "Tableau de bord", icon: LayoutDashboard },
+    { value: "accounts", label: "Propriétaires", icon: Users },
+    { value: "revenue", label: "Revenus abonnements", icon: BadgeDollarSign },
+    { value: "restaurants", label: "Restaurants", icon: Store },
+    { value: "map", label: "Carte", icon: MapPinned },
+    { value: "audit", label: "Journal d’audit", icon: ScrollText },
+  ];
 
   return (
-    <main className="min-h-screen bg-background">
-      <header className="border-b border-border/70 bg-card/80">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-4 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
-              <ShieldCheck className="size-5" />
-            </div>
-            <div>
-              <p className="text-sm font-semibold">ChopMboa · Administration SaaS</p>
-              <p className="text-xs text-muted-foreground">{user.email}</p>
-            </div>
+    <main className="min-h-screen bg-muted/40">
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col border-r bg-card lg:flex">
+        <Link to="/" className="flex h-16 items-center gap-3 border-b px-5">
+          <div className="flex size-9 items-center justify-center rounded-xl bg-primary text-primary-foreground">
+            <ShieldCheck className="size-5" />
           </div>
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={refreshAll} disabled={busy}>
-              <RefreshCw className="size-4" /> Actualiser
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => void signOut()}>
-              <LogOut className="size-4" /> Déconnexion
-            </Button>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-bold">ChopMboa</p>
+            <p className="text-xs text-muted-foreground">Administration SaaS</p>
           </div>
+        </Link>
+        <div className="px-3 pt-6">
+          <p className="px-3 pb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+            Gestion
+          </p>
+          <nav className="space-y-1" aria-label="Navigation administration">
+            {navItems.map(({ value, label, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setActiveTab(value)}
+                aria-current={activeTab === value ? "page" : undefined}
+                className={[
+                  "flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition-colors",
+                  activeTab === value
+                    ? "bg-primary/10 font-medium text-primary"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                ].join(" ")}
+              >
+                <Icon className="size-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </nav>
         </div>
-      </header>
-
-      <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-          <div>
-            <p className="text-xs font-medium uppercase tracking-[0.16em] text-primary">Pilotage plateforme</p>
-            <h1 className="mt-2 text-2xl font-bold tracking-tight">Vue d’ensemble</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Gestion SaaS et activité agrégée, sans accès aux commandes ni aux menus.
-            </p>
-          </div>
-          <Button onClick={() => setCreateOpen(true)}>
-            <Users className="size-4" /> Créer un propriétaire
+        <div className="mt-auto border-t p-4">
+          <p className="truncate text-xs text-muted-foreground" title={user.email ?? undefined}>{user.email}</p>
+          <Button variant="ghost" size="sm" className="mt-3 w-full justify-start" onClick={() => void signOut()}>
+            <LogOut className="size-4" /> Déconnexion
           </Button>
         </div>
+      </aside>
 
+      <div className="min-w-0 lg:pl-64">
+        <header className="sticky top-0 z-20 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
+          <div className="flex min-h-16 items-center justify-between gap-4 px-4 sm:px-6">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary lg:hidden">
+                <ShieldCheck className="size-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs text-muted-foreground">Administration / {navItems.find((item) => item.value === activeTab)?.label}</p>
+                <h1 className="truncate text-base font-semibold sm:text-lg">
+                  {activeTab === "dashboard" ? "Tableau de bord"
+                    : activeTab === "accounts" ? "Gestion des propriétaires"
+                    : activeTab === "revenue" ? "Abonnements & revenus"
+                      : activeTab === "restaurants" ? "Restaurants"
+                        : activeTab === "map" ? "Carte des restaurants" : "Journal d’audit"}
+                </h1>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button variant="outline" size="sm" onClick={refreshAll} disabled={busy}>
+                <RefreshCw className="size-4" /><span className="hidden sm:inline">Actualiser</span>
+              </Button>
+              {(activeTab === "accounts" || activeTab === "dashboard") && (
+                <Button size="sm" onClick={() => setCreateOpen(true)}>
+                  <Users className="size-4" /><span className="hidden sm:inline">Créer un propriétaire</span>
+                </Button>
+              )}
+              {(activeTab === "revenue" || activeTab === "dashboard") && (
+                <Button size="sm" onClick={() => setPaymentOpen(true)} disabled={!accounts.length}>
+                  <BadgeDollarSign className="size-4" /><span className="hidden sm:inline">Enregistrer un paiement</span>
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="icon"
+                className="lg:hidden"
+                aria-label="Déconnexion"
+                title="Déconnexion"
+                onClick={() => void signOut()}
+              >
+                <LogOut className="size-4" />
+              </Button>
+            </div>
+          </div>
+          <div className="border-t px-3 py-2 lg:hidden">
+            <nav className="flex gap-1 overflow-x-auto" aria-label="Navigation administration">
+              {navItems.map(({ value, label, icon: Icon }) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setActiveTab(value)}
+                  aria-current={activeTab === value ? "page" : undefined}
+                  className={[
+                    "flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-xs font-medium",
+                    activeTab === value ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted",
+                  ].join(" ")}
+                >
+                  <Icon className="size-3.5" />{label}
+                </button>
+              ))}
+            </nav>
+          </div>
+        </header>
+
+        <div className="mx-auto max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
         {pollError && (
           <div role="alert" className="flex items-start gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
             <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
@@ -687,26 +1046,349 @@ function SuperAdminDashboard({
           </div>
         )}
 
-        {loading ? (
-          <div className="flex min-h-48 items-center justify-center text-sm text-muted-foreground">
-            <Loader2 className="mr-2 size-4 animate-spin" /> Chargement des indicateurs…
-          </div>
-        ) : overview ? (
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <MetricCard title="Propriétaires actifs" value={`${overview.accounts.active} / ${overview.accounts.total}`} detail={`${overview.accounts.admin_created} créés par l’administration`} icon={<Users />} />
-            <MetricCard title="Restaurants" value={`${overview.restaurants.active} / ${overview.restaurants.total}`} detail={`${overview.restaurants.located} avec coordonnées GPS`} icon={<Store />} />
-            <MetricCard title="Utilisation · 30 jours" value={overview.usage.active_30_days} detail={`${overview.usage.actions_30_days} actions agrégées · ${overview.usage.active_today} aujourd’hui`} icon={<RefreshCw />} />
-            <MetricCard title="Abonnements" value={overview.subscriptions.total} detail={`${overview.subscriptions.trial} essais · ${overview.subscriptions.expired} expirés`} icon={<Building2 />} />
-          </div>
-        ) : null}
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
 
-        <Tabs defaultValue="accounts" className="space-y-4">
-          <TabsList className="h-auto w-full justify-start overflow-x-auto sm:w-auto">
-            <TabsTrigger value="accounts">Propriétaires</TabsTrigger>
-            <TabsTrigger value="restaurants">Restaurants</TabsTrigger>
-            <TabsTrigger value="map">Carte</TabsTrigger>
-            <TabsTrigger value="audit">Journal d’audit</TabsTrigger>
-          </TabsList>
+          <TabsContent value="dashboard" className="space-y-5">
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+              <div>
+                <p className="text-sm text-muted-foreground">Vue générale de votre activité SaaS</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Les revenus encaissés sont les paiements confirmés manuellement. Aucun chiffre d’affaires des restaurants n’est affiché ici.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Label htmlFor="dashboard-period" className="whitespace-nowrap">Période</Label>
+                <select
+                  id="dashboard-period"
+                  className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                  value={dashboardPeriod}
+                  onChange={(event) => setDashboardPeriod(event.target.value as AdminDashboardData["period"])}
+                >
+                  <option value="7days">7 derniers jours</option>
+                  <option value="30days">30 derniers jours</option>
+                  <option value="12months">12 derniers mois</option>
+                </select>
+              </div>
+            </div>
+
+            {dashboardPoll.error && (
+              <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
+                Impossible de charger les indicateurs du tableau de bord : {dashboardPoll.error.message}
+              </div>
+            )}
+
+            {(dashboardPoll.loading && !dashboard) || (overviewPoll.loading && !overview) ? (
+              <div className="flex min-h-48 items-center justify-center text-sm text-muted-foreground">
+                <Loader2 className="mr-2 size-4 animate-spin" /> Chargement du tableau de bord…
+              </div>
+            ) : dashboard && overview ? (
+              <>
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <MetricCard
+                    title="Propriétaires"
+                    value={`${overview.accounts.active} / ${overview.accounts.total}`}
+                    detail={`${overview.accounts.admin_created} créés par l’administration`}
+                    icon={<Users />}
+                  />
+                  <MetricCard
+                    title="Nouveaux propriétaires"
+                    value={dashboard.metrics.new_accounts}
+                    detail={`${dashboard.metrics.previous_accounts} sur la période précédente`}
+                    icon={<TrendingUp />}
+                  />
+                  <MetricCard
+                    title="Abonnements actifs"
+                    value={dashboard.metrics.active_subscriptions}
+                    detail={`${dashboard.metrics.trial_subscriptions} essais BUSINESS en cours`}
+                    icon={<Building2 />}
+                  />
+                  <MetricCard
+                    title="Revenu mensuel récurrent estimé"
+                    value={formatFcfa(dashboard.metrics.monthly_recurring_fcfa)}
+                    detail="Calculé sur les abonnements actifs, hors essais"
+                    icon={<BadgeDollarSign />}
+                  />
+                  <MetricCard
+                    title="Encaissé sur la période"
+                    value={formatFcfa(dashboard.metrics.collected_fcfa)}
+                    detail={`${dashboard.metrics.payment_count} paiement(s) confirmé(s)`}
+                    icon={<BadgeDollarSign />}
+                  />
+                  <MetricCard
+                    title="Restaurants"
+                    value={`${overview.restaurants.active} / ${overview.restaurants.total}`}
+                    detail={`${dashboard.metrics.new_restaurants} nouveau(x) · ${dashboard.metrics.previous_restaurants} sur la période précédente`}
+                    icon={<Store />}
+                  />
+                  <MetricCard
+                    title="Échéances dans les 7 jours"
+                    value={dashboard.metrics.expiring_soon}
+                    detail={`${dashboard.metrics.expired_subscriptions} expiré(s) · ${dashboard.metrics.cancelled_subscriptions} annulé(s)`}
+                    icon={<Clock3 />}
+                  />
+                  <MetricCard
+                    title="Activité · 30 jours"
+                    value={overview.usage.active_30_days}
+                    detail={`${overview.usage.actions_30_days} actions agrégées · ${overview.usage.active_today} aujourd’hui`}
+                    icon={<RefreshCw />}
+                  />
+                </div>
+
+                <div className="grid gap-4 xl:grid-cols-2">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Évolution de la plateforme</CardTitle>
+                      <CardDescription>
+                        Nouveaux propriétaires et modifications d’abonnement enregistrées par l’administration.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <div className="h-72 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <AreaChart data={dashboard.trends} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+                            <defs>
+                              <linearGradient id="adminAccountsFill" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="var(--primary)" stopOpacity={0.28} />
+                                <stop offset="95%" stopColor="var(--primary)" stopOpacity={0} />
+                              </linearGradient>
+                              <linearGradient id="adminSubscriptionsFill" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="var(--chart-3)" stopOpacity={0.2} />
+                                <stop offset="95%" stopColor="var(--chart-3)" stopOpacity={0} />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                            <XAxis
+                              dataKey="bucket"
+                              tickFormatter={(value: string) => formatTrendDate(value, dashboardPeriod)}
+                              tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                              minTickGap={20}
+                            />
+                            <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "var(--muted-foreground)" }} />
+                            <RechartsTooltip
+                              labelFormatter={(value) => formatTrendDate(String(value), dashboardPeriod)}
+                              contentStyle={{ background: "var(--popover)", borderColor: "var(--border)", borderRadius: 8 }}
+                            />
+                            <Area
+                              type="monotone"
+                              dataKey="new_accounts"
+                              name="Nouveaux propriétaires"
+                              stroke="var(--primary)"
+                              fill="url(#adminAccountsFill)"
+                              strokeWidth={2}
+                            />
+                            <Area
+                              type="monotone"
+                              dataKey="subscription_changes"
+                              name="Changements d’abonnement"
+                              stroke="var(--chart-3)"
+                              fill="url(#adminSubscriptionsFill)"
+                              strokeWidth={2}
+                            />
+                            <Legend />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Encaissements SaaS</CardTitle>
+                      <CardDescription>
+                        Paiements d’abonnement confirmés et enregistrés par l’équipe, en FCFA.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <div className="h-72 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <AreaChart data={dashboard.trends} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                            <defs>
+                              <linearGradient id="adminRevenueFill" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="var(--primary)" stopOpacity={0.3} />
+                                <stop offset="95%" stopColor="var(--primary)" stopOpacity={0} />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                            <XAxis
+                              dataKey="bucket"
+                              tickFormatter={(value: string) => formatTrendDate(value, dashboardPeriod)}
+                              tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                              minTickGap={20}
+                            />
+                            <YAxis
+                              tickFormatter={(value: number) => value >= 1_000_000
+                                ? `${(value / 1_000_000).toFixed(1)}M`
+                                : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value)}
+                              tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                            />
+                            <RechartsTooltip
+                              labelFormatter={(value) => formatTrendDate(String(value), dashboardPeriod)}
+                              formatter={(value) => [formatFcfa(Number(value)), "Encaissé"]}
+                              contentStyle={{ background: "var(--popover)", borderColor: "var(--border)", borderRadius: 8 }}
+                            />
+                            <Area
+                              type="monotone"
+                              dataKey="collected_fcfa"
+                              name="Encaissé"
+                              stroke="var(--primary)"
+                              fill="url(#adminRevenueFill)"
+                              strokeWidth={2}
+                            />
+                            <Legend />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </CardContent>
+                  </Card>
+                </div>
+
+                <div className="grid gap-4 xl:grid-cols-2">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Abonnements par plan</CardTitle>
+                      <CardDescription>
+                        Répartition actuelle, revenus mensuels récurrents estimés ; essais séparés des abonnements payants.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      {dashboard.byPlan.map((plan) => (
+                        <div key={plan.plan_name} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
+                          <div>
+                            <p className="font-medium">{plan.plan_name}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {plan.active_count} actif(s) · {plan.trial_count} essai(s)
+                            </p>
+                          </div>
+                          <p className="text-sm font-semibold">{formatFcfa(plan.monthly_recurring_fcfa)} / mois</p>
+                        </div>
+                      ))}
+                      {!dashboard.byPlan.length && (
+                        <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                          Aucun abonnement attribué.
+                        </p>
+                      )}
+                      <div className="rounded-lg bg-primary/5 p-3">
+                        <p className="text-xs text-muted-foreground">Prévisionnel des cycles actifs (non encaissé)</p>
+                        <p className="mt-1 font-semibold">{formatFcfa(dashboard.metrics.current_period_forecast_fcfa)}</p>
+                      </div>
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>À surveiller</CardTitle>
+                      <CardDescription>
+                        Comptes suspendus, abonnements expirés et échéances prochaines.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-2">
+                      {dashboard.alerts.slice(0, 7).map((alert) => {
+                        const account = accounts.find((item) => item.id === alert.owner_id);
+                        const label = alert.type === "suspended" ? "Compte suspendu"
+                          : alert.type === "trial_ending" ? "Essai bientôt terminé"
+                            : alert.type === "subscription_ending" ? "Abonnement bientôt expiré"
+                              : "Abonnement expiré";
+                        return (
+                          <button
+                            key={`${alert.owner_id}-${alert.type}`}
+                            type="button"
+                            className="flex w-full items-center justify-between gap-3 rounded-lg border p-3 text-left transition-colors hover:bg-muted/60"
+                            onClick={() => account && openAccountDetails(account)}
+                          >
+                            <span className="min-w-0">
+                              <span className="block truncate text-sm font-medium">{alert.owner_name}</span>
+                              <span className="block truncate text-xs text-muted-foreground">
+                                {label}{alert.plan_name ? ` · ${alert.plan_name}` : ""}
+                              </span>
+                            </span>
+                            <span className="shrink-0 text-right text-xs text-muted-foreground">
+                              {alert.due_at ? formatDate(alert.due_at) : "Voir le compte"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {!dashboard.alerts.length && (
+                        <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                          Aucun compte ou abonnement ne nécessite d’attention.
+                        </p>
+                      )}
+                      {dashboard.metrics.suspended_accounts > 0 && (
+                        <p className="text-xs text-muted-foreground">
+                          {dashboard.metrics.suspended_accounts} compte(s) suspendu(s) au total.
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                </div>
+
+                <div className="grid gap-4 xl:grid-cols-2">
+                  <Card>
+                    <CardHeader className="flex flex-row items-start justify-between gap-3">
+                      <div>
+                        <CardTitle>Paiements récents</CardTitle>
+                        <CardDescription>Derniers paiements d’abonnement confirmés.</CardDescription>
+                      </div>
+                      <Button variant="outline" size="sm" onClick={() => setActiveTab("revenue")}>
+                        Voir les revenus
+                      </Button>
+                    </CardHeader>
+                    <CardContent className="space-y-2">
+                      {dashboard.recentPayments.map((payment) => (
+                        <div key={payment.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium">{payment.owner_name}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {payment.plan_name} · {paymentMethodLabel(payment.payment_method)} · {formatDate(payment.paid_at)}
+                            </p>
+                          </div>
+                          <p className="shrink-0 text-sm font-semibold">{formatFcfa(payment.amount_fcfa)}</p>
+                        </div>
+                      ))}
+                      {!dashboard.recentPayments.length && (
+                        <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                          Aucun paiement enregistré pour le moment.
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader className="flex flex-row items-start justify-between gap-3">
+                      <div>
+                        <CardTitle>Activité administrative récente</CardTitle>
+                        <CardDescription>Derniers changements de comptes, plans et paramètres.</CardDescription>
+                      </div>
+                      <Button variant="outline" size="sm" onClick={() => setActiveTab("audit")}>
+                        Journal complet
+                      </Button>
+                    </CardHeader>
+                    <CardContent className="space-y-2">
+                      {(auditPoll.data ?? []).slice(0, 6).map((entry) => (
+                        <div key={entry.id} className="flex items-start justify-between gap-3 rounded-lg border p-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium">{entry.action.replace(/_/g, " ")}</p>
+                            <p className="truncate text-xs text-muted-foreground">
+                              {entry.admin_name} · {entry.target_type} · {entry.target_id ?? "—"}
+                            </p>
+                          </div>
+                          <span className="shrink-0 text-right text-xs text-muted-foreground">{formatDate(entry.created_at)}</span>
+                        </div>
+                      ))}
+                      {!auditPoll.data?.length && (
+                        <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                          Aucun événement administratif enregistré.
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                </div>
+              </>
+            ) : !dashboardPoll.error ? (
+              <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+                Les données du tableau de bord ne sont pas disponibles.
+              </div>
+            ) : null}
+          </TabsContent>
 
           <TabsContent value="accounts">
             <Card>
@@ -740,8 +1422,17 @@ function SuperAdminDashboard({
                     {filteredAccounts.map((account) => (
                       <TableRow key={account.id}>
                         <TableCell>
-                          <p className="font-medium">{account.full_name}</p>
-                          <p className="text-xs text-muted-foreground">{account.email}</p>
+                          <button
+                            type="button"
+                            className="text-left"
+                            onClick={() => openAccountDetails(account)}
+                            aria-label={`Ouvrir la fiche de ${account.full_name}`}
+                          >
+                            <span className="font-medium text-primary underline-offset-4 hover:underline">
+                              {account.full_name}
+                            </span>
+                            <span className="block text-xs text-muted-foreground">{account.email}</span>
+                          </button>
                         </TableCell>
                         <TableCell>{account.created_by_admin ? "Admin" : "Inscription"}</TableCell>
                         <TableCell>{account.restaurant_count}</TableCell>
@@ -825,7 +1516,7 @@ function SuperAdminDashboard({
                               <option value="cancelled">Annulé</option>
                             </select>
                             <div className="flex gap-1">
-                              <Button size="sm" variant="outline" onClick={() => openOverride(account)}>Personnaliser</Button>
+                              <Button size="sm" variant="outline" onClick={() => openAccountDetails(account)}>Gérer</Button>
                               <Button
                                 size="sm"
                                 variant={account.is_active ? "destructive" : "default"}
@@ -847,6 +1538,181 @@ function SuperAdminDashboard({
                       </TableRow>
                     ))}
                     {!filteredAccounts.length && <TableRow><TableCell colSpan={8} className="h-24 text-center text-muted-foreground">Aucun propriétaire trouvé.</TableCell></TableRow>}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="revenue" className="space-y-4">
+            {financialPoll.error && (
+              <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
+                Impossible de charger le suivi des abonnements : {financialPoll.error.message}
+              </div>
+            )}
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+              <div>
+                <h2 className="text-lg font-semibold">Revenus des abonnements</h2>
+                <p className="text-sm text-muted-foreground">
+                  L’encaissé correspond uniquement aux paiements reçus et enregistrés ici. Le prévisionnel n’est pas une preuve de paiement.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="space-y-1">
+                  <Label htmlFor="revenue-period">Période des paiements</Label>
+                  <select
+                    id="revenue-period"
+                    className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                    value={revenuePeriod}
+                    onChange={(event) => setRevenuePeriod(event.target.value as AdminFinancialOverview["period"])}
+                  >
+                    <option value="month">Mois en cours</option>
+                    <option value="30days">30 derniers jours</option>
+                    <option value="year">Année en cours</option>
+                    <option value="all">Depuis le début</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <MetricCard
+                title="Total encaissé"
+                value={financialOverview ? formatFcfa(financialOverview.collected.total_fcfa) : "—"}
+                detail={`${financialOverview?.collected.payment_count ?? 0} paiement(s) confirmé(s) sur la période`}
+                icon={<Building2 />}
+              />
+              <MetricCard
+                title="Prévisionnel des abonnements actifs"
+                value={financialOverview ? formatFcfa(
+                  financialOverview?.activeSubscriptions.reduce(
+                    (total, subscription) => total + Number(subscription.forecast_fcfa),
+                    0,
+                  ) ?? 0,
+                ) : "—"}
+                detail={`${financialOverview?.activeSubscriptions.length ?? 0} période(s) active(s) · hors essais · montant prévu, non encaissé`}
+                icon={<Clock3 />}
+              />
+            </div>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Répartition par plan</CardTitle>
+                <CardDescription>
+                  Encaissé filtré selon la période sélectionnée ; prévisionnel calculé sur les abonnements actifs.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Plan</TableHead>
+                      <TableHead>Encaissé</TableHead>
+                      <TableHead>Paiements</TableHead>
+                      <TableHead>Prévisionnel actif</TableHead>
+                      <TableHead>Abonnements actifs</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(financialOverview?.byPlan ?? []).map((row) => (
+                      <TableRow key={row.plan_name}>
+                        <TableCell className="font-medium">{row.plan_name}</TableCell>
+                        <TableCell>{formatFcfa(row.collected_fcfa)}</TableCell>
+                        <TableCell>{row.payment_count}</TableCell>
+                        <TableCell>{formatFcfa(row.forecast_fcfa)}</TableCell>
+                        <TableCell>{row.active_count}</TableCell>
+                      </TableRow>
+                    ))}
+                    {!financialPoll.loading && !financialOverview?.byPlan.length && (
+                      <TableRow><TableCell colSpan={5} className="h-20 text-center text-muted-foreground">Aucun revenu ou abonnement actif pour cette période.</TableCell></TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Prévisionnel par client</CardTitle>
+                <CardDescription>
+                  Montants du cycle actuellement actif. Les périodes expirées et les essais sont exclus.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Client</TableHead>
+                      <TableHead>Plan</TableHead>
+                      <TableHead>Prix mensuel</TableHead>
+                      <TableHead>Durée</TableHead>
+                      <TableHead>Montant prévu</TableHead>
+                      <TableHead>Échéance</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(financialOverview?.activeSubscriptions ?? []).map((subscription) => (
+                      <TableRow key={subscription.owner_id}>
+                        <TableCell>
+                          <p className="font-medium">{subscription.owner_name}</p>
+                          <p className="text-xs text-muted-foreground">{subscription.owner_email}</p>
+                        </TableCell>
+                        <TableCell>{subscription.plan_name}</TableCell>
+                        <TableCell>{formatFcfa(subscription.monthly_price_fcfa)} / mois</TableCell>
+                        <TableCell>{subscription.billing_months} mois</TableCell>
+                        <TableCell className="font-medium">{formatFcfa(subscription.forecast_fcfa)}</TableCell>
+                        <TableCell>{formatDate(subscription.current_period_end)}</TableCell>
+                      </TableRow>
+                    ))}
+                    {!financialPoll.loading && !financialOverview?.activeSubscriptions.length && (
+                      <TableRow><TableCell colSpan={6} className="h-20 text-center text-muted-foreground">Aucun abonnement actif à prévoir.</TableCell></TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Historique des paiements reçus</CardTitle>
+                <CardDescription>
+                  Jusqu’aux 500 derniers paiements confirmés pour la période choisie.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Date reçue</TableHead>
+                      <TableHead>Client</TableHead>
+                      <TableHead>Plan au paiement</TableHead>
+                      <TableHead>Montant</TableHead>
+                      <TableHead>Moyen</TableHead>
+                      <TableHead>Référence / note</TableHead>
+                      <TableHead>Enregistré par</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(financialOverview?.payments ?? []).map((payment) => (
+                      <TableRow key={payment.id}>
+                        <TableCell className="whitespace-nowrap">{formatDate(payment.paid_at)}</TableCell>
+                        <TableCell>
+                          <p className="font-medium">{payment.owner_name}</p>
+                          <p className="text-xs text-muted-foreground">{payment.owner_email}</p>
+                        </TableCell>
+                        <TableCell>{payment.plan_name}</TableCell>
+                        <TableCell className="font-medium">{formatFcfa(payment.amount_fcfa)}</TableCell>
+                        <TableCell>{paymentMethodLabel(payment.payment_method)}</TableCell>
+                        <TableCell>
+                          <p>{payment.reference || "—"}</p>
+                          {payment.note && <p className="max-w-56 whitespace-normal text-xs text-muted-foreground">{payment.note}</p>}
+                        </TableCell>
+                        <TableCell>{payment.recorded_by_name}</TableCell>
+                      </TableRow>
+                    ))}
+                    {!financialPoll.loading && !financialOverview?.payments.length && (
+                      <TableRow><TableCell colSpan={7} className="h-20 text-center text-muted-foreground">Aucun paiement enregistré pour cette période.</TableCell></TableRow>
+                    )}
                   </TableBody>
                 </Table>
               </CardContent>
@@ -1038,7 +1904,440 @@ function SuperAdminDashboard({
             </Card>
           </TabsContent>
         </Tabs>
+        </div>
       </div>
+
+      <Dialog
+        open={paymentOpen}
+        onOpenChange={(open) => {
+          setPaymentOpen(open);
+          if (!open) setPaymentConfirmed(false);
+        }}
+      >
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Enregistrer un paiement reçu</DialogTitle>
+            <DialogDescription>
+              Seuls les paiements confirmés ici seront ajoutés aux revenus encaissés. Cette action ne déclenche aucun paiement automatique.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleRecordPayment} className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="payment-owner">Client</Label>
+              <select
+                id="payment-owner"
+                required
+                className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                value={paymentOwnerId}
+                onChange={(event) => setPaymentOwnerId(event.target.value)}
+              >
+                <option value="" disabled>Choisir un propriétaire</option>
+                {accounts.map((account) => (
+                  <option key={account.id} value={account.id}>
+                    {account.full_name} · {account.email}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="payment-amount">Montant reçu (FCFA)</Label>
+                <Input
+                  id="payment-amount"
+                  type="number"
+                  min={1}
+                  max={1_000_000_000}
+                  step={1}
+                  required
+                  value={paymentAmount}
+                  onChange={(event) => setPaymentAmount(event.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="payment-date">Date de réception</Label>
+                <Input
+                  id="payment-date"
+                  type="date"
+                  required
+                  value={paymentDate}
+                  onChange={(event) => setPaymentDate(event.target.value)}
+                />
+              </div>
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="payment-method">Moyen de paiement</Label>
+                <select
+                  id="payment-method"
+                  className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                  value={paymentMethod}
+                  onChange={(event) => setPaymentMethod(event.target.value as AdminSubscriptionPayment["payment_method"])}
+                >
+                  <option value="mobile_money">Mobile Money</option>
+                  <option value="cash">Espèces</option>
+                  <option value="bank_transfer">Virement bancaire</option>
+                  <option value="other">Autre</option>
+                </select>
+              </div>
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="payment-reference">Référence de transaction (facultative)</Label>
+                <Input
+                  id="payment-reference"
+                  maxLength={200}
+                  value={paymentReference}
+                  onChange={(event) => setPaymentReference(event.target.value)}
+                  placeholder="Ex. numéro de transaction ou reçu"
+                />
+              </div>
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="payment-note">Note (facultative)</Label>
+                <Input
+                  id="payment-note"
+                  maxLength={1000}
+                  value={paymentNote}
+                  onChange={(event) => setPaymentNote(event.target.value)}
+                />
+              </div>
+            </div>
+            <label className="flex items-start gap-2 rounded-md border p-3 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1 accent-primary"
+                checked={paymentConfirmed}
+                onChange={(event) => setPaymentConfirmed(event.target.checked)}
+              />
+              <span>Je confirme que ce montant a bien été reçu pour l’abonnement.</span>
+            </label>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPaymentOpen(false)}>Annuler</Button>
+              <Button type="submit" disabled={busy || !paymentConfirmed || !paymentOwnerId}>
+                {busy && <Loader2 className="size-4 animate-spin" />}
+                Confirmer le paiement reçu
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Sheet open={!!selectedAccount} onOpenChange={(open) => !open && setSelectedAccount(null)}>
+        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-2xl">
+          {detailAccount && (
+            <>
+              <SheetHeader className="border-b px-6 pb-4">
+                <SheetTitle>{detailAccount.full_name}</SheetTitle>
+                <SheetDescription>{detailAccount.email}</SheetDescription>
+              </SheetHeader>
+              <div className="space-y-6 overflow-y-auto px-6 pb-8">
+                <section className="space-y-3">
+                  <h3 className="text-sm font-semibold">Compte</h3>
+                  <div className="grid grid-cols-2 gap-3 text-sm">
+                    <div>
+                      <p className="text-xs text-muted-foreground">État du compte</p>
+                      <p className={detailAccount.is_active ? "font-medium text-emerald-700" : "font-medium text-destructive"}>
+                        {detailAccount.is_active ? "Actif" : "Suspendu"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Création</p>
+                      <p className="font-medium">{detailAccount.created_by_admin ? "Par l’administration" : "Par le propriétaire"}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Inscrit le</p>
+                      <p className="font-medium">{formatDate(detailAccount.created_at)}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Dernière activité</p>
+                      <p className="font-medium">{formatDate(detailAccount.last_active_at)}</p>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="space-y-3 rounded-lg border p-4">
+                  <div className="flex items-center gap-2">
+                    <Clock3 className="size-4 text-primary" />
+                    <h3 className="text-sm font-semibold">Abonnement</h3>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 text-sm">
+                    <div>
+                      <p className="text-xs text-muted-foreground">Plan</p>
+                      <p className="font-medium">{detailAccount.plan_name ?? "Aucun plan attribué"}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Statut</p>
+                      <p className="font-medium">{subscriptionStatusLabel(detailAccount.subscription_status)}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Tarif appliqué</p>
+                      <p className="font-medium">
+                        {detailAccount.effective_price_fcfa == null
+                          ? "—"
+                          : `${Number(detailAccount.effective_price_fcfa).toLocaleString("fr-FR")} FCFA/mois`}
+                      </p>
+                      {detailAccount.custom_price_fcfa != null && (
+                        <p className="text-xs text-muted-foreground">
+                          Tarif personnalisé{detailAccount.override_expires_at && new Date(detailAccount.override_expires_at).getTime() <= Date.now() ? " (expiré)" : ""}
+                        </p>
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Montant enregistré</p>
+                      <p className="font-medium">
+                        {detailAccount.billing_total_fcfa == null
+                          ? "—"
+                          : `${Number(detailAccount.billing_total_fcfa).toLocaleString("fr-FR")} FCFA`}
+                      </p>
+                      {detailAccount.billing_total_fcfa != null && (
+                        <p className="text-xs text-muted-foreground">
+                          Pour {detailAccount.billing_months ?? 1} mois
+                        </p>
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">
+                        {detailAccount.subscription_status === "trial" ? "Fin de l’essai" : "Fin de période"}
+                      </p>
+                      <p className="font-medium">
+                        {formatDate(detailAccount.subscription_status === "trial"
+                          ? detailAccount.trial_ends_at
+                          : detailAccount.current_period_end)}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm">
+                    <Clock3 className="size-4 shrink-0 text-muted-foreground" />
+                    <span>
+                      {detailAccount.subscription_status === "trial"
+                        ? "Essai : "
+                        : detailAccount.subscription_status === "active"
+                          ? "Abonnement : "
+                          : "État : "}
+                      {formatRemaining(detailAccount.subscription_status === "trial"
+                        ? detailAccount.trial_ends_at
+                        : detailAccount.current_period_end)}
+                    </span>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="detail-plan">Plan</Label>
+                      <select
+                        id="detail-plan"
+                        className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                        value={detailPlanId}
+                        onChange={(event) => {
+                          const planId = event.target.value;
+                          setDetailPlanId(planId);
+                          const nextPlan = plans.find((plan) => plan.id === planId);
+                          setDetailFeatures(parseFeatureList(nextPlan?.features));
+                        }}
+                      >
+                        <option value="" disabled>Choisir un plan</option>
+                        {plans.map((plan) => (
+                          <option key={plan.id} value={plan.id}>
+                            {plan.name} · {Number(plan.price_fcfa).toLocaleString("fr-FR")} FCFA/mois
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="detail-status">Statut</Label>
+                      <select
+                        id="detail-status"
+                        className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                        value={detailStatus}
+                        onChange={(event) => setDetailStatus(event.target.value as typeof detailStatus)}
+                      >
+                        <option value="trial">Essai</option>
+                        <option value="active">Actif</option>
+                        <option value="expired">Expiré</option>
+                        <option value="cancelled">Annulé</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="detail-price">Prix mensuel personnalisé (FCFA)</Label>
+                      <Input
+                        id="detail-price"
+                        type="number"
+                        min={0}
+                        max={1_000_000_000}
+                        step={1}
+                        value={overridePrice}
+                        onChange={(event) => setOverridePrice(event.target.value)}
+                        placeholder={`${Number(detailPlan?.price_fcfa ?? 0).toLocaleString("fr-FR")} · tarif du plan`}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="detail-months">Durée (mois)</Label>
+                      <Input
+                        id="detail-months"
+                        type="number"
+                        min={1}
+                        max={120}
+                        step={1}
+                        value={detailMonths}
+                        onChange={(event) => setDetailMonths(event.target.value)}
+                      />
+                    </div>
+                    <div className="rounded-md border bg-muted/40 px-3 py-2">
+                      <p className="text-xs text-muted-foreground">Total de la période active</p>
+                      <p className="mt-1 text-sm font-semibold">
+                        {detailStatus === "active" && Number.isSafeInteger(detailTotal)
+                          ? `${detailTotal.toLocaleString("fr-FR")} FCFA`
+                          : detailStatus === "trial" ? "Essai de 14 jours" : "Non facturé"}
+                      </p>
+                      {detailStatus === "active" && (
+                        <p className="text-xs text-muted-foreground">
+                          {detailMonthlyPrice.toLocaleString("fr-FR")} × {detailMonths || 0} mois
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+                    <div>
+                      <h3 className="text-sm font-semibold">Limites du plan actuellement appliqué</h3>
+                      <p className="text-xs text-muted-foreground">
+                        Ces valeurs viennent du plan attribué au client et de ses limites personnalisées actives.
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {currentLimits.map(([label, value]) => (
+                        <div key={label} className="rounded-md bg-background p-2">
+                          <p className="text-xs text-muted-foreground">{label}</p>
+                          <p className="mt-1 text-sm font-semibold">{formatLimit(value)}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <div>
+                      <h3 className="text-sm font-semibold">Modifier les limites pour ce client</h3>
+                      <p className="text-xs text-muted-foreground">
+                        Champ vide = limite du plan · -1 = illimité · le propriétaire n’est pas inclus dans le quota utilisateurs.
+                      </p>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="override-restaurants">Restaurants</Label>
+                        <Input id="override-restaurants" type="number" min={-1} max={10000} value={overrideRestaurants} onChange={(event) => setOverrideRestaurants(event.target.value)} placeholder={String(detailPlan?.max_restaurants ?? "Illimité")} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="override-tables">Tables par restaurant</Label>
+                        <Input id="override-tables" type="number" min={-1} max={10000} value={overrideTables} onChange={(event) => setOverrideTables(event.target.value)} placeholder={String(detailPlan?.max_tables_per_restaurant ?? "Illimité")} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="override-users">Utilisateurs par restaurant</Label>
+                        <Input id="override-users" type="number" min={-1} max={10000} value={overrideUsers} onChange={(event) => setOverrideUsers(event.target.value)} placeholder={String(detailPlan?.max_users_per_restaurant ?? "Illimité")} />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <div>
+                      <h3 className="text-sm font-semibold">Fonctionnalités et permissions</h3>
+                      <p className="text-xs text-muted-foreground">
+                        Les options personnalisées sont appliquées jusqu’à l’échéance. Les modules indiqués « à déployer » ne sont pas encore disponibles dans l’application.
+                      </p>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {["Fonctionnalités principales", "Rapports", "Modules"].map((category) => (
+                        <fieldset key={category} className="space-y-2 rounded-md border p-3">
+                          <legend className="px-1 text-xs font-medium text-muted-foreground">{category}</legend>
+                          {subscriptionFeatures.filter((feature) => feature.category === category).map((feature) => (
+                            <label key={feature.code} className="flex cursor-pointer items-start gap-2 text-sm">
+                              <input
+                                type="checkbox"
+                                className="mt-1 accent-primary"
+                                checked={detailFeatures.includes(feature.code)}
+                                onChange={(event) => setDetailFeatures((current) =>
+                                  event.target.checked
+                                    ? [...current, feature.code]
+                                    : current.filter((code) => code !== feature.code),
+                                )}
+                              />
+                              <span>{feature.label}</span>
+                            </label>
+                          ))}
+                        </fieldset>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+                    <p className="max-w-sm text-xs text-muted-foreground">
+                      La configuration revient automatiquement au plan de base à l’échéance. Réactiver ensuite le compte ne réapplique pas ces options.
+                    </p>
+                    <Button disabled={busy || !detailPlanId} onClick={() => void applyDetailSubscription()}>
+                      {busy && <Loader2 className="size-4 animate-spin" />}
+                      Enregistrer l’abonnement
+                    </Button>
+                  </div>
+                  {detailAccount.override_reason && (
+                    <p className="text-xs text-muted-foreground">
+                      Motif de personnalisation : {detailAccount.override_reason}
+                      {detailAccount.override_expires_at && ` · expire le ${formatDate(detailAccount.override_expires_at)}`}
+                    </p>
+                  )}
+                </section>
+
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Store className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-semibold">Restaurants associés ({detailRestaurants.length})</h3>
+                    </div>
+                    <span className="text-xs text-muted-foreground">
+                      {detailAccount.restaurant_count} / {formatLimit(detailAccount.effective_max_restaurants)}
+                    </span>
+                  </div>
+                  {detailRestaurants.length ? (
+                    <ul className="space-y-2">
+                      {detailRestaurants.map((restaurant) => (
+                        <li key={restaurant.id} className="rounded-lg border p-3">
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className="text-sm font-medium">{restaurant.name}</p>
+                              <p className="mt-0.5 text-xs text-muted-foreground">{restaurant.address || "Adresse non renseignée"}</p>
+                            </div>
+                            <span className={restaurant.is_active ? "text-xs text-emerald-700" : "text-xs text-destructive"}>
+                              {restaurant.is_active ? "Actif" : "Désactivé"}
+                            </span>
+                          </div>
+                          <p className="mt-2 text-xs text-muted-foreground">
+                            {restaurant.actions_30_days} actions sur 30 jours · dernière activité {formatDate(restaurant.last_active_at)}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                      Aucun restaurant associé.
+                    </p>
+                  )}
+                </section>
+
+                <section className="space-y-3 border-t pt-4">
+                  <h3 className="text-sm font-semibold">Activité agrégée</h3>
+                  <p className="text-sm text-muted-foreground">
+                    {detailAccount.actions_30_days} actions enregistrées sur 30 jours. Cette fiche n’expose pas les commandes, menus, clients ni chiffres de vente.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant={detailAccount.is_active ? "destructive" : "default"}
+                    disabled={busy}
+                    onClick={() => {
+                      const reason = askReason(`${detailAccount.is_active ? "suspendre" : "réactiver"} ${detailAccount.full_name}`);
+                      if (!reason) return;
+                      void runAdminAction(
+                        () => updateAccountStatus({ userId: detailAccount.id, active: !detailAccount.is_active, reason }),
+                        detailAccount.is_active ? "Compte suspendu." : "Compte réactivé.",
+                      );
+                    }}
+                  >
+                    {detailAccount.is_active ? "Suspendre le compte" : "Réactiver le compte"}
+                  </Button>
+                </section>
+              </div>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
@@ -1090,50 +2389,6 @@ function SuperAdminDashboard({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!overrideAccount} onOpenChange={(open) => !open && setOverrideAccount(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Abonnement personnalisé</DialogTitle>
-            <DialogDescription>
-              {overrideAccount?.full_name} · laissez un champ vide pour conserver le tarif ou la limite du plan. Le propriétaire est exclu du quota utilisateurs.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleOverride} className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="override-restaurants">Nombre de restaurants</Label>
-                <Input id="override-restaurants" type="number" min={-1} max={10000} value={overrideRestaurants} onChange={(event) => setOverrideRestaurants(event.target.value)} placeholder="Hériter du plan" />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="override-tables">Tables par restaurant</Label>
-                <Input id="override-tables" type="number" min={-1} max={10000} value={overrideTables} onChange={(event) => setOverrideTables(event.target.value)} placeholder="Hériter du plan" />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="override-users">Utilisateurs par restaurant</Label>
-                <Input id="override-users" type="number" min={-1} max={10000} value={overrideUsers} onChange={(event) => setOverrideUsers(event.target.value)} placeholder="Hériter du plan" />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="override-price">Prix mensuel personnalisé (FCFA)</Label>
-                <Input id="override-price" type="number" min={0} max={1000000000} step={1} value={overridePrice} onChange={(event) => setOverridePrice(event.target.value)} placeholder="Hériter du tarif du plan" />
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="override-expiry">Expiration (facultative)</Label>
-              <Input id="override-expiry" type="date" value={overrideExpiry} onChange={(event) => setOverrideExpiry(event.target.value)} />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="override-reason">Motif de la dérogation</Label>
-              <Input id="override-reason" required minLength={3} value={overrideReason} onChange={(event) => setOverrideReason(event.target.value)} />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setOverrideAccount(null)}>Annuler</Button>
-              <Button type="submit" disabled={busy || !overrideReason.trim()}>
-                {busy && <Loader2 className="size-4 animate-spin" />} Enregistrer
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
     </main>
   );
 }

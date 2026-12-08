@@ -256,6 +256,9 @@ export function createApp(env: Env) {
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS features JSONB NOT NULL DEFAULT '[]'::jsonb`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true`,
       `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS current_period_end TIMESTAMPTZ`,
+      `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS current_period_start TIMESTAMPTZ`,
+      `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS billing_months INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS billing_total_fcfa BIGINT`,
     ];
     for (const stmt of alterations) {
       try { await sql(stmt); } catch (err) { console.warn(`Schema migration warning: ${err}`); }
@@ -291,6 +294,7 @@ export function createApp(env: Env) {
       max_tables_per_restaurant INTEGER,
       max_users_per_restaurant INTEGER,
       custom_price_fcfa INTEGER,
+      custom_features JSONB,
       expires_at TIMESTAMPTZ,
       reason TEXT NOT NULL,
       updated_by UUID NOT NULL REFERENCES users(id),
@@ -298,7 +302,26 @@ export function createApp(env: Env) {
     )`);
     await sql(`ALTER TABLE saas_subscription_overrides
       ADD COLUMN IF NOT EXISTS max_users_per_restaurant INTEGER,
-      ADD COLUMN IF NOT EXISTS custom_price_fcfa INTEGER`);
+      ADD COLUMN IF NOT EXISTS custom_price_fcfa INTEGER,
+      ADD COLUMN IF NOT EXISTS custom_features JSONB`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_subscription_payments (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      owner_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      subscription_id UUID REFERENCES subscriptions(id) ON DELETE SET NULL,
+      plan_name TEXT NOT NULL,
+      amount_fcfa BIGINT NOT NULL CHECK (amount_fcfa > 0),
+      payment_method TEXT NOT NULL
+        CHECK (payment_method IN ('cash', 'mobile_money', 'bank_transfer', 'other')),
+      reference TEXT,
+      note TEXT,
+      paid_at TIMESTAMPTZ NOT NULL,
+      recorded_by UUID NOT NULL REFERENCES users(id),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await sql(`CREATE INDEX IF NOT EXISTS saas_subscription_payments_paid_at_idx
+      ON saas_subscription_payments (paid_at DESC)`);
+    await sql(`CREATE INDEX IF NOT EXISTS saas_subscription_payments_owner_paid_at_idx
+      ON saas_subscription_payments (owner_id, paid_at DESC)`);
     await sql(`INSERT INTO subscription_plans
       (code, name, price_fcfa, max_restaurants, max_tables_per_restaurant,
        max_users_per_restaurant, features, is_active)
@@ -438,6 +461,7 @@ export function createApp(env: Env) {
     max_tables_per_restaurant: number | null;
     max_users_per_restaurant: number | null;
     price_fcfa: number | null;
+    features: string[] | string | null;
     status: string;
     trial_ends_at: string | null;
     current_period_end: string | null;
@@ -458,6 +482,9 @@ export function createApp(env: Env) {
         CASE WHEN o.custom_price_fcfa IS NOT NULL
                   AND (o.expires_at IS NULL OR o.expires_at > NOW())
         THEN o.custom_price_fcfa ELSE p.price_fcfa END AS price_fcfa,
+        CASE WHEN o.custom_features IS NOT NULL
+                   AND (o.expires_at IS NULL OR o.expires_at > NOW())
+             THEN o.custom_features ELSE p.features END AS features,
         s.status, s.trial_ends_at, s.current_period_end
        FROM subscriptions s
        JOIN subscription_plans p ON p.id = s.plan_id
@@ -468,6 +495,20 @@ export function createApp(env: Env) {
     );
     return plans[0] ?? null;
   };
+
+  const planFeatures = (plan: OwnerPlan | null): string[] => {
+    if (!plan?.features) return [];
+    if (Array.isArray(plan.features)) return plan.features.filter((feature) => typeof feature === "string");
+    try {
+      const parsed: unknown = JSON.parse(plan.features);
+      return Array.isArray(parsed) ? parsed.filter((feature): feature is string => typeof feature === "string") : [];
+    } catch (error) {
+      console.error("Could not parse subscription feature entitlements:", error);
+      return [];
+    }
+  };
+
+  const hasPlanFeature = (plan: OwnerPlan | null, feature: string) => planFeatures(plan).includes(feature);
 
   const isPlanActive = (plan: OwnerPlan | null): boolean => {
     if (!plan) return false;
@@ -535,7 +576,7 @@ export function createApp(env: Env) {
     }
     let usageRestaurantId: string | undefined;
     if (payload && !superAdmin && !isAdminAction && c.req.header("content-type")?.includes("application/json")) {
-      const body = await c.req.json<{ restaurantId?: string }>();
+      const body = await c.req.raw.clone().json() as { restaurantId?: string };
       if (body.restaurantId) {
         usageRestaurantId = body.restaurantId;
         const access = await enforceRestaurantAccess(payload.sub, body.restaurantId, true);
@@ -1011,8 +1052,20 @@ export function createApp(env: Env) {
           || actionBody.orderType === "delivery"
           || actionBody.role === "delivery"
           || ["out_for_delivery", "delivered"].includes(String(actionBody.status ?? ""));
-        if (requiresDelivery && plan?.code !== "pro" && plan?.code !== "business") {
-          return c.json({ error: "Le module de livraison est inclus dans les plans Pro et Business." }, 403);
+        if (requiresDelivery && !hasPlanFeature(plan, "delivery")) {
+          return c.json({ error: "Le module de livraison n’est pas inclus dans les options actives de cet abonnement." }, 403);
+        }
+        if (actionRef === "orders.createByQr" && !hasPlanFeature(plan, "qr_orders")) {
+          return c.json({ error: "La commande par QR code n’est pas incluse dans les options actives de cet abonnement." }, 403);
+        }
+        if (actionBody.orderType === "dine_in" && !hasPlanFeature(plan, "service")) {
+          return c.json({ error: "Le service en salle n’est pas inclus dans les options actives de cet abonnement." }, 403);
+        }
+        if (actionBody.paymentMethod === "cash" && !hasPlanFeature(plan, "cash_payment")) {
+          return c.json({ error: "Le paiement en espèces n’est pas inclus dans les options actives de cet abonnement." }, 403);
+        }
+        if (actionBody.paymentMethod === "mobile_money" && !hasPlanFeature(plan, "mobile_money")) {
+          return c.json({ error: "Le paiement Mobile Money n’est pas inclus dans les options actives de cet abonnement." }, 403);
         }
       }
     }
@@ -1029,8 +1082,8 @@ export function createApp(env: Env) {
           [body.restaurantId],
         );
         const plan = owners[0] ? await getOwnerPlan(owners[0].owner_id) : null;
-        if (plan?.code !== "pro" && plan?.code !== "business") {
-          return c.json({ error: "Le module de livraison est inclus dans les plans Pro et Business." }, 403);
+        if (!hasPlanFeature(plan, "delivery")) {
+          return c.json({ error: "Le module de livraison n’est pas inclus dans les options actives de cet abonnement." }, 403);
         }
       }
     }
@@ -1104,6 +1157,21 @@ export function createApp(env: Env) {
                          AND (o.expires_at IS NULL OR o.expires_at > NOW())
                        THEN o.custom_price_fcfa ELSE p.price_fcfa END AS effective_price_fcfa,
                   o.custom_price_fcfa,
+                  CASE WHEN o.expires_at IS NULL OR o.expires_at > NOW()
+                       THEN COALESCE(o.max_restaurants, p.max_restaurants)
+                       ELSE p.max_restaurants END AS effective_max_restaurants,
+                  CASE WHEN o.expires_at IS NULL OR o.expires_at > NOW()
+                       THEN COALESCE(o.max_tables_per_restaurant, p.max_tables_per_restaurant)
+                       ELSE p.max_tables_per_restaurant END AS effective_max_tables,
+                  CASE WHEN o.expires_at IS NULL OR o.expires_at > NOW()
+                       THEN COALESCE(o.max_users_per_restaurant, p.max_users_per_restaurant)
+                       ELSE p.max_users_per_restaurant END AS effective_max_users,
+                  CASE WHEN o.custom_features IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
+                       THEN o.custom_features ELSE p.features END AS effective_features,
+                  p.features AS plan_features,
+                  o.custom_features,
+                  s.current_period_start, s.current_period_end,
+                  s.billing_months, s.billing_total_fcfa::text AS billing_total_fcfa,
                   o.max_restaurants AS override_max_restaurants,
                   o.max_tables_per_restaurant AS override_max_tables,
                   o.max_users_per_restaurant AS override_max_users,
@@ -1119,7 +1187,9 @@ export function createApp(env: Env) {
                AND activity_date >= CURRENT_DATE - INTERVAL '29 days'
            ) ua ON true
            LEFT JOIN LATERAL (
-             SELECT plan_id, status, trial_ends_at FROM subscriptions
+             SELECT plan_id, status, trial_ends_at, current_period_start, current_period_end,
+                    billing_months, billing_total_fcfa
+             FROM subscriptions
              WHERE owner_id = u.id ORDER BY created_at DESC LIMIT 1
            ) s ON true
            LEFT JOIN subscription_plans p ON p.id = s.plan_id
@@ -1134,7 +1204,7 @@ export function createApp(env: Env) {
       if (actionRef === "superAdmin.listPlans") {
         return c.json(await sql(
           `SELECT id, code, name, price_fcfa, max_restaurants,
-                  max_tables_per_restaurant, max_users_per_restaurant
+                  max_tables_per_restaurant, max_users_per_restaurant, features
            FROM subscription_plans WHERE is_active = true
            ORDER BY price_fcfa, name`,
         ));
@@ -1168,6 +1238,406 @@ export function createApp(env: Env) {
            JOIN users u ON u.id = a.admin_user_id
            ORDER BY a.created_at DESC LIMIT 100`,
         ));
+      }
+
+      if (actionRef === "superAdmin.dashboardOverview") {
+        const body = await c.req.json<{ period?: string }>();
+        const periods = {
+          "7days": { interval: "7 days", unit: "day", seriesStart: "6 days" },
+          "30days": { interval: "30 days", unit: "day", seriesStart: "29 days" },
+          "12months": { interval: "12 months", unit: "month", seriesStart: "11 months" },
+        } as const;
+        if (!body.period || !Object.hasOwn(periods, body.period)) {
+          return c.json({ error: "Période du tableau de bord invalide." }, 400);
+        }
+        const selected = periods[body.period as keyof typeof periods];
+        const truncUnit = selected.unit;
+        const bucketInterval = selected.unit === "day" ? "1 day" : "1 month";
+        const [accountMetrics, subscriptionRows, paymentMetrics, trends, alerts, recentPayments] = await Promise.all([
+          sql(
+            `WITH owners AS (
+               SELECT u.id, u.created_at
+               FROM users u
+               WHERE u.global_role = 'owner'
+                  OR EXISTS (SELECT 1 FROM restaurants r WHERE r.owner_id = u.id AND r.deleted_at IS NULL)
+             ), owner_restaurants AS (
+               SELECT created_at FROM restaurants WHERE deleted_at IS NULL
+             )
+             SELECT
+               (SELECT COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '${selected.interval}')::int FROM owners) AS new_accounts,
+               (SELECT COUNT(*) FILTER (
+                  WHERE created_at >= NOW() - INTERVAL '${selected.interval}' * 2
+                    AND created_at < NOW() - INTERVAL '${selected.interval}'
+                )::int FROM owners) AS previous_accounts,
+               (SELECT COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '${selected.interval}')::int FROM owner_restaurants) AS new_restaurants,
+               (SELECT COUNT(*) FILTER (
+                  WHERE created_at >= NOW() - INTERVAL '${selected.interval}' * 2
+                    AND created_at < NOW() - INTERVAL '${selected.interval}'
+                )::int FROM owner_restaurants) AS previous_restaurants,
+               (SELECT COUNT(*)::int FROM users
+                WHERE is_active = false AND (
+                  global_role = 'owner'
+                  OR id IN (SELECT owner_id FROM restaurants WHERE deleted_at IS NULL)
+                )) AS suspended_accounts`,
+          ),
+          sql<{
+            plan_name: string;
+            active_count: number;
+            trial_count: number;
+            expired_count: number;
+            cancelled_count: number;
+            expiring_count: number;
+            monthly_recurring_fcfa: string;
+            current_period_forecast_fcfa: string;
+          }[]>(
+            `WITH latest_subscriptions AS (
+               SELECT DISTINCT ON (s.owner_id)
+                      s.owner_id, s.status, s.trial_ends_at, s.current_period_end,
+                      s.billing_months, s.billing_total_fcfa, p.name AS plan_name,
+                      p.price_fcfa, o.custom_price_fcfa, o.expires_at AS override_expires_at
+               FROM subscriptions s
+               JOIN subscription_plans p ON p.id = s.plan_id
+               LEFT JOIN saas_subscription_overrides o ON o.owner_id = s.owner_id
+               ORDER BY s.owner_id, s.created_at DESC
+             ), effective AS (
+               SELECT *, CASE WHEN custom_price_fcfa IS NOT NULL
+                                   AND (override_expires_at IS NULL OR override_expires_at > NOW())
+                              THEN custom_price_fcfa ELSE price_fcfa END::bigint AS monthly_price
+               FROM latest_subscriptions
+             )
+             SELECT plan_name,
+                    COUNT(*) FILTER (
+                      WHERE status = 'active' AND (current_period_end IS NULL OR current_period_end > NOW())
+                    )::int AS active_count,
+                    COUNT(*) FILTER (
+                      WHERE status = 'trial' AND trial_ends_at > NOW()
+                    )::int AS trial_count,
+                    COUNT(*) FILTER (
+                      WHERE status = 'expired'
+                         OR (status = 'trial' AND trial_ends_at <= NOW())
+                         OR (status = 'active' AND current_period_end <= NOW())
+                    )::int AS expired_count,
+                    COUNT(*) FILTER (WHERE status = 'cancelled')::int AS cancelled_count,
+                    COUNT(*) FILTER (
+                      WHERE (status = 'trial' AND trial_ends_at > NOW() AND trial_ends_at <= NOW() + INTERVAL '7 days')
+                         OR (status = 'active' AND current_period_end > NOW()
+                             AND current_period_end <= NOW() + INTERVAL '7 days')
+                    )::int AS expiring_count,
+                    COALESCE(SUM(monthly_price) FILTER (
+                      WHERE status = 'active' AND (current_period_end IS NULL OR current_period_end > NOW())
+                    ), 0)::text AS monthly_recurring_fcfa,
+                    COALESCE(SUM(COALESCE(billing_total_fcfa, monthly_price * GREATEST(billing_months, 1))) FILTER (
+                      WHERE status = 'active' AND (current_period_end IS NULL OR current_period_end > NOW())
+                    ), 0)::text AS current_period_forecast_fcfa
+             FROM effective
+             GROUP BY plan_name
+             ORDER BY plan_name`,
+          ),
+          sql<{ collected_fcfa: string; payment_count: number }[]>(
+            `SELECT COALESCE(SUM(amount_fcfa), 0)::text AS collected_fcfa, COUNT(*)::int AS payment_count
+             FROM saas_subscription_payments
+             WHERE paid_at >= NOW() - INTERVAL '${selected.interval}'`,
+          ),
+          sql(
+            `WITH buckets AS (
+               SELECT generate_series(
+                 date_trunc('${truncUnit}', NOW() - INTERVAL '${selected.seriesStart}'),
+                 date_trunc('${truncUnit}', NOW()),
+                 INTERVAL '${bucketInterval}'
+               ) AS bucket
+             ), owners AS (
+               SELECT date_trunc('${truncUnit}', created_at) AS bucket, COUNT(*)::int AS total
+               FROM users
+               WHERE created_at >= NOW() - INTERVAL '${selected.interval}'
+                 AND (
+                   global_role = 'owner'
+                   OR id IN (SELECT owner_id FROM restaurants WHERE deleted_at IS NULL)
+                 )
+               GROUP BY 1
+             ), subscriptions AS (
+               SELECT date_trunc('${truncUnit}', created_at) AS bucket, COUNT(*)::int AS total
+               FROM saas_admin_audit_log
+               WHERE action = 'SUBSCRIPTION_UPDATED'
+                 AND created_at >= NOW() - INTERVAL '${selected.interval}'
+               GROUP BY 1
+             ), payments AS (
+               SELECT date_trunc('${truncUnit}', paid_at) AS bucket, SUM(amount_fcfa)::bigint AS total
+               FROM saas_subscription_payments
+               WHERE paid_at >= NOW() - INTERVAL '${selected.interval}'
+               GROUP BY 1
+             )
+             SELECT buckets.bucket::date::text AS bucket,
+                    COALESCE(owners.total, 0)::int AS new_accounts,
+                    COALESCE(subscriptions.total, 0)::int AS subscription_changes,
+                    COALESCE(payments.total, 0)::text AS collected_fcfa
+             FROM buckets
+             LEFT JOIN owners USING (bucket)
+             LEFT JOIN subscriptions USING (bucket)
+             LEFT JOIN payments USING (bucket)
+             ORDER BY buckets.bucket`,
+          ),
+          sql(
+            `WITH latest_subscriptions AS (
+               SELECT DISTINCT ON (s.owner_id)
+                      s.owner_id, s.status, s.trial_ends_at, s.current_period_end,
+                      p.name AS plan_name
+               FROM subscriptions s
+               JOIN subscription_plans p ON p.id = s.plan_id
+               ORDER BY s.owner_id, s.created_at DESC
+             ), owner_states AS (
+               SELECT u.id AS owner_id, u.full_name AS owner_name, u.email AS owner_email,
+                      u.is_active, s.plan_name, s.status, s.trial_ends_at, s.current_period_end,
+                      CASE
+                        WHEN u.is_active = false THEN 'suspended'
+                        WHEN s.status = 'trial' AND s.trial_ends_at > NOW()
+                          AND s.trial_ends_at <= NOW() + INTERVAL '7 days' THEN 'trial_ending'
+                        WHEN s.status = 'active' AND s.current_period_end > NOW()
+                          AND s.current_period_end <= NOW() + INTERVAL '7 days' THEN 'subscription_ending'
+                        ELSE 'expired'
+                      END AS type,
+                      CASE WHEN s.status = 'trial' THEN s.trial_ends_at ELSE s.current_period_end END AS due_at
+               FROM users u
+               LEFT JOIN latest_subscriptions s ON s.owner_id = u.id
+               WHERE u.global_role = 'owner'
+                  OR EXISTS (SELECT 1 FROM restaurants r WHERE r.owner_id = u.id AND r.deleted_at IS NULL)
+             )
+             SELECT owner_id, owner_name, owner_email, plan_name, type, due_at
+             FROM owner_states
+             WHERE is_active = false
+                OR (status = 'trial' AND trial_ends_at > NOW() AND trial_ends_at <= NOW() + INTERVAL '7 days')
+                OR (status = 'active' AND current_period_end > NOW() AND current_period_end <= NOW() + INTERVAL '7 days')
+                OR status = 'expired'
+                OR (status = 'trial' AND trial_ends_at <= NOW())
+                OR (status = 'active' AND current_period_end <= NOW())
+             ORDER BY CASE type
+               WHEN 'expired' THEN 0
+               WHEN 'suspended' THEN 1
+               WHEN 'trial_ending' THEN 2
+               ELSE 3
+             END, due_at NULLS FIRST
+             LIMIT 12`,
+          ),
+          sql(
+            `SELECT sp.id, sp.owner_id, u.full_name AS owner_name, u.email AS owner_email,
+                    sp.plan_name, sp.amount_fcfa::text AS amount_fcfa, sp.payment_method,
+                    sp.reference, sp.note, sp.paid_at, sp.created_at,
+                    admin.full_name AS recorded_by_name
+             FROM saas_subscription_payments sp
+             JOIN users u ON u.id = sp.owner_id
+             JOIN users admin ON admin.id = sp.recorded_by
+             ORDER BY sp.paid_at DESC LIMIT 6`,
+          ),
+        ]);
+        const metrics = {
+          ...accountMetrics[0],
+          active_subscriptions: subscriptionRows.reduce((total, row) => total + row.active_count, 0),
+          trial_subscriptions: subscriptionRows.reduce((total, row) => total + row.trial_count, 0),
+          expiring_soon: subscriptionRows.reduce((total, row) => total + row.expiring_count, 0),
+          expired_subscriptions: subscriptionRows.reduce((total, row) => total + row.expired_count, 0),
+          cancelled_subscriptions: subscriptionRows.reduce((total, row) => total + row.cancelled_count, 0),
+          monthly_recurring_fcfa: subscriptionRows.reduce(
+            (total, row) => total + BigInt(row.monthly_recurring_fcfa),
+            0n,
+          ).toString(),
+          current_period_forecast_fcfa: subscriptionRows.reduce(
+            (total, row) => total + BigInt(row.current_period_forecast_fcfa),
+            0n,
+          ).toString(),
+          collected_fcfa: paymentMetrics[0].collected_fcfa,
+          payment_count: paymentMetrics[0].payment_count,
+        };
+        return c.json({
+          period: body.period,
+          metrics,
+          byPlan: subscriptionRows,
+          trends,
+          alerts,
+          recentPayments,
+        });
+      }
+
+      if (actionRef === "superAdmin.financialOverview") {
+        const body = await c.req.json<{ period?: string }>();
+        const allowedPeriods = new Set(["month", "30days", "year", "all"]);
+        const period = body.period ?? "month";
+        if (!allowedPeriods.has(period)) {
+          return c.json({ error: "Période de revenus invalide." }, 400);
+        }
+        const paymentPeriodCondition = period === "month"
+          ? "paid_at >= date_trunc('month', NOW())"
+          : period === "30days"
+            ? "paid_at >= NOW() - INTERVAL '30 days'"
+            : period === "year"
+              ? "paid_at >= date_trunc('year', NOW())"
+              : "TRUE";
+        const [collections, planTotals, payments, activeSubscriptions] = await Promise.all([
+          sql<{ total_fcfa: string; payment_count: number }[]>(
+            `SELECT COALESCE(SUM(amount_fcfa), 0)::text AS total_fcfa,
+                    COUNT(*)::int AS payment_count
+             FROM saas_subscription_payments
+             WHERE ${paymentPeriodCondition}`,
+          ),
+          sql<{
+            plan_name: string;
+            collected_fcfa: string;
+            payment_count: number;
+            forecast_fcfa: string;
+            active_count: number;
+          }[]>(
+            `WITH collected AS (
+               SELECT plan_name, SUM(amount_fcfa) AS collected_fcfa, COUNT(*)::int AS payment_count
+               FROM saas_subscription_payments
+               WHERE ${paymentPeriodCondition}
+               GROUP BY plan_name
+             ), current_subscriptions AS (
+               SELECT p.name AS plan_name,
+                      COALESCE(s.billing_total_fcfa, effective_price.price_fcfa * GREATEST(s.billing_months, 1)) AS forecast_fcfa
+               FROM users u
+               JOIN LATERAL (
+                 SELECT plan_id, status, current_period_end, billing_months, billing_total_fcfa
+                 FROM subscriptions
+                 WHERE owner_id = u.id
+                 ORDER BY created_at DESC LIMIT 1
+               ) s ON true
+               JOIN subscription_plans p ON p.id = s.plan_id
+               LEFT JOIN saas_subscription_overrides o ON o.owner_id = u.id
+               CROSS JOIN LATERAL (
+                 SELECT CASE WHEN o.custom_price_fcfa IS NOT NULL
+                                  AND (o.expires_at IS NULL OR o.expires_at > NOW())
+                             THEN o.custom_price_fcfa ELSE p.price_fcfa END::bigint AS price_fcfa
+               ) effective_price
+               WHERE s.status = 'active'
+                 AND (s.current_period_end IS NULL OR s.current_period_end > NOW())
+             ), forecast AS (
+               SELECT plan_name, SUM(forecast_fcfa) AS forecast_fcfa, COUNT(*)::int AS active_count
+               FROM current_subscriptions
+               GROUP BY plan_name
+             )
+             SELECT COALESCE(c.plan_name, f.plan_name) AS plan_name,
+                    COALESCE(c.collected_fcfa, 0)::text AS collected_fcfa,
+                    COALESCE(c.payment_count, 0)::int AS payment_count,
+                    COALESCE(f.forecast_fcfa, 0)::text AS forecast_fcfa,
+                    COALESCE(f.active_count, 0)::int AS active_count
+             FROM collected c
+             FULL OUTER JOIN forecast f ON f.plan_name = c.plan_name
+             ORDER BY COALESCE(c.plan_name, f.plan_name)`,
+          ),
+          sql(
+            `SELECT sp.id, sp.owner_id, u.full_name AS owner_name, u.email AS owner_email,
+                    sp.plan_name, sp.amount_fcfa::text AS amount_fcfa, sp.payment_method,
+                    sp.reference, sp.note, sp.paid_at, sp.created_at,
+                    admin.full_name AS recorded_by_name
+             FROM saas_subscription_payments sp
+             JOIN users u ON u.id = sp.owner_id
+             JOIN users admin ON admin.id = sp.recorded_by
+             WHERE ${paymentPeriodCondition}
+             ORDER BY sp.paid_at DESC LIMIT 500`,
+          ),
+          sql(
+            `SELECT u.id AS owner_id, u.full_name AS owner_name, u.email AS owner_email,
+                    p.name AS plan_name, effective_price.price_fcfa::text AS monthly_price_fcfa,
+                    s.billing_months,
+                    COALESCE(s.billing_total_fcfa, effective_price.price_fcfa * GREATEST(s.billing_months, 1))::text AS forecast_fcfa,
+                    s.current_period_end
+             FROM users u
+             JOIN LATERAL (
+               SELECT plan_id, status, current_period_end, billing_months, billing_total_fcfa
+               FROM subscriptions
+               WHERE owner_id = u.id
+               ORDER BY created_at DESC LIMIT 1
+             ) s ON true
+             JOIN subscription_plans p ON p.id = s.plan_id
+             LEFT JOIN saas_subscription_overrides o ON o.owner_id = u.id
+             CROSS JOIN LATERAL (
+               SELECT CASE WHEN o.custom_price_fcfa IS NOT NULL
+                                AND (o.expires_at IS NULL OR o.expires_at > NOW())
+                           THEN o.custom_price_fcfa ELSE p.price_fcfa END::bigint AS price_fcfa
+             ) effective_price
+             WHERE s.status = 'active'
+               AND (s.current_period_end IS NULL OR s.current_period_end > NOW())
+             ORDER BY s.current_period_end NULLS LAST, u.full_name
+             LIMIT 500`,
+          ),
+        ]);
+        return c.json({
+          period,
+          collected: collections[0],
+          byPlan: planTotals,
+          payments,
+          activeSubscriptions,
+        });
+      }
+
+      if (actionRef === "superAdmin.recordSubscriptionPayment") {
+        const body = await c.req.json<{
+          ownerId?: string;
+          amountFcfa?: number;
+          paymentMethod?: string;
+          reference?: string | null;
+          note?: string | null;
+          paidAt?: string;
+          confirmed?: boolean;
+        }>();
+        const methods = new Set(["cash", "mobile_money", "bank_transfer", "other"]);
+        const paidAt = body.paidAt ? new Date(body.paidAt) : null;
+        if (
+          !body.ownerId ||
+          !Number.isSafeInteger(body.amountFcfa) ||
+          (body.amountFcfa ?? 0) <= 0 ||
+          (body.amountFcfa ?? 0) > 1_000_000_000 ||
+          !body.paymentMethod || !methods.has(body.paymentMethod) ||
+          !paidAt || Number.isNaN(paidAt.getTime()) ||
+          body.confirmed !== true ||
+          (body.reference != null && (typeof body.reference !== "string" || body.reference.length > 200)) ||
+          (body.note != null && (typeof body.note !== "string" || body.note.length > 1000))
+        ) {
+          return c.json({ error: "Confirmez la réception et vérifiez le montant, la date et les informations du paiement." }, 400);
+        }
+        const saved = await sql<{ id: string; owner_name: string; plan_name: string }[]>(
+          `WITH payment AS (
+             INSERT INTO saas_subscription_payments
+               (owner_id, subscription_id, plan_name, amount_fcfa, payment_method,
+                reference, note, paid_at, recorded_by)
+             SELECT u.id, current_subscription.id, COALESCE(p.name, 'Sans plan'),
+                    $2::bigint, $3::text, NULLIF($4::text, ''), NULLIF($5::text, ''),
+                    $6::timestamptz, $7::uuid
+             FROM users u
+             LEFT JOIN LATERAL (
+               SELECT id, plan_id FROM subscriptions
+               WHERE owner_id = u.id
+               ORDER BY created_at DESC LIMIT 1
+             ) current_subscription ON true
+             LEFT JOIN subscription_plans p ON p.id = current_subscription.plan_id
+             WHERE u.id = $1::uuid
+               AND (u.global_role = 'owner' OR EXISTS (
+                 SELECT 1 FROM restaurants r WHERE r.owner_id = u.id AND r.deleted_at IS NULL
+               ))
+             RETURNING id, owner_id, plan_name, amount_fcfa, payment_method, reference, paid_at
+           ), audit_entry AS (
+             INSERT INTO saas_admin_audit_log (admin_user_id, action, target_type, target_id, details)
+             SELECT $7::uuid, 'SUBSCRIPTION_PAYMENT_RECORDED', 'user', payment.owner_id::text,
+                    jsonb_build_object(
+                      'paymentId', payment.id,
+                      'amountFcfa', payment.amount_fcfa,
+                      'paymentMethod', payment.payment_method,
+                      'reference', payment.reference,
+                      'paidAt', payment.paid_at,
+                      'planName', payment.plan_name
+                    )
+             FROM payment
+             RETURNING id
+           )
+           SELECT payment.id, u.full_name AS owner_name, payment.plan_name
+           FROM payment
+           JOIN users u ON u.id = payment.owner_id
+           CROSS JOIN audit_entry`,
+          [
+            body.ownerId, body.amountFcfa, body.paymentMethod, body.reference?.trim() ?? "",
+            body.note?.trim() ?? "", paidAt.toISOString(), payload.sub,
+          ],
+        );
+        if (!saved.length) return c.json({ error: "Propriétaire introuvable." }, 404);
+        return c.json({ ok: true, paymentId: saved[0].id });
       }
 
       if (actionRef === "superAdmin.updateAccountStatus") {
@@ -1215,14 +1685,40 @@ export function createApp(env: Env) {
           planId?: string;
           status?: "trial" | "active" | "expired" | "cancelled";
           trialEndsAt?: string | null;
+          durationMonths?: number;
+          customPriceFcfa?: number | null;
+          maxRestaurants?: number | null;
+          maxTablesPerRestaurant?: number | null;
+          maxUsersPerRestaurant?: number | null;
+          features?: string[];
           reason?: string;
         }>();
         const allowedStatuses = new Set(["trial", "active", "expired", "cancelled"]);
+        const allowedFeatures = new Set([
+          "qr_orders", "service", "cash_payment", "mobile_money", "basic_reports",
+          "full_reports", "delivery", "inventory", "ai_suggestions", "advanced_kds",
+          "custom_permissions",
+        ]);
+        const durationMonths = body.durationMonths ?? 1;
+        const isValidLimit = (value: number | null | undefined) =>
+          value == null || (Number.isInteger(value) && value >= -1 && value <= 10000);
         if (!body.ownerId || !body.planId || !body.status || !allowedStatuses.has(body.status) || !body.reason?.trim()) {
           return c.json({ error: "Propriétaire, plan, statut et motif sont requis." }, 400);
         }
-        const plan = await sql<{ id: string }[]>(
-          `SELECT id FROM subscription_plans WHERE id = $1::uuid AND is_active = true`,
+        if (
+          !Number.isInteger(durationMonths) || durationMonths < 1 || durationMonths > 120 ||
+          !isValidLimit(body.maxRestaurants) ||
+          !isValidLimit(body.maxTablesPerRestaurant) ||
+          !isValidLimit(body.maxUsersPerRestaurant) ||
+          (body.customPriceFcfa != null &&
+            (!Number.isSafeInteger(body.customPriceFcfa) || body.customPriceFcfa < 0 || body.customPriceFcfa > 1_000_000_000)) ||
+          (body.features !== undefined &&
+            (!Array.isArray(body.features) || body.features.some((feature) => !allowedFeatures.has(feature))))
+        ) {
+          return c.json({ error: "Durée, options, prix ou limites invalides." }, 400);
+        }
+        const plan = await sql<{ id: string; price_fcfa: number }[]>(
+          `SELECT id, price_fcfa FROM subscription_plans WHERE id = $1::uuid AND is_active = true`,
           [body.planId],
         );
         const owner = await sql<{ id: string }[]>(`SELECT id FROM users WHERE id = $1::uuid`, [body.ownerId]);
@@ -1233,28 +1729,93 @@ export function createApp(env: Env) {
         if (body.trialEndsAt && Number.isNaN(trialEndsAt?.getTime())) {
           return c.json({ error: "La date d’expiration est invalide." }, 400);
         }
-        const current = await sql<{ id: string }[]>(
-          `SELECT id FROM subscriptions WHERE owner_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
-          [body.ownerId],
+        const customPriceFcfa = body.customPriceFcfa ?? null;
+        const monthlyPrice = customPriceFcfa ?? Number(plan[0].price_fcfa);
+        const hasCustomization = body.features !== undefined ||
+          body.customPriceFcfa !== undefined ||
+          body.maxRestaurants !== undefined ||
+          body.maxTablesPerRestaurant !== undefined ||
+          body.maxUsersPerRestaurant !== undefined;
+        const updated = await sql<{ id: string; current_period_end: string | null }[]>(
+          `WITH existing_subscription AS MATERIALIZED (
+             SELECT id FROM subscriptions
+             WHERE owner_id = $1::uuid
+             ORDER BY created_at DESC LIMIT 1
+           ), updated_subscription AS (
+             UPDATE subscriptions s
+             SET plan_id = $2::uuid,
+                 status = $3::subscription_status,
+                 trial_ends_at = CASE WHEN $3::subscription_status = 'trial'
+                   THEN COALESCE($14::timestamptz, NOW() + INTERVAL '14 days') ELSE NULL END,
+                 current_period_start = CASE WHEN $3::subscription_status = 'active' THEN NOW() ELSE NULL END,
+                 current_period_end = CASE WHEN $3::subscription_status = 'active'
+                   THEN NOW() + ($4::integer * INTERVAL '1 month') ELSE NULL END,
+                 billing_months = $4::integer,
+                 billing_total_fcfa = CASE WHEN $3::subscription_status = 'active'
+                   THEN $5::bigint * $4::bigint ELSE NULL END
+             FROM existing_subscription e
+             WHERE s.id = e.id
+             RETURNING s.id, s.current_period_end, s.trial_ends_at
+           ), inserted_subscription AS (
+             INSERT INTO subscriptions
+               (owner_id, plan_id, status, trial_ends_at, current_period_start,
+                current_period_end, billing_months, billing_total_fcfa)
+             SELECT $1::uuid, $2::uuid, $3::subscription_status,
+                    CASE WHEN $3::subscription_status = 'trial'
+                      THEN COALESCE($14::timestamptz, NOW() + INTERVAL '14 days') ELSE NULL END,
+                    CASE WHEN $3::subscription_status = 'active' THEN NOW() ELSE NULL END,
+                    CASE WHEN $3::subscription_status = 'active'
+                      THEN NOW() + ($4::integer * INTERVAL '1 month') ELSE NULL END,
+                    $4::integer,
+                    CASE WHEN $3::subscription_status = 'active'
+                      THEN $5::bigint * $4::bigint ELSE NULL END
+             WHERE NOT EXISTS (SELECT 1 FROM existing_subscription)
+             RETURNING id, current_period_end, trial_ends_at
+           ), saved_subscription AS (
+             SELECT * FROM updated_subscription
+             UNION ALL
+             SELECT * FROM inserted_subscription
+           ), saved_override AS (
+             INSERT INTO saas_subscription_overrides
+               (owner_id, max_restaurants, max_tables_per_restaurant, max_users_per_restaurant,
+                custom_price_fcfa, custom_features, expires_at, reason, updated_by)
+             SELECT $1::uuid, $7::integer, $8::integer, $9::integer,
+                    $6::integer, $10::jsonb,
+                    CASE WHEN $3::subscription_status = 'active' THEN saved_subscription.current_period_end
+                         WHEN $3::subscription_status = 'trial' THEN saved_subscription.trial_ends_at
+                         ELSE NOW() END,
+                    $11::text, $12::uuid
+             FROM saved_subscription
+             WHERE $13::boolean
+             ON CONFLICT (owner_id) DO UPDATE SET
+               max_restaurants = EXCLUDED.max_restaurants,
+               max_tables_per_restaurant = EXCLUDED.max_tables_per_restaurant,
+               max_users_per_restaurant = EXCLUDED.max_users_per_restaurant,
+               custom_price_fcfa = EXCLUDED.custom_price_fcfa,
+               custom_features = EXCLUDED.custom_features,
+               expires_at = EXCLUDED.expires_at,
+               reason = EXCLUDED.reason,
+               updated_by = EXCLUDED.updated_by,
+               updated_at = NOW()
+             RETURNING owner_id
+           )
+           SELECT id, current_period_end FROM saved_subscription`,
+          [
+            body.ownerId, body.planId, body.status, durationMonths, monthlyPrice,
+            customPriceFcfa, body.maxRestaurants ?? null, body.maxTablesPerRestaurant ?? null,
+            body.maxUsersPerRestaurant ?? null, JSON.stringify(body.features ?? []),
+            body.reason.trim(), payload.sub, hasCustomization, trialEndsAt,
+          ],
         );
-        if (current[0]) {
-          await sql(
-            `UPDATE subscriptions SET plan_id = $1::uuid, status = $2::subscription_status, trial_ends_at = $3::timestamptz,
-               current_period_end = CASE WHEN $4::boolean THEN NOW() + INTERVAL '1 month' ELSE NULL END
-            WHERE id = $5::uuid`,
-            [body.planId, body.status, trialEndsAt, body.status === "active", current[0].id],
-          );
-        } else {
-          await sql(
-            `INSERT INTO subscriptions (owner_id, plan_id, status, trial_ends_at, current_period_end)
-             VALUES ($1::uuid, $2::uuid, $3::subscription_status, $4::timestamptz,
-               CASE WHEN $5::boolean THEN NOW() + INTERVAL '1 month' ELSE NULL END)`,
-            [body.ownerId, body.planId, body.status, trialEndsAt, body.status === "active"],
-          );
-        }
+        if (!updated.length) return c.json({ error: "Impossible d’enregistrer l’abonnement." }, 500);
         await audit("SUBSCRIPTION_UPDATED", "user", body.ownerId, {
           planId: body.planId,
           status: body.status,
+          durationMonths,
+          monthlyPriceFcfa: monthlyPrice,
+          totalPriceFcfa: body.status === "active" ? monthlyPrice * durationMonths : null,
+          features: body.features ?? null,
+          expiresAt: updated[0].current_period_end,
           trialEndsAt: trialEndsAt?.toISOString() ?? null,
           reason: body.reason.trim(),
         });
@@ -1470,8 +2031,8 @@ export function createApp(env: Env) {
          WHERE owner_id = $1::uuid AND deleted_at IS NULL`,
         [payload.sub],
       );
-      const maxRestaurants = ownerPlan?.max_restaurants ?? 0;
-      if (maxRestaurants >= 0 && currentRestaurantCount[0].count >= maxRestaurants) {
+      const maxRestaurants = ownerPlan?.max_restaurants;
+      if (maxRestaurants != null && currentRestaurantCount[0].count >= maxRestaurants) {
         return c.json(
           { error: `La limite de votre abonnement est de ${maxRestaurants} restaurant(s).` },
           403,
@@ -1618,7 +2179,10 @@ export function createApp(env: Env) {
         [payload.sub]
       );
       const ownerPlan = await getOwnerPlan(payload.sub);
-      const hasFullReports = ownerPlan?.code === "pro" || ownerPlan?.code === "business";
+      if (!hasPlanFeature(ownerPlan, "basic_reports") && !hasPlanFeature(ownerPlan, "full_reports")) {
+        return c.json({ error: "Les rapports ne sont pas inclus dans les options actives de cet abonnement." }, 403);
+      }
+      const hasFullReports = hasPlanFeature(ownerPlan, "full_reports");
       const reportWindowDays = hasFullReports ? null : 3;
       const restaurants = hasFullReports ? allRestaurants : allRestaurants.slice(0, 1);
       if (restaurants.length === 0) {
@@ -2176,10 +2740,12 @@ export function createApp(env: Env) {
         maxRestaurants: plan.max_restaurants ?? -1,
         maxTablesPerRestaurant: plan.max_tables_per_restaurant ?? -1,
         maxUsersPerRestaurant: plan.max_users_per_restaurant ?? -1,
+        features: planFeatures(plan),
         status, inTrial, trialEndsAt: trialEndsAt?.getTime(), trialDaysLeft,
         readOnly: !active,
-        hasDelivery: plan.code === "pro" || plan.code === "business",
-        hasFullReports: plan.code === "pro" || plan.code === "business",
+        features: planFeatures(plan),
+        hasDelivery: hasPlanFeature(plan, "delivery"),
+        hasFullReports: hasPlanFeature(plan, "full_reports"),
         currentPeriodEnd: plan.current_period_end ? new Date(plan.current_period_end).getTime() : undefined,
       });
     }
