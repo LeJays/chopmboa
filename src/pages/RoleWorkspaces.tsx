@@ -4,7 +4,8 @@ import { Input } from "@/components/ui/input";
 import { NoWorkspace, RoleShell } from "@/components/RoleShell";
 import { usePollAction } from "@/hooks/use-poll";
 import { useStaffContext, type StaffContext } from "@/hooks/use-staff-context";
-import { useAction, api } from "@/lib/neon-actions";
+import { createRequestId, isTemporaryConnectionError, useAction, api } from "@/lib/neon-actions";
+import { enqueueOfflineOrder, listOfflineOrders, OFFLINE_QUEUE_EVENT } from "@/lib/offline-orders";
 import { formatFcfa, formatTime, ORDER_TYPE_LABELS, PAYMENT_METHOD_LABELS } from "@/lib/chopmboa";
 import {
   Bike, Check, ChefHat, CircleCheck, Clock, CookingPot, Loader2,
@@ -21,7 +22,7 @@ interface ActiveOrder {
   payment_status: "pending" | "paid"; total_fcfa: number;
   customer_name: string | null; delivery_address: string | null;
   table_id: string | null; created_at: string | Date;
-  items: { id: string; quantity: number; item_name: string; menu_item_id: string; price_fcfa: number; notes: string | null }[];
+  items: { id: string; quantity: number; item_name: string; menu_item_id: string; price_fcfa: number; notes: string | null; kitchen_status?: "pending"|"in_progress"|"ready"; station_id?:string|null; station_name?:string|null }[];
 }
 
 function StatusPill({ status }: { status: string }) {
@@ -62,12 +63,21 @@ export function KitchenPage() {
   return <KitchenView restaurantId={g.context!.primaryRestaurantId!} context={g.context!} />;
 }
 
-export function KitchenView({ restaurantId, context, embedded }: { restaurantId: string; context: StaffContext; embedded?: boolean }) {
+export function KitchenView({ restaurantId, context, embedded, advanced = false }: { restaurantId: string; context: StaffContext; embedded?: boolean; advanced?: boolean }) {
   const poll      = usePollAction<ActiveOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
+  const capabilities = usePollAction<{hasAdvancedKds:boolean}>(api.kitchen.capabilities,{restaurantId},60_000);
+  const advancedMode = advanced || Boolean(capabilities.data?.hasAdvancedKds);
+  const stationsPoll = usePollAction<{id:string;name:string}[]>(api.kitchen.listStations,{restaurantId},30_000,advancedMode);
+  const routingPoll = usePollAction<{id:string;name:string;station_id:string|null}[]>(api.kitchen.listMenuRouting,{restaurantId},30_000,advancedMode);
   const setStatus = useAction(api.orders.setStatus);
+  const createStation = useAction<{restaurantId:string;name:string}>(api.kitchen.createStation);
+  const updateKitchenItem = useAction<{restaurantId:string;itemId:string;stationId?:string|null;status:string}>(api.kitchen.updateItem);
+  const routeMenuItem = useAction<{restaurantId:string;menuItemId:string;stationId:string|null}>(api.kitchen.routeMenuItem);
   const [pendingId, setPendingId] = useState<string | null>(null);
+  const [stationName,setStationName]=useState("");
+  const [stationFilter,setStationFilter]=useState("all");
   const prevCount = useRef<number | null>(null);
-  const orders    = poll.data ?? [];
+  const orders    = [...(poll.data ?? [])].sort((a,b)=>advancedMode ? new Date(a.created_at).getTime()-new Date(b.created_at).getTime() : new Date(b.created_at).getTime()-new Date(a.created_at).getTime());
   const cols = [
     { key: "new",     title: "Nouvelles",       icon: <ChefHat className="size-3.5 text-primary" />,        list: orders.filter(o => o.status === "pending" || o.status === "confirmed"), action: { label: "Commencer", to: "in_kitchen" as const } },
     { key: "kitchen", title: "En préparation",  icon: <CookingPot className="size-3.5 text-orange-500" />,  list: orders.filter(o => o.status === "in_kitchen"),                           action: { label: "Marquer prête", to: "ready" as const } },
@@ -75,16 +85,18 @@ export function KitchenView({ restaurantId, context, embedded }: { restaurantId:
   ];
 
   const inner = (
+    <div className="space-y-4">
+      {advancedMode && <><div className="grid gap-3 sm:grid-cols-3"><div className="rounded-lg border bg-card p-3"><p className="text-xs text-muted-foreground">Tickets actifs</p><p className="text-xl font-bold">{orders.length}</p></div><div className="rounded-lg border bg-card p-3"><p className="text-xs text-muted-foreground">Plus ancienne commande</p><p className="text-xl font-bold">{orders.length ? `${minutesSince(orders[0].created_at)} min` : "—"}</p></div><div className="rounded-lg border bg-card p-3"><p className="text-xs text-muted-foreground">Priorité</p><p className="text-sm font-semibold">Les plus anciennes en premier</p></div></div><div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card p-3"><Input className="w-48" value={stationName} onChange={(event)=>setStationName(event.target.value)} placeholder="Nouveau poste (grill, bar…)"/><Button size="sm" disabled={!stationName.trim()} onClick={()=>void createStation({restaurantId,name:stationName}).then(()=>{setStationName("");stationsPoll.refresh();}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Création du poste impossible."))}>Ajouter un poste</Button><select className="ml-auto h-9 rounded-md border bg-background px-3 text-sm" value={stationFilter} onChange={(event)=>setStationFilter(event.target.value)}><option value="all">Tous les postes</option>{(stationsPoll.data??[]).map((station)=><option key={station.id} value={station.id}>{station.name}</option>)}</select></div><div className="rounded-lg border bg-card p-3"><p className="mb-2 text-sm font-semibold">Routage permanent des plats</p><p className="mb-3 text-xs text-muted-foreground">Chaque nouveau ticket enverra ces plats au poste choisi.</p><div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{(routingPoll.data??[]).map(item=><label key={item.id} className="flex items-center justify-between gap-2 rounded-md border p-2 text-xs"><span className="truncate">{item.name}</span><select className="h-8 max-w-36 rounded border bg-background px-1" value={item.station_id??""} onChange={(event)=>void routeMenuItem({restaurantId,menuItemId:item.id,stationId:event.target.value||null}).then(()=>{routingPoll.refresh();poll.refresh();}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Routage impossible."))}><option value="">Aucun poste</option>{(stationsPoll.data??[]).map(station=><option key={station.id} value={station.id}>{station.name}</option>)}</select></label>)}</div></div></>}
     <div className="flex flex-col gap-5 lg:flex-row">
       {cols.map(col => (
         <div key={col.key} className="flex-1 space-y-3">
           <div className="flex items-center gap-2">
             {col.icon}
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{col.title}</span>
-            <span className="ml-auto rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">{col.list.length}</span>
+            <span className="ml-auto rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">{col.list.filter(order=>!advancedMode||stationFilter==="all"||order.items.some(item=>item.station_id===stationFilter)).length}</span>
           </div>
           <div className="space-y-2">
-            {col.list.map(o => (
+            {col.list.filter(order=>!advancedMode||stationFilter==="all"||order.items.some(item=>item.station_id===stationFilter)).map(o => (
               <div key={o.id} className="rounded-lg border border-border/60 bg-card p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-bold tracking-tight">{o.order_number}</span>
@@ -97,23 +109,26 @@ export function KitchenView({ restaurantId, context, embedded }: { restaurantId:
                   {ORDER_TYPE_LABELS[o.order_type]}{o.customer_name ? ` · ${o.customer_name}` : ""} · {formatTime(new Date(o.created_at).getTime())}
                 </p>
                 <ul className="space-y-0.5">
-                  {(o.items || []).map(it => (
+                  {(o.items || []).filter(it=>!advancedMode||stationFilter==="all"||it.station_id===stationFilter).map(it => (
                     <li key={it.id} className="flex gap-1.5 text-xs">
                       <span className="font-bold text-primary">{it.quantity}×</span>
                       <span>{it.item_name}</span>
+                      {it.notes && <span className="text-muted-foreground"> · {it.notes}</span>}
+                      {advancedMode && <div className="ml-auto flex items-center gap-1"><select className="h-7 rounded border bg-background px-1 text-[10px]" value={it.station_id??""} aria-label={`Poste pour ${it.item_name}`} onChange={(event)=>void updateKitchenItem({restaurantId,itemId:it.id,stationId:event.target.value||null,status:it.kitchen_status??"pending"}).then(()=>poll.refresh()).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Affectation impossible."))}><option value="">Sans poste</option>{(stationsPoll.data??[]).map(station=><option key={station.id} value={station.id}>{station.name}</option>)}</select><Button size="sm" variant="outline" className="h-7 px-2 text-[10px]" disabled={pendingId===it.id} onClick={()=>{const status=it.kitchen_status==="ready"?"pending":it.kitchen_status==="in_progress"?"ready":"in_progress";setPendingId(it.id);void updateKitchenItem({restaurantId,itemId:it.id,stationId:it.station_id,status}).then(()=>poll.refresh()).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Mise à jour impossible.")).finally(()=>setPendingId(null));}}>{it.kitchen_status==="ready"?"Prêt":it.kitchen_status==="in_progress"?"Terminer":"Démarrer"}</Button></div>}
                     </li>
                   ))}
                 </ul>
-                <Button size="sm" className="w-full h-7 text-xs" disabled={pendingId === o.id} onClick={() => void move(o, col.action.to)}>
+                {(!advancedMode || col.key === "ready") && <Button size="sm" className="w-full h-7 text-xs" disabled={pendingId === o.id} onClick={() => void move(o, col.action.to)}>
                   {pendingId === o.id && <Loader2 className="mr-1.5 size-3 animate-spin" />}
                   {col.action.label}
-                </Button>
+                </Button>}
               </div>
             ))}
-            {col.list.length === 0 && <p className="text-xs text-muted-foreground">Rien ici.</p>}
+            {col.list.filter(order=>!advancedMode||stationFilter==="all"||order.items.some(item=>item.station_id===stationFilter)).length === 0 && <p className="text-xs text-muted-foreground">Rien ici.</p>}
           </div>
         </div>
       ))}
+    </div>
     </div>
   );
 
@@ -170,6 +185,17 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
   const [editingId, setEditingId]     = useState<string | null>(null);
   const [editingNumber, setEditingNumber] = useState<string | null>(null);
   const [thankYou, setThankYou]       = useState<{ orderNumber: string; amount: number } | null>(null);
+  const [offlinePending, setOfflinePending] = useState(0);
+  const checkoutRequest = useRef<{ signature: string; requestId: string } | null>(null);
+
+  const refreshOfflineQueue = useCallback(() => {
+    void listOfflineOrders().then((entries) => setOfflinePending(entries.filter((entry) => entry.restaurantId === restaurantId).length));
+  }, [restaurantId]);
+  useEffect(() => {
+    refreshOfflineQueue();
+    window.addEventListener(OFFLINE_QUEUE_EVENT, refreshOfflineQueue);
+    return () => window.removeEventListener(OFFLINE_QUEUE_EVENT, refreshOfflineQueue);
+  }, [refreshOfflineQueue]);
 
   const orders     = ordersPoll.data ?? [];
   const menuItems  = menuPoll.data ?? [];
@@ -195,7 +221,7 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
     if (editingId) return;
     setCart(p => { const q = (p[id]?.quantity ?? 0) + d; if (q <= 0) { const n = { ...p }; delete n[id]; return n; } return { ...p, [id]: { ...p[id], quantity: q } }; });
   };
-  const clearCart = () => { setCart({}); setDiscount(0); setCashReceived(""); setCustomerName(""); setTableId(""); setEditingId(null); setEditingNumber(null); };
+  const clearCart = () => { checkoutRequest.current = null; setCart({}); setDiscount(0); setCashReceived(""); setCustomerName(""); setTableId(""); setEditingId(null); setEditingNumber(null); };
 
   const loadTicket = (o: ActiveOrder) => {
     const c: typeof cart = {};
@@ -219,8 +245,38 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
         await markPaid({ orderId: editingId });
         setThankYou({ orderNumber: editingNumber ?? "", amount: totalToPay });
       } else {
-        const res = await createOrder({ restaurantId, orderType, tableId: orderType === "dine_in" ? tableId : undefined, customerName: customerName.trim() || undefined, paymentMethod, items: Object.values(cart).map(l => ({ menuItemId: l.id, quantity: l.quantity })) });
-        await markPaid({ orderId: res.id });
+        const basePayload = { restaurantId, orderType, tableId: orderType === "dine_in" ? tableId : undefined, customerName: customerName.trim() || undefined, paymentMethod, items: Object.values(cart).map(l => ({ menuItemId: l.id, quantity: l.quantity })) };
+        const signature = JSON.stringify(basePayload);
+        if (checkoutRequest.current?.signature !== signature) checkoutRequest.current = { signature, requestId: createRequestId() };
+        const requestId = checkoutRequest.current.requestId;
+        const payload = { ...basePayload, requestId };
+        let res;
+        try {
+          res = await createOrder(payload);
+        } catch (error) {
+          if (!isTemporaryConnectionError(error)) throw error;
+          await enqueueOfflineOrder({ requestId, action: "orders.create", payload, restaurantId, queuedAt: Date.now(), paymentAfterSync: true, status: "queued" });
+          checkoutRequest.current = null;
+          toast.info("Vente enregistrée sur cet appareil. Elle sera envoyée dès le retour de la connexion.");
+          clearCart();
+          ordersPoll.refresh();
+          return;
+        }
+        try {
+          await markPaid({ orderId: res.id });
+        } catch (error) {
+          if (isTemporaryConnectionError(error)) {
+            await enqueueOfflineOrder({ requestId, action: "orders.create", payload, restaurantId, queuedAt: Date.now(), paymentAfterSync: true, serverOrderId: res.id, serverOrder: res, status: "queued" });
+            checkoutRequest.current = null;
+            toast.info("Commande créée. Son encaissement sera synchronisé avec le retour de la connexion.");
+          } else {
+            toast.error("Commande créée, mais son encaissement reste à confirmer dans l’onglet tickets.");
+          }
+          clearCart();
+          ordersPoll.refresh();
+          return;
+        }
+        checkoutRequest.current = null;
         setThankYou({ orderNumber: res.order_number, amount: totalToPay });
       }
       clearCart(); ordersPoll.refresh(); setMode("terminal");
@@ -237,6 +293,7 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
 
   const inner = (
     <div className="space-y-4">
+      {offlinePending > 0 && <div className="rounded-lg border border-amber-400/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">{offlinePending} commande(s) de ce restaurant attendent la synchronisation. Garde cet appareil connecté jusqu’à leur envoi.</div>}
       {/* Thank-you overlay */}
       {thankYou && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm" onClick={() => setThankYou(null)}>

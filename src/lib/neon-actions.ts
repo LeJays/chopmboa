@@ -8,25 +8,79 @@ export const api = new Proxy({}, {
   }),
 }) as Record<string, Record<string, ActionRef>>;
 
+const SAFE_READ_ACTIONS = new Set([
+  "auth.me", "staff.whoAmI", "restaurants.listMine", "restaurants.listMembers", "restaurants.kpis",
+  "restaurants.usage", "orders.listRecent", "orders.activeWithItems", "orders.get", "menu.listItems",
+  "menu.listCategories", "tables.list", "tables.usage", "tables.resolveByToken", "audit.listByRestaurant",
+  "inventory.list", "inventory.report", "inventory.history", "inventory.recipes", "inventory.serviceDay", "suggestions.owner", "permissions.list", "delivery.listDriverLocations",
+  "reports.ownerComparison", "reports.owner", "superAdmin.overview", "superAdmin.dashboardOverview",
+  "superAdmin.listAccounts", "superAdmin.listRestaurants", "superAdmin.listPlans", "superAdmin.listAudit",
+  "superAdmin.accountHistory", "superAdmin.supportList", "superAdmin.runtimeStatus", "superAdmin.financialOverview",
+  "support.listMine", "plans.current", "kitchen.capabilities", "kitchen.listStations", "kitchen.listMenuRouting",
+  "orders.markPaid", "orders.setStatus",
+]);
+
+export function createRequestId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
+
+export function isTemporaryConnectionError(error: unknown): boolean {
+  if (typeof navigator !== "undefined" && !navigator.onLine) return true;
+  if (error && typeof error === "object") {
+    const candidate = error as { status?: number; name?: string; message?: string };
+    if ([502, 503, 504].includes(candidate.status ?? 0)) return true;
+    if (candidate.name === "TypeError" || candidate.name === "AbortError" || candidate.name === "NetworkError") return true;
+    return /failed to fetch|network|hors connexion|connexion.*indisponible|temporarily unavailable/i.test(candidate.message ?? "");
+  }
+  return false;
+}
+
+const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+export async function requestAction<T = unknown>(actionRef: ActionRef, args?: object, retrySafe = false): Promise<T> {
+  const bodyArgs = { ...(args ?? {}) } as Record<string, unknown>;
+  const orderWrite = actionRef === "orders.create" || actionRef === "orders.createByQr";
+  if (orderWrite && typeof bodyArgs.requestId !== "string") bodyArgs.requestId = createRequestId();
+  const canRetry = retrySafe || SAFE_READ_ACTIONS.has(actionRef) || orderWrite;
+  const attempts = orderWrite ? 2 : canRetry ? 3 : 1;
+  if (canRetry && typeof navigator !== "undefined" && !navigator.onLine) {
+    throw Object.assign(new Error("Hors connexion"), { name: "NetworkError" });
+  }
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(`/api/actions/${actionRef}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyArgs),
+        signal: AbortSignal.timeout(orderWrite ? 7_000 : 10_000),
+      });
+      const text = await response.text();
+      let result: any;
+      try {
+        result = JSON.parse(text);
+      } catch {
+        if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${text}`), { status: response.status });
+        throw new Error(`Réponse inattendue: ${text}`);
+      }
+      if (!response.ok) throw Object.assign(new Error(result?.error || "La requête a échoué."), { status: response.status });
+      return result as T;
+    } catch (error) {
+      if (attempt >= attempts || !isTemporaryConnectionError(error)) throw error;
+      await wait(350 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150));
+    }
+  }
+}
+
 export function useAction<TArgs extends object = Record<string, unknown>, TResult = unknown>(actionRef: ActionRef) {
   return useCallback(async (args?: TArgs): Promise<TResult> => {
-    const response = await fetch(`/api/actions/${actionRef}`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(args ?? {}),
-    });
-    // Lire le body une seule fois pour éviter le double-read du stream
-    const text = await response.text();
-    let body: any;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      if (!response.ok) throw new Error(`HTTP ${response.status}: ${text}`);
-      throw new Error(`Réponse inattendue: ${text}`);
-    }
-    if (!response.ok) throw new Error(body?.error || "La requête a échoué.");
-    return body;
+    return requestAction<TResult>(actionRef, args);
   }, [actionRef]);
 }
 

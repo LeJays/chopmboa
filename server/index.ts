@@ -221,8 +221,10 @@ export function createApp(env: Env) {
     orderId: string, status: string, restaurantId: string,
     waiterId: string | null, customerName: string | null,
   ): Promise<void> {
-    // web-push non disponible sur Cloudflare Workers — push désactivé
-    void orderId; void status; void restaurantId; void waiterId; void customerName;
+    await sql(`INSERT INTO saas_runtime_events (severity, category, message) VALUES ('warning','notification_unavailable',$1)`,
+      [`Push indisponible dans ce runtime · commande ${orderId} · restaurant ${restaurantId} · statut ${status}`])
+      .catch((error) => console.warn("Could not record notification incident", error));
+    void waiterId; void customerName;
     return;
   }
 
@@ -231,6 +233,20 @@ export function createApp(env: Env) {
      En mode CF Workers, chaque requête est stateless — pas de migration.
      ==================================================================== */
   async function ensureSchema() {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await migrateSchema();
+        return;
+      } catch (error) {
+        if (attempt >= 4 || !isTransientDatabaseError(error)) throw error;
+        const delayMs = 400 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150);
+        console.warn(`Temporary connection failure during schema setup; retrying in ${delayMs}ms (${attempt + 1}/4).`);
+        await wait(delayMs);
+      }
+    }
+  }
+
+  async function migrateSchema() {
     const alterations = [
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_by_admin BOOLEAN NOT NULL DEFAULT false`,
       `ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT`,
@@ -252,6 +268,7 @@ export function createApp(env: Env) {
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_address TEXT`,
+      `ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_request_id UUID`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS max_users_per_restaurant INTEGER`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS features JSONB NOT NULL DEFAULT '[]'::jsonb`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true`,
@@ -261,8 +278,12 @@ export function createApp(env: Env) {
       `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS billing_total_fcfa BIGINT`,
     ];
     for (const stmt of alterations) {
-      try { await sql(stmt); } catch (err) { console.warn(`Schema migration warning: ${err}`); }
+      try { await sql(stmt); } catch (err) {
+        if (isTransientDatabaseError(err)) throw err;
+        console.warn(`Schema migration warning: ${err}`);
+      }
     }
+    await sql(`CREATE UNIQUE INDEX IF NOT EXISTS orders_restaurant_client_request_uidx ON orders(restaurant_id, client_request_id) WHERE client_request_id IS NOT NULL`);
     await sql(`CREATE TABLE IF NOT EXISTS saas_usage_daily (
       user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -322,6 +343,91 @@ export function createApp(env: Env) {
       ON saas_subscription_payments (paid_at DESC)`);
     await sql(`CREATE INDEX IF NOT EXISTS saas_subscription_payments_owner_paid_at_idx
       ON saas_subscription_payments (owner_id, paid_at DESC)`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_support_tickets (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','resolved')),
+      priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low','normal','high')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_support_replies (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      ticket_id UUID NOT NULL REFERENCES saas_support_tickets(id) ON DELETE CASCADE,
+      author_id UUID NOT NULL REFERENCES users(id),
+      message TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS saas_runtime_events (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      severity TEXT NOT NULL,
+      category TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS inventory_items (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, unit TEXT NOT NULL, quantity NUMERIC(14,3) NOT NULL DEFAULT 0,
+      min_quantity NUMERIC(14,3) NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(restaurant_id, name)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS inventory_movements (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), item_id UUID NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL REFERENCES users(id), quantity_delta NUMERIC(14,3) NOT NULL,
+      reason TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await sql(`ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true, ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id)`);
+    await sql(`ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS movement_type TEXT NOT NULL DEFAULT 'adjustment', ADD COLUMN IF NOT EXISTS service_day_id UUID, ADD COLUMN IF NOT EXISTS balance_after NUMERIC(14,3)`);
+    await sql(`ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS source_order_id UUID REFERENCES orders(id) ON DELETE SET NULL`);
+    await sql(`CREATE TABLE IF NOT EXISTS inventory_service_days (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+      service_date DATE NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('live','summary','mixed')),
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+      opened_by UUID NOT NULL REFERENCES users(id), closed_by UUID REFERENCES users(id),
+      opening_note TEXT, closing_note TEXT, opened_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), closed_at TIMESTAMPTZ,
+      UNIQUE(restaurant_id,service_date)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS inventory_service_day_items (
+      service_day_id UUID NOT NULL REFERENCES inventory_service_days(id) ON DELETE CASCADE,
+      inventory_item_id UUID NOT NULL REFERENCES inventory_items(id) ON DELETE RESTRICT,
+      opening_quantity NUMERIC(14,3) NOT NULL, closing_quantity NUMERIC(14,3),
+      logged_usage_quantity NUMERIC(14,3) NOT NULL DEFAULT 0,
+      reported_usage_quantity NUMERIC(14,3), variance_quantity NUMERIC(14,3),
+      PRIMARY KEY(service_day_id,inventory_item_id)
+    )`);
+    await sql(`DO $$ BEGIN ALTER TABLE inventory_movements ADD CONSTRAINT inventory_movements_service_day_fk FOREIGN KEY(service_day_id) REFERENCES inventory_service_days(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    await sql(`CREATE INDEX IF NOT EXISTS inventory_movements_item_created_idx ON inventory_movements(item_id,created_at DESC)`);
+    await sql(`CREATE INDEX IF NOT EXISTS inventory_movements_service_day_idx ON inventory_movements(service_day_id,created_at)`);
+    await sql(`CREATE UNIQUE INDEX IF NOT EXISTS inventory_movements_order_recipe_once_idx ON inventory_movements(source_order_id,item_id) WHERE source_order_id IS NOT NULL AND movement_type='recipe_consumption'`);
+    await sql(`CREATE INDEX IF NOT EXISTS inventory_service_days_restaurant_date_idx ON inventory_service_days(restaurant_id,service_date DESC)`);
+    await sql(`CREATE TABLE IF NOT EXISTS menu_recipes (
+      menu_item_id UUID NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
+      inventory_item_id UUID NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+      quantity NUMERIC(14,3) NOT NULL CHECK (quantity > 0), PRIMARY KEY(menu_item_id, inventory_item_id)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS restaurant_staff_permissions (
+      restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      permission TEXT NOT NULL, allowed BOOLEAN NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(restaurant_id,user_id,permission)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS kitchen_stations (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(restaurant_id,name)
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS menu_item_kitchen_stations (
+      menu_item_id UUID PRIMARY KEY REFERENCES menu_items(id) ON DELETE CASCADE,
+      station_id UUID REFERENCES kitchen_stations(id) ON DELETE SET NULL
+    )`);
+    await sql(`CREATE TABLE IF NOT EXISTS order_item_kitchen_status (
+      order_item_id UUID PRIMARY KEY REFERENCES order_items(id) ON DELETE CASCADE,
+      station_id UUID REFERENCES kitchen_stations(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','in_progress','ready')),
+      started_at TIMESTAMPTZ, ready_at TIMESTAMPTZ
+    )`);
+    await sql(`ALTER TABLE saas_subscription_payments ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS void_reason TEXT, ADD COLUMN IF NOT EXISTS corrected_by UUID REFERENCES users(id)`);
     await sql(`INSERT INTO subscription_plans
       (code, name, price_fcfa, max_restaurants, max_tables_per_restaurant,
        max_users_per_restaurant, features, is_active)
@@ -354,7 +460,7 @@ export function createApp(env: Env) {
         lat DOUBLE PRECISION NOT NULL, lng DOUBLE PRECISION NOT NULL,
         updated_at TIMESTAMPTZ DEFAULT NOW()
       )`);
-    } catch (err) { console.warn("driver_locations:", err); }
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("driver_locations:", err); }
     try {
       await sql(`CREATE TABLE IF NOT EXISTS push_subscriptions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -363,7 +469,7 @@ export function createApp(env: Env) {
         endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
         created_at TIMESTAMPTZ DEFAULT NOW()
       )`);
-    } catch (err) { console.warn("push_subscriptions:", err); }
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("push_subscriptions:", err); }
     try {
       await sql(`CREATE TABLE IF NOT EXISTS password_reset_tokens (
         token_hash TEXT PRIMARY KEY,
@@ -374,7 +480,7 @@ export function createApp(env: Env) {
       )`);
       await sql(`CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
         ON password_reset_tokens (user_id, created_at DESC)`);
-    } catch (err) { console.warn("password_reset_tokens:", err); }
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("password_reset_tokens:", err); }
     console.log("Database schema migration complete.");
   }
 
@@ -588,10 +694,52 @@ export function createApp(env: Env) {
     if (payload && !superAdmin && !isAdminAction && c.req.method === "POST") {
       await recordSaasUsage(payload.sub, usageRestaurantId);
     }
+    if (payload && !superAdmin) {
+      const route = c.req.path.split("/api/actions/")[1] ?? "";
+      const permissions: Record<string,string> = {
+        "orders.markPaid":"cashier.collect_payment", "orders.setStatus":"kitchen.update_order",
+        "orders.create":"orders.create",
+        "menu.createItem":"menu.manage", "menu.updateItem":"menu.manage", "menu.deleteItem":"menu.manage",
+        "menu.createCategory":"menu.manage", "tables.create":"tables.manage", "tables.remove":"tables.manage",
+        "staff.createAndAssign":"staff.manage", "staff.update":"staff.manage", "staff.remove":"staff.manage",
+        "inventory.create":"inventory.manage", "inventory.updateItem":"inventory.manage", "inventory.adjust":"inventory.manage",
+        "inventory.move":"inventory.manage", "inventory.openDay":"inventory.manage", "inventory.closeDay":"inventory.manage", "inventory.setRecipe":"inventory.manage",
+        "kitchen.updateItem":"kitchen.update_order",
+        "kitchen.createStation":"kitchen.manage", "kitchen.routeMenuItem":"kitchen.manage",
+      };
+      const permission = permissions[route];
+      let permissionRestaurantId = usageRestaurantId;
+      if (permission && !permissionRestaurantId) {
+        const body = await c.req.raw.clone().json() as {orderId?:string;itemId?:string;id?:string;tableId?:string;staffId?:string;restaurantId?:string};
+        permissionRestaurantId = body.restaurantId;
+        if (!permissionRestaurantId && (route === "orders.markPaid" || route === "orders.setStatus") && body.orderId) permissionRestaurantId = (await sql<{restaurant_id:string}[]>(`SELECT restaurant_id FROM orders WHERE id=$1::uuid`,[body.orderId]))[0]?.restaurant_id;
+        if (!permissionRestaurantId && route.startsWith("menu.") && (body.itemId || body.id)) permissionRestaurantId = (await sql<{restaurant_id:string}[]>(`SELECT restaurant_id FROM menu_items WHERE id=$1::uuid`,[body.itemId ?? body.id]))[0]?.restaurant_id;
+        if (!permissionRestaurantId && route === "tables.remove" && body.tableId) permissionRestaurantId = (await sql<{restaurant_id:string}[]>(`SELECT restaurant_id FROM restaurant_tables WHERE id=$1::uuid`,[body.tableId]))[0]?.restaurant_id;
+      }
+      if (permission && permissionRestaurantId) {
+        const owners = await sql<{owner_id:string}[]>(`SELECT owner_id FROM restaurants WHERE id=$1::uuid`,[permissionRestaurantId]);
+        if (owners[0]?.owner_id !== payload.sub) {
+          const plan = owners[0] ? await getOwnerPlan(owners[0].owner_id) : null;
+          if (!hasPlanFeature(plan,"custom_permissions")) {
+            await next();
+            return;
+          }
+          const override = await sql<{allowed:boolean}[]>(`SELECT allowed FROM restaurant_staff_permissions WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND permission=$3`,[permissionRestaurantId,payload.sub,permission]);
+          const roles = await sql<{role:string}[]>(`SELECT role::text FROM restaurant_staff WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND deleted_at IS NULL`,[permissionRestaurantId,payload.sub]);
+          const role = roles[0]?.role;
+          const defaultAllowed = role === "manager" || (role === "cashier" && permission === "cashier.collect_payment") || (role === "kitchen" && permission === "kitchen.update_order") || (role === "waiter" && permission === "orders.create");
+          const allowed = override[0]?.allowed ?? defaultAllowed;
+          if (!allowed) return c.json({error:"Cette action n’est pas autorisée pour votre compte."},403);
+        }
+      }
+    }
     await next();
   });
 
   app.onError((err, c) => {
+    void sql(`INSERT INTO saas_runtime_events (severity, category, message) VALUES ($1, $2, $3)`, [
+      isTransientDatabaseError(err) ? "warning" : "error", "http_exception", `${c.req.method} ${new URL(c.req.url).pathname}: ${err.message}`.slice(0, 2000),
+    ]).catch(() => undefined);
     if (isTransientDatabaseError(err)) {
       console.error("Neon database is temporarily unreachable:", err);
       return c.json(
@@ -945,6 +1093,7 @@ export function createApp(env: Env) {
     const actionRef = c.req.param("actionRef");
     // Résolution du payload JWT (lazy, chaque action qui en a besoin l'utilise)
     const getAuth = async () => verifyToken(getCookie(c, "chopmboa_session"));
+    const payload = await getAuth();
     const subscriptionMutationActions = new Set([
       "restaurants.create", "restaurants.update", "restaurants.updateSettings",
       "menu.createCategory", "menu.createItem", "menu.updateItem", "menu.deleteItem",
@@ -1088,6 +1237,23 @@ export function createApp(env: Env) {
       }
     }
 
+    if (actionRef.startsWith("support.") && actionRef !== "support.create") {
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<Record<string, string>>();
+      if (actionRef === "support.listMine") return c.json(await sql(
+        `SELECT id, subject, message, status, priority, created_at, updated_at
+         FROM saas_support_tickets WHERE owner_id = $1::uuid ORDER BY updated_at DESC LIMIT 100`, [payload.sub]));
+      if (actionRef === "support.create") return c.json({ error: "Action invalide" }, 400);
+      return c.json({ error: "Action support inconnue" }, 404);
+    }
+    if (actionRef === "support.create") {
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ subject?: string; message?: string }>();
+      if (!body.subject?.trim() || body.subject.trim().length > 160 || !body.message?.trim() || body.message.trim().length > 5000) return c.json({ error: "Sujet et message requis (limites 160 et 5000 caractères)." }, 400);
+      const rows = await sql<{ id: string }[]>(`INSERT INTO saas_support_tickets (owner_id, subject, message) VALUES ($1::uuid, $2, $3) RETURNING id`, [payload.sub, body.subject.trim(), body.message.trim()]);
+      return c.json({ ok: true, id: rows[0].id });
+    }
+
     if (actionRef.startsWith("superAdmin.")) {
       const payload = await getAuth();
       if (!payload) return c.json({ error: "Non autorisé" }, 401);
@@ -1115,7 +1281,8 @@ export function createApp(env: Env) {
                     COUNT(*) FILTER (WHERE is_active)::int AS active,
                     COUNT(*) FILTER (WHERE created_by_admin)::int AS admin_created
              FROM users
-             WHERE global_role = 'owner' OR id IN (SELECT owner_id FROM restaurants WHERE deleted_at IS NULL)`,
+             WHERE (global_role = 'owner' OR id IN (SELECT owner_id FROM restaurants WHERE deleted_at IS NULL))
+               AND lower(email) <> ALL($1::text[])`, [Array.from(superAdminEmails)],
           ),
           sql<{ total: number; active: number; located: number }[]>(
             `SELECT COUNT(*)::int AS total,
@@ -1194,9 +1361,11 @@ export function createApp(env: Env) {
            ) s ON true
            LEFT JOIN subscription_plans p ON p.id = s.plan_id
            LEFT JOIN saas_subscription_overrides o ON o.owner_id = u.id
-           WHERE u.global_role = 'owner'
-              OR EXISTS (SELECT 1 FROM restaurants r WHERE r.owner_id = u.id AND r.deleted_at IS NULL)
+           WHERE (u.global_role = 'owner'
+              OR EXISTS (SELECT 1 FROM restaurants r WHERE r.owner_id = u.id AND r.deleted_at IS NULL))
+             AND lower(u.email) <> ALL($1::text[])
            ORDER BY u.created_at DESC`,
+          [Array.from(superAdminEmails)],
         );
         return c.json(rows);
       }
@@ -1231,13 +1400,62 @@ export function createApp(env: Env) {
       }
 
       if (actionRef === "superAdmin.listAudit") {
-        return c.json(await sql(
-          `SELECT a.id, a.action, a.target_type, a.target_id, a.details, a.created_at,
-                  u.full_name AS admin_name, u.email AS admin_email
-           FROM saas_admin_audit_log a
-           JOIN users u ON u.id = a.admin_user_id
-           ORDER BY a.created_at DESC LIMIT 100`,
-        ));
+        const body = await c.req.json<{ page?: number; pageSize?: number; action?: string; admin?: string; from?: string; to?: string }>();
+        const page = Math.max(1, Math.min(10000, Math.floor(body.page ?? 1)));
+        const pageSize = Math.max(10, Math.min(100, Math.floor(body.pageSize ?? 25)));
+        const action = body.action?.trim() || null;
+        const admin = body.admin?.trim() || null;
+        const from = body.from || null;
+        const to = body.to || null;
+        const rows = await sql(`SELECT a.id, a.action, a.target_type, a.target_id, a.details, a.created_at,
+                  u.full_name AS admin_name, u.email AS admin_email, COUNT(*) OVER()::int AS total_count
+           FROM saas_admin_audit_log a JOIN users u ON u.id = a.admin_user_id
+           WHERE ($1::text IS NULL OR a.action ILIKE '%' || $1 || '%')
+             AND ($2::text IS NULL OR u.email ILIKE '%' || $2 || '%' OR u.full_name ILIKE '%' || $2 || '%')
+             AND ($3::date IS NULL OR a.created_at >= $3::date)
+             AND ($4::date IS NULL OR a.created_at < $4::date + INTERVAL '1 day')
+           ORDER BY a.created_at DESC LIMIT $5 OFFSET $6`, [action, admin, from, to, pageSize, (page - 1) * pageSize]);
+        return c.json({ rows, total: rows[0]?.total_count ?? 0, page, pageSize });
+      }
+
+      if (actionRef === "superAdmin.supportList") return c.json(await sql(
+        `SELECT t.id, t.subject, t.message, t.status, t.priority, t.created_at, t.updated_at,
+                u.id AS owner_id, u.full_name AS owner_name, u.email AS owner_email,
+                COALESCE((SELECT json_agg(json_build_object('message', r.message, 'created_at', r.created_at, 'author_name', ru.full_name) ORDER BY r.created_at)
+                          FROM saas_support_replies r JOIN users ru ON ru.id = r.author_id WHERE r.ticket_id = t.id), '[]'::json) AS replies
+         FROM saas_support_tickets t JOIN users u ON u.id = t.owner_id
+         ORDER BY CASE t.status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, t.updated_at DESC LIMIT 500`));
+      if (actionRef === "superAdmin.accountHistory") {
+        const body = await c.req.json<{ ownerId?: string }>();
+        if (!body.ownerId) return c.json({ error: "Client requis." }, 400);
+        const [payments, subscriptions, actions] = await Promise.all([
+          sql(`SELECT 'payment' AS kind, sp.id, sp.paid_at AS created_at, sp.amount_fcfa::text AS summary, sp.plan_name, sp.voided_at, sp.void_reason, sp.reference, admin.full_name AS actor
+               FROM saas_subscription_payments sp JOIN users admin ON admin.id=sp.recorded_by WHERE sp.owner_id=$1::uuid ORDER BY sp.paid_at DESC LIMIT 100`,[body.ownerId]),
+          sql(`SELECT 'subscription' AS kind, a.id, a.created_at, a.action AS summary, a.details, u.full_name AS actor FROM saas_admin_audit_log a JOIN users u ON u.id=a.admin_user_id WHERE a.target_type='user' AND a.target_id=$1 AND a.action='SUBSCRIPTION_UPDATED' ORDER BY a.created_at DESC LIMIT 100`,[body.ownerId]),
+          sql(`SELECT 'admin_action' AS kind, a.id, a.created_at, a.action AS summary, a.details, u.full_name AS actor FROM saas_admin_audit_log a JOIN users u ON u.id=a.admin_user_id WHERE a.target_id=$1 ORDER BY a.created_at DESC LIMIT 100`,[body.ownerId]),
+        ]);
+        return c.json({ payments, subscriptions, actions });
+      }
+      if (actionRef === "superAdmin.voidPayment") {
+        const body = await c.req.json<{paymentId?:string;reason?:string}>();
+        if (!body.paymentId || !body.reason?.trim()) return c.json({error:"Paiement et motif requis."},400);
+        const rows = await sql(`UPDATE saas_subscription_payments SET voided_at=NOW(), void_reason=$1, corrected_by=$2::uuid WHERE id=$3::uuid AND voided_at IS NULL RETURNING owner_id, amount_fcfa`,[body.reason.trim().slice(0,1000),payload.sub,body.paymentId]);
+        if (!rows.length) return c.json({error:"Paiement introuvable ou déjà corrigé."},404);
+        await sql(`INSERT INTO saas_admin_audit_log (admin_user_id,action,target_type,target_id,details) VALUES ($1::uuid,'PAYMENT_VOIDED','payment',$2,jsonb_build_object('ownerId',$3,'amountFcfa',$4,'reason',$5))`,[payload.sub,body.paymentId,rows[0].owner_id,rows[0].amount_fcfa,body.reason.trim()]);
+        return c.json({ok:true});
+      }
+      if (actionRef === "superAdmin.supportUpdate") {
+        const body = await c.req.json<{ ticketId?: string; status?: string; reply?: string }>();
+        if (!body.ticketId || !["open", "in_progress", "resolved"].includes(body.status ?? "")) return c.json({ error: "Ticket et statut requis." }, 400);
+        await sql(`UPDATE saas_support_tickets SET status = $1, updated_at = NOW() WHERE id = $2::uuid`, [body.status, body.ticketId]);
+        if (body.reply?.trim()) await sql(`INSERT INTO saas_support_replies (ticket_id, author_id, message) VALUES ($1::uuid, $2::uuid, $3)`, [body.ticketId, payload.sub, body.reply.trim().slice(0, 5000)]);
+        await sql(`INSERT INTO saas_admin_audit_log (admin_user_id, action, target_type, target_id, details) VALUES ($1::uuid, 'SUPPORT_TICKET_UPDATED', 'support_ticket', $2, jsonb_build_object('status', $3, 'replied', $4))`, [payload.sub, body.ticketId, body.status, Boolean(body.reply?.trim())]);
+        return c.json({ ok: true });
+      }
+      if (actionRef === "superAdmin.runtimeStatus") {
+        const [db] = await sql<{ ok: number; now: string }[]>(`SELECT 1 AS ok, NOW()::text AS now`);
+        const events = await sql(`SELECT id, severity, category, message, created_at FROM saas_runtime_events ORDER BY created_at DESC LIMIT 100`);
+        return c.json({ database: db ? "ok" : "error", checkedAt: db?.now ?? new Date().toISOString(), events });
       }
 
       if (actionRef === "superAdmin.dashboardOverview") {
@@ -1420,7 +1638,7 @@ export function createApp(env: Env) {
           sql(
             `SELECT sp.id, sp.owner_id, u.full_name AS owner_name, u.email AS owner_email,
                     sp.plan_name, sp.amount_fcfa::text AS amount_fcfa, sp.payment_method,
-                    sp.reference, sp.note, sp.paid_at, sp.created_at,
+                    sp.reference, sp.note, sp.paid_at, sp.created_at, sp.voided_at, sp.void_reason,
                     admin.full_name AS recorded_by_name
              FROM saas_subscription_payments sp
              JOIN users u ON u.id = sp.owner_id
@@ -1463,13 +1681,13 @@ export function createApp(env: Env) {
         if (!allowedPeriods.has(period)) {
           return c.json({ error: "Période de revenus invalide." }, 400);
         }
-        const paymentPeriodCondition = period === "month"
+        const paymentPeriodCondition = `voided_at IS NULL AND (${period === "month"
           ? "paid_at >= date_trunc('month', NOW())"
           : period === "30days"
             ? "paid_at >= NOW() - INTERVAL '30 days'"
             : period === "year"
               ? "paid_at >= date_trunc('year', NOW())"
-              : "TRUE";
+              : "TRUE"})`;
         const [collections, planTotals, payments, activeSubscriptions] = await Promise.all([
           sql<{ total_fcfa: string; payment_count: number }[]>(
             `SELECT COALESCE(SUM(amount_fcfa), 0)::text AS total_fcfa,
@@ -2023,7 +2241,7 @@ export function createApp(env: Env) {
         return c.json({ error: "Seul le propriétaire a le droit de créer un restaurant." }, 403);
       }
       const ownerPlan = await getOwnerPlan(payload.sub);
-      if (!isPlanActive(ownerPlan)) {
+      if (!ownerPlan || !isPlanActive(ownerPlan)) {
         return c.json({ error: "Aucun abonnement actif. Activez un plan pour créer un restaurant." }, 403);
       }
       const currentRestaurantCount = await sql<{ count: number }[]>(
@@ -2308,6 +2526,215 @@ export function createApp(env: Env) {
       return c.json({ revenueTodayFcfa, ordersToday, avgTicketFcfa: ordersToday > 0 ? Math.round(revenueTodayFcfa / ordersToday) : 0, activeOrders, menuCount: menuCountRes[0]?.count || 0, tableCount: tableCountRes[0]?.count || 0, occupiedTables: tableCountRes[0]?.occupied || 0, revenueSeries: last7Days.map(d => ({ day: d.label, totalFcfa: d.totalFcfa })), paymentMethodBreakdown: { cash: cashCount, momo: momoCount, cashVolume, momoVolume }, orderTypeBreakdown: { dine_in: dineInCount, delivery: deliveryCount, takeout: takeoutCount }, topItems: topItemsRes });
     }
 
+    if (actionRef.startsWith("inventory.")) {
+      if (!payload) return c.json({error:"Non autorisé."},401);
+      const body = await c.req.json<{restaurantId?:string;itemId?:string;name?:string;unit?:string;quantity?:number;initialQuantity?:number;minQuantity?:number;reason?:string;menuItemId?:string;ingredientId?:string;movementType?:string;isActive?:boolean;serviceDate?:string;mode?:string;note?:string;closingNote?:string;lines?:{itemId:string;openingQuantity?:number;closingQuantity?:number;reportedUsage?:number|null}[];days?:number;from?:string;to?:string}>();
+      if (!body.restaurantId) return c.json({error:"Restaurant requis."},400);
+      const owners = await sql<{owner_id:string}[]>(`SELECT owner_id FROM restaurants WHERE id=$1::uuid AND deleted_at IS NULL`,[body.restaurantId]);
+      const plan = owners[0] ? await getOwnerPlan(owners[0].owner_id) : null;
+      if (!hasPlanFeature(plan,"inventory")) return c.json({error:"Le module de stock n’est pas inclus dans votre abonnement."},403);
+      if (actionRef === "inventory.list") return c.json(await sql(`SELECT id,name,unit,quantity::text,min_quantity::text,is_active,updated_at,created_at FROM inventory_items WHERE restaurant_id=$1::uuid ORDER BY is_active DESC,name`,[body.restaurantId]));
+      if (actionRef === "inventory.create") {
+        if (!body.name?.trim() || !body.unit?.trim() || !Number.isFinite(body.minQuantity) || (body.minQuantity??-1)<0 || !Number.isFinite(body.initialQuantity) || (body.initialQuantity??-1)<0) return c.json({error:"Nom, unité, quantité initiale et seuil minimum valides requis."},400);
+        const rows=await sql(`WITH item AS (
+          INSERT INTO inventory_items(restaurant_id,name,unit,quantity,min_quantity,created_by) VALUES($1::uuid,$2,$3,$4,$5,$6::uuid)
+          RETURNING id,name,unit,quantity::text,min_quantity::text,is_active,updated_at,created_at
+        ), movement AS (
+          INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,balance_after)
+          SELECT id,$6::uuid,$4,'Stock initial','opening_count',$4 FROM item WHERE $4>0 RETURNING id
+        ) SELECT * FROM item`,[body.restaurantId,body.name.trim(),body.unit.trim(),body.initialQuantity,body.minQuantity,payload.sub]);
+        return c.json(rows[0]);
+      }
+      if (actionRef === "inventory.updateItem") {
+        if (!body.itemId || !body.name?.trim() || !body.unit?.trim() || !Number.isFinite(body.quantity) || (body.quantity??-1)<0 || !Number.isFinite(body.minQuantity) || (body.minQuantity??-1)<0 || !body.reason?.trim()) return c.json({error:"Article, nom, unité, quantité, seuil et motif valides requis."},400);
+        const rows=await sql(`WITH previous AS MATERIALIZED (
+          SELECT id,quantity FROM inventory_items WHERE id=$1::uuid AND restaurant_id=$2::uuid
+        ), updated AS (
+          UPDATE inventory_items i SET name=$3,unit=$4,quantity=$5,min_quantity=$6,is_active=$7,updated_at=NOW()
+          FROM previous p WHERE i.id=p.id RETURNING i.id,i.name,i.unit,i.quantity::text,i.min_quantity::text,i.is_active,i.updated_at,i.created_at,p.quantity AS previous_quantity
+        ), movement AS (
+          INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,balance_after)
+          SELECT id,$8::uuid,quantity::numeric-previous_quantity,$9,'correction',quantity::numeric FROM updated
+          WHERE quantity::numeric<>previous_quantity RETURNING id
+        ) SELECT * FROM updated`,[body.itemId,body.restaurantId,body.name.trim(),body.unit.trim(),body.quantity,body.minQuantity,body.isActive!==false,payload.sub,body.reason.trim().slice(0,500)]);
+        return rows[0]?c.json(rows[0]):c.json({error:"Article introuvable."},404);
+      }
+      if (actionRef === "inventory.move" || actionRef === "inventory.adjust") {
+        if (!body.itemId || !Number.isFinite(body.quantity) || !body.quantity || !body.reason?.trim()) return c.json({error:"Article, quantité et motif requis."},400);
+        const kind=body.movementType??"adjustment";
+        if (!["purchase","withdrawal","waste","adjustment"].includes(kind) || (kind!=="adjustment"&&(body.quantity??0)<=0)) return c.json({error:"Type ou quantité de mouvement invalide."},400);
+        const delta=kind==="purchase"?Math.abs(body.quantity!):kind==="withdrawal"||kind==="waste"?-Math.abs(body.quantity!):body.quantity!;
+        const changed=await sql(`WITH day AS MATERIALIZED (
+            SELECT id,mode FROM inventory_service_days WHERE restaurant_id=$3::uuid AND status='open' ORDER BY opened_at DESC LIMIT 1
+          ), updated AS (
+            UPDATE inventory_items i SET quantity=i.quantity+$1,updated_at=NOW()
+            WHERE i.id=$2::uuid AND i.restaurant_id=$3::uuid AND i.is_active AND i.quantity+$1>=0
+              AND NOT EXISTS(SELECT 1 FROM day WHERE mode='summary' AND $6 IN ('withdrawal','waste'))
+            RETURNING i.id,i.quantity::text AS quantity
+          ), movement AS (
+            INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,service_day_id,balance_after)
+            SELECT u.id,$4::uuid,$1,$5,$6,d.id,u.quantity::numeric FROM updated u LEFT JOIN day d ON true RETURNING id
+          ) SELECT id,quantity FROM updated`,[delta,body.itemId,body.restaurantId,payload.sub,body.reason.trim().slice(0,500),kind]);
+        if (!changed.length) {
+          const day=await sql<{mode:string}[]>(`SELECT mode FROM inventory_service_days WHERE restaurant_id=$1::uuid AND status='open' ORDER BY opened_at DESC LIMIT 1`,[body.restaurantId]);
+          if (day[0]?.mode==="summary"&&(kind==="withdrawal"||kind==="waste")) return c.json({error:"Cette journée utilise la saisie groupée. Enregistre la consommation au moment de la clôture."},409);
+          return c.json({error:"Article introuvable, inactif ou quantité insuffisante."},409);
+        }
+        return c.json({ok:true,quantity:changed[0].quantity});
+      }
+      if (actionRef === "inventory.serviceDay") {
+        if (!body.serviceDate) return c.json({error:"Date de service requise."},400);
+        const rows=await sql(`SELECT d.id,d.service_date::text,d.mode,d.status,d.opened_at,d.closed_at,d.opening_note,d.closing_note,
+          COALESCE(json_agg(json_build_object('item_id',i.id,'name',i.name,'unit',i.unit,'quantity',i.quantity::text,'opening_quantity',di.opening_quantity::text,'closing_quantity',di.closing_quantity::text,'logged_usage_quantity',di.logged_usage_quantity::text,'reported_usage_quantity',di.reported_usage_quantity::text,'variance_quantity',di.variance_quantity::text) ORDER BY i.name) FILTER(WHERE i.id IS NOT NULL),'[]'::json) AS items
+          FROM inventory_service_days d LEFT JOIN inventory_service_day_items di ON di.service_day_id=d.id LEFT JOIN inventory_items i ON i.id=di.inventory_item_id
+          WHERE d.restaurant_id=$1::uuid AND d.service_date=$2::date GROUP BY d.id ORDER BY d.opened_at DESC LIMIT 1`,[body.restaurantId,body.serviceDate]);
+        return c.json(rows[0]??null);
+      }
+      if (actionRef === "inventory.openDay") {
+        if (!body.serviceDate||!body.lines?.length||!body.mode||!["live","summary","mixed"].includes(body.mode)) return c.json({error:"Date, mode et comptage d’ouverture requis."},400);
+        const rows=await sql(`WITH submitted AS MATERIALIZED (
+            SELECT item_id,opening_quantity FROM jsonb_to_recordset($5::jsonb) AS x(item_id uuid,opening_quantity numeric)
+          ), snapshot AS MATERIALIZED (
+            SELECT i.id,i.quantity AS previous_quantity,COALESCE(s.opening_quantity,i.quantity) AS opening_quantity
+            FROM inventory_items i LEFT JOIN submitted s ON s.item_id=i.id
+            WHERE i.restaurant_id=$1::uuid AND i.is_active
+          ), valid AS (
+            SELECT COUNT(*)=(SELECT COUNT(*) FROM snapshot) AND COUNT(*)=(SELECT COUNT(DISTINCT item_id) FROM submitted)
+              AND COUNT(*)=(SELECT COUNT(*) FROM submitted) AS ok FROM submitted JOIN snapshot ON snapshot.id=submitted.item_id
+          ), created_day AS (
+            INSERT INTO inventory_service_days(restaurant_id,service_date,mode,opened_by,opening_note)
+            SELECT $1::uuid,$2::date,$3,$4::uuid,$6 FROM valid WHERE ok
+            ON CONFLICT(restaurant_id,service_date) DO NOTHING RETURNING id
+          ), day_items AS (
+            INSERT INTO inventory_service_day_items(service_day_id,inventory_item_id,opening_quantity)
+            SELECT d.id,s.id,s.opening_quantity FROM created_day d CROSS JOIN snapshot s RETURNING service_day_id,inventory_item_id,opening_quantity
+          ), update_stock AS (
+            UPDATE inventory_items i SET quantity=s.opening_quantity,updated_at=NOW()
+            FROM snapshot s CROSS JOIN created_day d WHERE i.id=s.id RETURNING i.id
+          ), movements AS (
+            INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,service_day_id,balance_after)
+            SELECT s.id,$4::uuid,s.opening_quantity-s.previous_quantity,'Comptage d’ouverture','opening_count',d.id,s.opening_quantity
+            FROM snapshot s CROSS JOIN created_day d WHERE s.opening_quantity<>s.previous_quantity RETURNING id
+          ) SELECT id FROM created_day`,[body.restaurantId,body.serviceDate,body.mode,payload.sub,JSON.stringify(body.lines.map((line)=>({item_id:line.itemId,opening_quantity:line.openingQuantity}))),body.note?.trim().slice(0,1000)||null]);
+        return rows[0]?c.json({ok:true,id:rows[0].id}):c.json({error:"La journée existe déjà, ou le comptage ne correspond plus aux ingrédients actifs."},409);
+      }
+      if (actionRef === "inventory.closeDay") {
+        if (!body.serviceDate||!body.lines?.length) return c.json({error:"Date et comptage de clôture requis."},400);
+        const rows=await sql(`WITH submitted AS MATERIALIZED (
+            SELECT item_id,closing_quantity,reported_usage FROM jsonb_to_recordset($4::jsonb) AS x(item_id uuid,closing_quantity numeric,reported_usage numeric)
+          ), current_day AS MATERIALIZED (
+            SELECT * FROM inventory_service_days WHERE restaurant_id=$1::uuid AND service_date=$2::date AND status='open'
+          ), calculated AS MATERIALIZED (
+            SELECT di.inventory_item_id,di.opening_quantity,i.quantity AS current_quantity,
+              COALESCE(SUM(-m.quantity_delta) FILTER(WHERE m.movement_type IN ('withdrawal','waste','recipe_consumption') AND m.quantity_delta<0),0)::numeric AS logged_usage,
+              s.closing_quantity,COALESCE(s.reported_usage,0)::numeric AS submitted_usage,
+              d.mode,d.id AS day_id
+            FROM current_day d JOIN inventory_service_day_items di ON di.service_day_id=d.id
+            JOIN inventory_items i ON i.id=di.inventory_item_id LEFT JOIN submitted s ON s.item_id=i.id
+            LEFT JOIN inventory_movements m ON m.service_day_id=d.id AND m.item_id=i.id
+            GROUP BY di.inventory_item_id,di.opening_quantity,i.quantity,s.closing_quantity,s.reported_usage,d.mode,d.id
+          ), valid AS (
+            SELECT COUNT(*)=(SELECT COUNT(*) FROM calculated)
+              AND COUNT(*)=(SELECT COUNT(DISTINCT item_id) FROM submitted)
+              AND COUNT(*)=(SELECT COUNT(*) FROM submitted)
+              AND BOOL_AND(closing_quantity>=0 AND (reported_usage IS NULL OR reported_usage>=0))
+              AND BOOL_AND(mode='live' OR reported_usage IS NOT NULL) AS ok FROM submitted JOIN calculated ON calculated.inventory_item_id=submitted.item_id
+          ), reconcile AS MATERIALIZED (
+            SELECT c.*,
+              CASE WHEN c.mode='live' AND s.reported_usage IS NULL THEN c.logged_usage ELSE COALESCE(s.reported_usage,0) END AS actual_usage,
+              (c.logged_usage-CASE WHEN c.mode='live' AND s.reported_usage IS NULL THEN c.logged_usage ELSE COALESCE(s.reported_usage,0) END) AS usage_delta
+            FROM calculated c JOIN submitted s ON s.item_id=c.inventory_item_id CROSS JOIN valid v WHERE v.ok
+          ), totals AS MATERIALIZED (
+            SELECT r.*,r.current_quantity+r.usage_delta AS expected_close,r.closing_quantity-(r.current_quantity+r.usage_delta) AS variance
+            FROM reconcile r JOIN submitted s ON s.item_id=r.inventory_item_id
+          ), update_stock AS (
+            UPDATE inventory_items i SET quantity=t.closing_quantity,updated_at=NOW()
+            FROM totals t WHERE i.id=t.inventory_item_id RETURNING i.id
+          ), usage_logs AS (
+            INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,service_day_id,balance_after)
+            SELECT inventory_item_id,$3::uuid,usage_delta,CASE WHEN mode='summary' THEN 'Consommation groupée de fin de service' ELSE 'Rapprochement de consommation de fin de service' END,CASE WHEN mode='summary' THEN 'daily_consumption' ELSE 'usage_reconciliation' END,day_id,expected_close
+            FROM totals WHERE usage_delta<>0 RETURNING id
+          ), variance_logs AS (
+            INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,service_day_id,balance_after)
+            SELECT inventory_item_id,$3::uuid,variance,'Écart entre stock théorique et comptage physique','closing_reconciliation',day_id,closing_quantity
+            FROM totals WHERE variance<>0 RETURNING id
+          ), updated_lines AS (
+            UPDATE inventory_service_day_items di SET closing_quantity=t.closing_quantity,logged_usage_quantity=t.logged_usage,reported_usage_quantity=t.actual_usage,variance_quantity=t.variance
+            FROM totals t WHERE di.service_day_id=t.day_id AND di.inventory_item_id=t.inventory_item_id RETURNING di.inventory_item_id
+          ), closed AS (
+            UPDATE inventory_service_days d SET status='closed',closed_by=$3::uuid,closed_at=NOW(),closing_note=$5
+            WHERE d.id=(SELECT day_id FROM totals LIMIT 1) AND (SELECT ok FROM valid) RETURNING d.id,d.service_date::text,d.mode,d.status,d.closed_at
+          ) SELECT * FROM closed`,[body.restaurantId,body.serviceDate,payload.sub,JSON.stringify(body.lines.map((line)=>({item_id:line.itemId,closing_quantity:line.closingQuantity,reported_usage:line.reportedUsage??null}))),body.closingNote?.trim().slice(0,1000)||null]);
+        if (!rows.length) return c.json({error:"Journée introuvable, déjà clôturée ou comptage incomplet/invalide."},409);
+        return c.json({ok:true,day:rows[0]});
+      }
+      if (actionRef === "inventory.history") {
+        const rows=await sql(`SELECT m.id,m.item_id,i.name AS item_name,i.unit,m.quantity_delta::text,m.balance_after::text,m.movement_type,m.reason,m.created_at,d.service_date::text AS service_date,u.full_name AS actor_name
+          FROM inventory_movements m JOIN inventory_items i ON i.id=m.item_id JOIN users u ON u.id=m.user_id LEFT JOIN inventory_service_days d ON d.id=m.service_day_id
+          WHERE i.restaurant_id=$1::uuid AND ($2::date IS NULL OR m.created_at >= $2::date) AND ($3::date IS NULL OR m.created_at < $3::date+INTERVAL '1 day')
+          AND ($4::text IS NULL OR m.movement_type=$4) ORDER BY m.created_at DESC LIMIT 500`,[body.restaurantId,body.from||null,body.to||null,body.movementType||null]);
+        return c.json(rows);
+      }
+      if (actionRef === "inventory.report") {
+        const days=Math.max(7,Math.min(180,Math.floor(body.days??30)));
+        const [items,daily,topItems,staff,serviceDays]=await Promise.all([
+          sql(`SELECT COUNT(*)::int AS total,COUNT(*) FILTER(WHERE is_active)::int AS active,COUNT(*) FILTER(WHERE is_active AND quantity<=min_quantity)::int AS low_stock FROM inventory_items WHERE restaurant_id=$1::uuid`,[body.restaurantId]),
+          sql(`SELECT DATE(m.created_at)::text AS date,
+            COALESCE(SUM(ABS(m.quantity_delta)) FILTER(WHERE m.movement_type='purchase'),0)::text AS received,
+            COALESCE(SUM(-m.quantity_delta) FILTER(WHERE m.quantity_delta<0 AND m.movement_type IN ('withdrawal','waste','daily_consumption','usage_reconciliation','recipe_consumption')),0)::text AS consumed,
+            COALESCE(SUM(m.quantity_delta) FILTER(WHERE m.movement_type='closing_reconciliation'),0)::text AS variance
+            FROM inventory_movements m JOIN inventory_items i ON i.id=m.item_id WHERE i.restaurant_id=$1::uuid AND m.created_at>=NOW()-($2::int*INTERVAL '1 day') GROUP BY DATE(m.created_at) ORDER BY DATE(m.created_at)`,[body.restaurantId,days]),
+          sql(`SELECT i.name,i.unit,SUM(-m.quantity_delta)::text AS quantity FROM inventory_movements m JOIN inventory_items i ON i.id=m.item_id WHERE i.restaurant_id=$1::uuid AND m.quantity_delta<0 AND m.created_at>=NOW()-($2::int*INTERVAL '1 day') AND m.movement_type IN ('withdrawal','waste','daily_consumption','usage_reconciliation','recipe_consumption') GROUP BY i.id ORDER BY SUM(-m.quantity_delta) DESC LIMIT 8`,[body.restaurantId,days]),
+          sql(`SELECT u.full_name AS name,COUNT(*)::int AS movements,COALESCE(SUM(ABS(m.quantity_delta)),0)::text AS quantity FROM inventory_movements m JOIN inventory_items i ON i.id=m.item_id JOIN users u ON u.id=m.user_id WHERE i.restaurant_id=$1::uuid AND m.created_at>=NOW()-($2::int*INTERVAL '1 day') GROUP BY u.id,u.full_name ORDER BY SUM(ABS(m.quantity_delta)) DESC LIMIT 10`,[body.restaurantId,days]),
+          sql(`SELECT d.id,d.service_date::text,d.mode,d.status,d.opened_at,d.closed_at,u.full_name AS opened_by_name,cu.full_name AS closed_by_name,
+            COUNT(di.inventory_item_id)::int AS item_count,COALESCE(SUM(ABS(di.variance_quantity)),0)::text AS total_variance
+            FROM inventory_service_days d JOIN users u ON u.id=d.opened_by LEFT JOIN users cu ON cu.id=d.closed_by LEFT JOIN inventory_service_day_items di ON di.service_day_id=d.id
+            WHERE d.restaurant_id=$1::uuid GROUP BY d.id,u.full_name,cu.full_name ORDER BY d.service_date DESC LIMIT 60`,[body.restaurantId,days]),
+        ]);
+        return c.json({days,items:items[0]??{total:0,active:0,low_stock:0},daily,topItems,staff,serviceDays});
+      }
+      if (actionRef === "inventory.recipes") return c.json(await sql(`SELECT r.menu_item_id,m.name AS menu_name,r.inventory_item_id,i.name AS ingredient_name,i.unit,r.quantity::text
+        FROM menu_recipes r JOIN menu_items m ON m.id=r.menu_item_id JOIN inventory_items i ON i.id=r.inventory_item_id
+        WHERE m.restaurant_id=$1::uuid AND i.restaurant_id=$1::uuid ORDER BY m.name,i.name`,[body.restaurantId]));
+      if (actionRef === "inventory.setRecipe") {
+        if (!body.menuItemId || !body.ingredientId || !Number.isFinite(body.quantity) || (body.quantity??0)<=0) return c.json({error:"Plat, ingrédient et quantité positive requis."},400);
+        const valid = await sql(`SELECT 1 FROM menu_items m JOIN inventory_items i ON i.restaurant_id=m.restaurant_id WHERE m.id=$1::uuid AND i.id=$2::uuid AND m.restaurant_id=$3::uuid`,[body.menuItemId,body.ingredientId,body.restaurantId]);
+        if (!valid.length) return c.json({error:"Plat ou ingrédient introuvable dans ce restaurant."},404);
+        await sql(`INSERT INTO menu_recipes(menu_item_id,inventory_item_id,quantity) VALUES($1::uuid,$2::uuid,$3) ON CONFLICT(menu_item_id,inventory_item_id) DO UPDATE SET quantity=EXCLUDED.quantity`,[body.menuItemId,body.ingredientId,body.quantity]);
+        return c.json({ok:true});
+      }
+      return c.json({error:"Action stock inconnue."},404);
+    }
+
+    if (actionRef === "suggestions.owner") {
+      const body = await c.req.json<{restaurantId?:string}>();
+      if (!body.restaurantId) return c.json({error:"Restaurant requis."},400);
+      const owner = await sql<{owner_id:string}[]>(`SELECT owner_id FROM restaurants WHERE id=$1::uuid AND deleted_at IS NULL`,[body.restaurantId]);
+      const plan = owner[0] ? await getOwnerPlan(owner[0].owner_id) : null;
+      if (!hasPlanFeature(plan,"ai_suggestions")) return c.json({error:"Les suggestions ne sont pas incluses dans votre abonnement."},403);
+      const [best, quiet, stock] = await Promise.all([
+        sql(`SELECT mi.name, SUM(oi.quantity)::int AS sold FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN menu_items mi ON mi.id=oi.menu_item_id WHERE o.restaurant_id=$1::uuid AND o.created_at>=NOW()-INTERVAL '30 days' AND o.status<>'cancelled' GROUP BY mi.name ORDER BY sold DESC LIMIT 3`,[body.restaurantId]),
+        sql(`SELECT COUNT(*)::int AS count FROM orders WHERE restaurant_id=$1::uuid AND created_at>=NOW()-INTERVAL '30 days' AND status<>'cancelled'`,[body.restaurantId]),
+        sql(`SELECT name,quantity::text,unit FROM inventory_items WHERE restaurant_id=$1::uuid AND quantity<=min_quantity ORDER BY quantity LIMIT 10`,[body.restaurantId]),
+      ]);
+      return c.json({generatedAt:new Date().toISOString(),suggestions:[...(best.length?[{type:"popular",text:`Mets en avant ${best.map((row:any)=>row.name).join(", ")}, vos meilleures ventes des 30 derniers jours.`}]:[]),{type:"activity",text:`${quiet[0]?.count??0} commandes enregistrées sur les 30 derniers jours.`},...stock.map((row:any)=>({type:"stock",text:`Vérifie le stock de ${row.name} (${row.quantity} ${row.unit}).`}))]});
+    }
+
+    if (actionRef.startsWith("permissions.")) {
+      if (!payload) return c.json({error:"Non autorisé."},401);
+      const body = await c.req.json<{restaurantId?:string;userId?:string;permissions?:Record<string,boolean>}>();
+      if (!body.restaurantId) return c.json({error:"Restaurant requis."},400);
+      const owner = await sql<{owner_id:string}[]>(`SELECT owner_id FROM restaurants WHERE id=$1::uuid AND deleted_at IS NULL`,[body.restaurantId]);
+      if (owner[0]?.owner_id !== payload.sub) return c.json({error:"Seul le propriétaire peut gérer ces permissions."},403);
+      if (!hasPlanFeature(await getOwnerPlan(payload.sub),"custom_permissions")) return c.json({error:"Les permissions personnalisées ne sont pas incluses dans votre abonnement."},403);
+      if (actionRef === "permissions.list") return c.json(await sql(`SELECT rs.user_id,u.full_name,u.email,rs.role::text AS role,COALESCE(json_object_agg(p.permission,p.allowed) FILTER(WHERE p.permission IS NOT NULL),'{}'::json) AS permissions FROM restaurant_staff rs JOIN users u ON u.id=rs.user_id LEFT JOIN restaurant_staff_permissions p ON p.restaurant_id=rs.restaurant_id AND p.user_id=rs.user_id WHERE rs.restaurant_id=$1::uuid AND rs.deleted_at IS NULL GROUP BY rs.user_id,u.full_name,u.email,rs.role ORDER BY u.full_name`,[body.restaurantId]));
+      const valid = await sql(`SELECT 1 FROM restaurant_staff WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND deleted_at IS NULL`,[body.restaurantId,body.userId]);
+      const allowedPermissions = new Set(["cashier.collect_payment","kitchen.update_order","kitchen.manage","orders.create","menu.manage","tables.manage","staff.manage","inventory.manage"]);
+      if (!body.userId || !valid.length || !body.permissions || Object.keys(body.permissions).some(key=>!allowedPermissions.has(key))) return c.json({error:"Membre ou permissions invalides."},400);
+      for (const [permission,allowed] of Object.entries(body.permissions)) await sql(`INSERT INTO restaurant_staff_permissions(restaurant_id,user_id,permission,allowed) VALUES($1::uuid,$2::uuid,$3,$4) ON CONFLICT(restaurant_id,user_id,permission) DO UPDATE SET allowed=EXCLUDED.allowed,updated_at=NOW()`,[body.restaurantId,body.userId,permission,allowed]);
+      return c.json({ok:true});
+    }
+
     /* ── menu ── */
     if (actionRef === "menu.listCategories") {
       const body = await c.req.json<{ restaurantId?: string }>();
@@ -2420,16 +2847,66 @@ export function createApp(env: Env) {
       if (!body.restaurantId) return c.json([]);
       return c.json(await sql(
         `SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text, 1, 4)) AS order_number, o.order_type, o.status, o.subtotal_fcfa, o.total_fcfa, o.payment_method, o.payment_status, o.customer_name, o.delivery_address, o.created_at, o.table_id, o.waiter_id, o.waiter_name, o.waiter_avatar, rt.table_number,
-         COALESCE(json_agg(json_build_object('id', oi.id, 'quantity', oi.quantity, 'item_name', mi.name, 'menu_item_id', oi.menu_item_id, 'price_fcfa', mi.price_fcfa, 'notes', NULL)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items
-         FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id LEFT JOIN restaurant_tables rt ON o.table_id = rt.id
-         WHERE o.restaurant_id = $1::uuid
+         COALESCE(json_agg(json_build_object('id', oi.id, 'quantity', oi.quantity, 'item_name', mi.name, 'menu_item_id', oi.menu_item_id, 'price_fcfa', mi.price_fcfa, 'notes', NULL, 'kitchen_status', COALESCE(ks.status,'pending'), 'station_id', COALESCE(ks.station_id,ms.station_id), 'station_name', st.name)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items
+         FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id
+         LEFT JOIN order_item_kitchen_status ks ON ks.order_item_id=oi.id LEFT JOIN menu_item_kitchen_stations ms ON ms.menu_item_id=oi.menu_item_id
+         LEFT JOIN kitchen_stations st ON st.id=COALESCE(ks.station_id,ms.station_id)
+         LEFT JOIN restaurant_tables rt ON o.table_id = rt.id
+         WHERE o.restaurant_id = $1::uuid AND o.status IN ('pending','confirmed','in_kitchen','ready')
          GROUP BY o.id, o.order_type, o.status, o.subtotal_fcfa, o.total_fcfa, o.payment_method, o.payment_status, o.customer_name, o.delivery_address, o.created_at, o.table_id, o.waiter_id, o.waiter_name, o.waiter_avatar, rt.table_number
          ORDER BY o.created_at DESC LIMIT $2`,
         [body.restaurantId, body.limit || 50]
       ));
     }
+    if (actionRef.startsWith("kitchen.")) {
+      const body = await c.req.json<{restaurantId?:string;name?:string;itemId?:string;menuItemId?:string;stationId?:string|null;status?:string}>();
+      if (!body.restaurantId) return c.json({error:"Restaurant requis."},400);
+      const restaurant = await sql<{owner_id:string}[]>(`SELECT owner_id FROM restaurants WHERE id=$1::uuid AND deleted_at IS NULL`,[body.restaurantId]);
+      const plan = restaurant[0] ? await getOwnerPlan(restaurant[0].owner_id) : null;
+      if (actionRef === "kitchen.capabilities") return c.json({hasAdvancedKds:hasPlanFeature(plan,"advanced_kds")});
+      if (!hasPlanFeature(plan,"advanced_kds")) return c.json({error:"Le KDS avancé n’est pas inclus dans votre abonnement."},403);
+      if (actionRef === "kitchen.listStations") return c.json(await sql(`SELECT id,name FROM kitchen_stations WHERE restaurant_id=$1::uuid ORDER BY name`,[body.restaurantId]));
+      if (actionRef === "kitchen.listMenuRouting") return c.json(await sql(`SELECT m.id,m.name,ms.station_id FROM menu_items m LEFT JOIN menu_item_kitchen_stations ms ON ms.menu_item_id=m.id WHERE m.restaurant_id=$1::uuid AND m.deleted_at IS NULL ORDER BY m.name`,[body.restaurantId]));
+      if (actionRef === "kitchen.createStation") {
+        if (!body.name?.trim() || body.name.trim().length>80) return c.json({error:"Nom du poste requis (80 caractères maximum)."},400);
+        return c.json((await sql(`INSERT INTO kitchen_stations(restaurant_id,name) VALUES($1::uuid,$2) ON CONFLICT(restaurant_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id,name`,[body.restaurantId,body.name.trim()]))[0]);
+      }
+      if (actionRef === "kitchen.routeMenuItem") {
+        if (!body.menuItemId) return c.json({error:"Plat et restaurant requis."},400);
+        const item=await sql(`SELECT id FROM menu_items WHERE id=$1::uuid AND restaurant_id=$2::uuid AND deleted_at IS NULL`,[body.menuItemId,body.restaurantId]);
+        if (!item.length) return c.json({error:"Plat introuvable dans ce restaurant."},404);
+        if (body.stationId) {
+          const station=await sql(`SELECT id FROM kitchen_stations WHERE id=$1::uuid AND restaurant_id=$2::uuid`,[body.stationId,body.restaurantId]);
+          if (!station.length) return c.json({error:"Poste invalide."},400);
+          await sql(`INSERT INTO menu_item_kitchen_stations(menu_item_id,station_id) VALUES($1::uuid,$2::uuid) ON CONFLICT(menu_item_id) DO UPDATE SET station_id=EXCLUDED.station_id`,[body.menuItemId,body.stationId]);
+        } else await sql(`DELETE FROM menu_item_kitchen_stations WHERE menu_item_id=$1::uuid`,[body.menuItemId]);
+        return c.json({ok:true});
+      }
+      if (actionRef === "kitchen.updateItem") {
+        if (!body.itemId || !["pending","in_progress","ready"].includes(body.status??"")) return c.json({error:"Article ou statut invalide."},400);
+        const valid = await sql(`SELECT oi.id FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.id=$1::uuid AND o.restaurant_id=$2::uuid AND o.status NOT IN ('served','delivered','cancelled')`,[body.itemId,body.restaurantId]);
+        if (!valid.length) return c.json({error:"Article de commande introuvable ou déjà clôturé."},404);
+        if (body.stationId) {
+          const station = await sql(`SELECT id FROM kitchen_stations WHERE id=$1::uuid AND restaurant_id=$2::uuid`,[body.stationId,body.restaurantId]);
+          if (!station.length) return c.json({error:"Poste invalide."},400);
+        }
+        await sql(`INSERT INTO order_item_kitchen_status(order_item_id,station_id,status,started_at,ready_at)
+          VALUES($1::uuid,$2::uuid,$3,NOW(),CASE WHEN $3='ready' THEN NOW() ELSE NULL END)
+          ON CONFLICT(order_item_id) DO UPDATE SET station_id=COALESCE($2::uuid,order_item_kitchen_status.station_id),status=$3,
+          started_at=CASE WHEN $3='in_progress' THEN COALESCE(order_item_kitchen_status.started_at,NOW()) ELSE order_item_kitchen_status.started_at END,
+          ready_at=CASE WHEN $3='ready' THEN NOW() ELSE NULL END`,[body.itemId,body.stationId??null,body.status]);
+        await sql(`UPDATE orders o SET status=CASE
+          WHEN EXISTS(SELECT 1 FROM order_items oi WHERE oi.order_id=o.id)
+            AND NOT EXISTS(SELECT 1 FROM order_items oi LEFT JOIN order_item_kitchen_status ks ON ks.order_item_id=oi.id WHERE oi.order_id=o.id AND COALESCE(ks.status,'pending')<>'ready') THEN 'ready'
+          WHEN EXISTS(SELECT 1 FROM order_items oi JOIN order_item_kitchen_status ks ON ks.order_item_id=oi.id WHERE oi.order_id=o.id AND ks.status<>'pending') THEN 'in_kitchen'
+          ELSE o.status END,updated_at=NOW()
+          WHERE o.restaurant_id=$1::uuid AND o.id=(SELECT oi.order_id FROM order_items oi WHERE oi.id=$2::uuid) AND o.status NOT IN ('served','delivered','cancelled')`,[body.restaurantId,body.itemId]);
+        return c.json({ok:true});
+      }
+      return c.json({error:"Action KDS inconnue."},404);
+    }
     if (actionRef === "orders.create" || actionRef === "orders.createByQr") {
-      const body = await c.req.json<{ restaurantId?: string; orderType?: string; tableId?: string; tableToken?: string; items?: { menuItemId: string; quantity: number; unitPriceFcfa?: number }[]; customerName?: string; customerPhone?: string; paymentMethod?: string }>();
+      const body = await c.req.json<{ restaurantId?: string; orderType?: string; tableId?: string; tableToken?: string; requestId?: string; items?: { menuItemId: string; quantity: number; unitPriceFcfa?: number }[]; customerName?: string; customerPhone?: string; paymentMethod?: string }>();
       let restaurantId = body.restaurantId;
       let tableId = body.tableId;
       if (actionRef === "orders.createByQr" || body.tableToken) {
@@ -2443,28 +2920,82 @@ export function createApp(env: Env) {
       if (!restaurantId) return c.json({ error: "Restaurant requis" }, 400);
       const items = body.items || [];
       if (items.length === 0) return c.json({ error: "La commande doit contenir au moins un article." }, 400);
-      const dbItemsRes = await sql(`SELECT id, price_fcfa FROM menu_items WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, [items.map(i => i.menuItemId)]);
-      const dbItemsMap = new Map<string, number>();
-      dbItemsRes.forEach((row: { id: string; price_fcfa: number }) => dbItemsMap.set(row.id, Number(row.price_fcfa)));
-      let total = 0;
-      const resolvedItems = items.map(i => { const price = dbItemsMap.get(i.menuItemId) || Number(i.unitPriceFcfa) || 0; total += i.quantity * price; return { menuItemId: i.menuItemId, quantity: i.quantity, unitPriceFcfa: price }; });
-      const orderRes = await sql(
-        `INSERT INTO orders (restaurant_id, order_type, table_id, customer_name, subtotal_fcfa, total_fcfa, payment_method, status)
-         VALUES ($1::uuid, $2::order_type, $3, $4, $5, $5, $6::payment_method, 'pending')
-         RETURNING id, order_type, status, total_fcfa, payment_method, payment_status, customer_name, created_at, 'CMD-' || UPPER(SUBSTRING(id::text, 1, 4)) AS order_number`,
-        [restaurantId, body.orderType || (tableId ? "dine_in" : "delivery"), tableId || null, body.customerName?.trim() || "Client", total, body.paymentMethod || "cash"]
-      );
+      const requestId = body.requestId ?? crypto.randomUUID();
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) return c.json({error:"Identifiant de commande invalide."},400);
+      const orderRes = await sql(`WITH requested_items AS MATERIALIZED (
+          SELECT x.menu_item_id,x.quantity FROM jsonb_to_recordset($7::jsonb) AS x(menu_item_id uuid,quantity integer)
+        ), valid_items AS MATERIALIZED (
+          SELECT r.menu_item_id,r.quantity,m.price_fcfa FROM requested_items r
+          JOIN menu_items m ON m.id=r.menu_item_id AND m.restaurant_id=$1::uuid AND m.deleted_at IS NULL
+          WHERE r.quantity>0
+        ), total AS (
+          SELECT COALESCE(SUM(price_fcfa*quantity),0)::bigint AS amount FROM valid_items
+        ), written AS (
+          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id)
+          SELECT $1::uuid,$2::order_type,$3::uuid,$4,t.amount,t.amount,$5::payment_method,'pending',$6::uuid
+          FROM total t
+          WHERE ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
+             AND (SELECT COUNT(*) FROM requested_items)>0)
+             OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)
+          ON CONFLICT (restaurant_id,client_request_id) WHERE client_request_id IS NOT NULL DO UPDATE SET client_request_id=EXCLUDED.client_request_id
+          RETURNING id,order_type,status,total_fcfa,payment_method,payment_status,customer_name,created_at,restaurant_id,table_id,(xmax=0) AS is_new
+        ), inserted_items AS (
+          INSERT INTO order_items(order_id,menu_item_id,quantity,unit_price_fcfa,subtotal_fcfa)
+          SELECT w.id,v.menu_item_id,v.quantity,v.price_fcfa,v.price_fcfa*v.quantity
+          FROM written w CROSS JOIN valid_items v WHERE w.is_new RETURNING id
+        ), occupied_table AS (
+          UPDATE restaurant_tables t SET status='occupied'
+          WHERE t.id=$3::uuid AND (SELECT is_new FROM written LIMIT 1) AND ($8::boolean)
+          RETURNING t.id
+        )
+        SELECT id,order_type,status,total_fcfa,payment_method,payment_status,customer_name,created_at,
+               'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number,
+               ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
+                 OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)) AS items_valid
+        FROM written`,
+        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",body.paymentMethod||"cash",requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken)]);
       const order = orderRes[0];
-      if (tableId && (actionRef === "orders.createByQr" || body.tableToken)) await sql(`UPDATE restaurant_tables SET status = 'occupied' WHERE id = $1::uuid`, [tableId]);
-      for (const item of resolvedItems) await sql(`INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price_fcfa, subtotal_fcfa) VALUES ($1::uuid, $2::uuid, $3, $4, $5)`, [order.id, item.menuItemId, item.quantity, item.unitPriceFcfa, item.quantity * item.unitPriceFcfa]);
+      if (!order) return c.json({error:"Un ou plusieurs plats ne sont plus disponibles dans ce restaurant."},400);
+      if (!order.items_valid) return c.json({error:"Les plats de cette commande ne sont pas tous valides."},400);
       return c.json(order);
     }
     if (actionRef === "orders.setStatus") {
+      if (!payload) return c.json({error:"Non autorisé."},401);
       const body = await c.req.json<{ orderId?: string; status?: string }>();
       if (!body.orderId || !body.status) return c.json({ error: "Paramètres manquants" }, 400);
-      const result = await sql(`UPDATE orders SET status = $1::order_status, updated_at = NOW() WHERE id = $2::uuid RETURNING id, status, restaurant_id, waiter_id, customer_name`, [body.status, body.orderId]);
+      const result = await sql(`WITH candidate AS MATERIALIZED (
+        SELECT id,status FROM orders WHERE id=$2::uuid AND status<>$1::order_status
+      ), changed AS (
+        UPDATE orders o SET status=$1::order_status,updated_at=NOW()
+        FROM candidate p WHERE o.id=p.id
+        RETURNING o.id,o.status,o.restaurant_id,o.waiter_id,o.customer_name,p.status AS previous_status
+      ), service_day AS MATERIALIZED (
+        SELECT id,restaurant_id FROM inventory_service_days
+        WHERE restaurant_id=(SELECT restaurant_id FROM changed LIMIT 1) AND status='open' LIMIT 1
+      ), usage AS (
+        SELECT r.inventory_item_id, SUM(r.quantity * oi.quantity)::numeric AS amount
+        FROM changed c JOIN order_items oi ON oi.order_id=c.id
+        JOIN menu_recipes r ON r.menu_item_id=oi.menu_item_id
+        WHERE c.status IN ('served','delivered') AND c.previous_status NOT IN ('served','delivered')
+          AND NOT EXISTS(SELECT 1 FROM inventory_service_days summary_day WHERE summary_day.restaurant_id=c.restaurant_id AND summary_day.status='open' AND summary_day.mode='summary')
+          AND NOT EXISTS(SELECT 1 FROM inventory_movements prior WHERE prior.source_order_id=c.id AND prior.item_id=r.inventory_item_id AND prior.movement_type='recipe_consumption')
+        GROUP BY r.inventory_item_id
+      ), stock_update AS (
+        UPDATE inventory_items i SET quantity=i.quantity-u.amount,updated_at=NOW() FROM usage u
+        WHERE i.id=u.inventory_item_id RETURNING i.id,i.quantity::numeric AS balance_after
+      ), stock_log AS (
+        INSERT INTO inventory_movements(item_id,user_id,quantity_delta,reason,movement_type,service_day_id,balance_after,source_order_id)
+        SELECT u.inventory_item_id,$3::uuid,-u.amount,'Vente · commande '||LEFT(c.id::text,8),
+          'recipe_consumption',d.id,s.balance_after,c.id
+        FROM usage u JOIN stock_update s ON s.id=u.inventory_item_id CROSS JOIN changed c
+        LEFT JOIN service_day d ON d.restaurant_id=c.restaurant_id
+        ON CONFLICT DO NOTHING RETURNING id
+      ) SELECT * FROM changed`, [body.status, body.orderId, payload.sub]);
       const order = result[0];
-      if (!order) return c.json({ error: "Commande introuvable" }, 404);
+      if (!order) {
+        const existing = await sql<{id:string;status:string}[]>(`SELECT id,status FROM orders WHERE id=$1::uuid`,[body.orderId]);
+        return existing[0] ? c.json(existing[0]) : c.json({ error: "Commande introuvable" }, 404);
+      }
       void sendOrderStatusPush(order.id, order.status, order.restaurant_id, order.waiter_id ?? null, order.customer_name ?? null);
       return c.json({ id: order.id, status: order.status });
     }
@@ -2545,7 +3076,7 @@ export function createApp(env: Env) {
       );
       if (!restaurantRows.length) return c.json({ error: "Restaurant introuvable." }, 404);
       const ownerPlan = await getOwnerPlan(restaurantRows[0].owner_id);
-      if (!isPlanActive(ownerPlan)) {
+      if (!ownerPlan || !isPlanActive(ownerPlan)) {
         return c.json({ error: "L’abonnement du restaurant est expiré. Le compte est en lecture seule." }, 403);
       }
       let userId: string;
@@ -2722,7 +3253,7 @@ export function createApp(env: Env) {
           planCode: "discovery", planName: "Découverte",
           maxRestaurants: 2, maxTablesPerRestaurant: 6, maxUsersPerRestaurant: 6,
           status: "expired", inTrial: false, trialDaysLeft: 0, readOnly: true,
-          hasDelivery: false, hasFullReports: false,
+          hasDelivery: false, hasFullReports: false, hasInventory:false, hasAiSuggestions:false, hasAdvancedKds:false, hasCustomPermissions:false,
         });
       }
       const now = Date.now();
@@ -2740,12 +3271,15 @@ export function createApp(env: Env) {
         maxRestaurants: plan.max_restaurants ?? -1,
         maxTablesPerRestaurant: plan.max_tables_per_restaurant ?? -1,
         maxUsersPerRestaurant: plan.max_users_per_restaurant ?? -1,
-        features: planFeatures(plan),
         status, inTrial, trialEndsAt: trialEndsAt?.getTime(), trialDaysLeft,
         readOnly: !active,
         features: planFeatures(plan),
         hasDelivery: hasPlanFeature(plan, "delivery"),
         hasFullReports: hasPlanFeature(plan, "full_reports"),
+        hasInventory: hasPlanFeature(plan, "inventory"),
+        hasAiSuggestions: hasPlanFeature(plan, "ai_suggestions"),
+        hasAdvancedKds: hasPlanFeature(plan, "advanced_kds"),
+        hasCustomPermissions: hasPlanFeature(plan, "custom_permissions"),
         currentPeriodEnd: plan.current_period_end ? new Date(plan.current_period_end).getTime() : undefined,
       });
     }
@@ -2757,7 +3291,7 @@ export function createApp(env: Env) {
       const userRows = await sql<{ global_role: string }[]>(`SELECT global_role FROM users WHERE id = $1::uuid`, [payload.sub]);
       if (!userRows[0] || userRows[0].global_role !== "owner") return c.json({ error: "Seul le propriétaire peut charger les données de démonstration." }, 403);
       const ownerPlan = await getOwnerPlan(payload.sub);
-      if (!isPlanActive(ownerPlan)) {
+      if (!ownerPlan || !isPlanActive(ownerPlan)) {
         return c.json({ error: "Aucun abonnement actif. Le compte est en lecture seule." }, 403);
       }
       const restaurantCount = await sql<{ count: number }[]>(

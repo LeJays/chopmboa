@@ -1,6 +1,9 @@
 import { useAuth } from "@/hooks/use-auth";
-import { useAction, useMutation, api } from "@/lib/neon-actions";
+import { createRequestId, isTemporaryConnectionError, useAction, useMutation, api } from "@/lib/neon-actions";
+import { enqueueOfflineOrder } from "@/lib/offline-orders";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -14,7 +17,7 @@ import {
   Wallet, Zap, CreditCard, ShoppingBag, Star, Mail, Phone,
   ChevronDown, Ellipsis, LogOut,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
@@ -27,6 +30,7 @@ import { CreateRestaurantDialog, CreateItemDialog, EditItemDialog, CreateTableDi
 import { KpiCard, EmptyState, RevenueBars, StatusBadge } from "@/components/dashboard/widgets";
 import { KitchenView, PosView, WaiterView, DeliveriesView } from "./RoleWorkspaces";
 import { DriverMap, type DriverLocation } from "@/components/delivery/DriverMap";
+import { InventoryManagement } from "@/components/dashboard/InventoryManagement";
 
 const ROLE_LABELS: Record<string, string> = {
   manager: "Gérant", kitchen: "Cuisine", cashier: "Caisse",
@@ -150,12 +154,17 @@ type PlanInfo = {
   readOnly: boolean;
   hasDelivery: boolean;
   hasFullReports: boolean;
+  hasInventory: boolean;
+  hasAiSuggestions: boolean;
+  hasAdvancedKds: boolean;
+  hasCustomPermissions: boolean;
   trialEndsAt?: number;
   trialDaysLeft?: number;
   currentPeriodEnd?: number;
 };
 
 export default function Dashboard() {
+  const orderAttempt = useRef<{ signature: string; requestId: string } | null>(null);
   const { user, signOut } = useAuth();
   const { context: staffContext } = useStaffContext();
   const isOwner = staffContext?.role === "owner" || (user as any)?.role === "owner";
@@ -177,6 +186,9 @@ export default function Dashboard() {
   const [qrMenuUrl, setQrMenuUrl] = useState<string>("");
   const [confirmSeedOpen, setConfirmSeedOpen] = useState(false);
   const [seedPending, setSeedPending] = useState(false);
+  const [supportSubject, setSupportSubject] = useState("");
+  const [supportMessage, setSupportMessage] = useState("");
+  const supportPoll = usePollAction<{id:string;subject:string;message:string;status:string;created_at:string}[]>(api.support.listMine, {}, 30_000, tab === "support" && isOwner);
 
   const restaurantsPoll = usePollAction<unknown[]>(
     api.restaurants.listMine,
@@ -198,6 +210,8 @@ export default function Dashboard() {
   const tablesPoll      = usePollAction<unknown[]>(api.tables.list, selectedId ? { restaurantId: selectedId } : null);
   const tableUsagePoll  = usePollAction<{ count: number; max: number; canAdd: boolean }>(api.tables.usage, selectedId ? { restaurantId: selectedId } : null);
   const auditPoll       = usePollAction<unknown[]>(api.audit.listByRestaurant, selectedId ? { restaurantId: selectedId } : null);
+  const suggestionsPoll = usePollAction<{suggestions:{type:string;text:string}[];generatedAt:string}>(api.suggestions.owner, selectedId ? {restaurantId:selectedId}:null, 60_000, tab === "suggestions" && Boolean(planPoll.data?.hasAiSuggestions));
+  const permissionsPoll = usePollAction<{user_id:string;full_name:string;role:string;permissions:Record<string,boolean>}[]>(api.permissions.list, selectedId ? {restaurantId:selectedId}:null, 30_000, tab === "permissions" && Boolean(planPoll.data?.hasCustomPermissions));
   const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, Boolean(planPoll.data?.hasDelivery));
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
@@ -213,8 +227,10 @@ export default function Dashboard() {
   });
 
   const createRestaurant    = useAction<RestaurantDraft>(api.restaurants.create);
+  const savePermissions = useAction<{restaurantId:string;userId:string;permissions:Record<string,boolean>}>(api.permissions.save);
+  const createSupportTicket = useAction<{subject:string;message:string},{ok:true}>(api.support.create);
   const createCategoryAction= useAction(api.menu.createCategory);
-  const createOrderAction   = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; paymentMethod: "cash" | "mobile_money"; notes?: string; items: { menuItemId: string; quantity: number }[] }, { orderNumber: string; totalFcfa: number }>(api.orders.create);
+  const createOrderAction   = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; paymentMethod: "cash" | "mobile_money"; notes?: string; requestId?: string; items: { menuItemId: string; quantity: number }[] }, { orderNumber: string; totalFcfa: number }>(api.orders.create);
   const createStaff         = useAction<{ restaurantId: string; fullName: string; email: string | null; phone: string | null; password: string | null; role: StaffRoleValue; avatarUrl: string | null }, { id: string; role: StaffRoleValue; accountCreated: boolean }>(api.staff.createAndAssign);
   const updateStaff         = useAction(api.staff.update);
   const changeStaffRole     = useAction(api.staff.changeRole);
@@ -437,7 +453,11 @@ export default function Dashboard() {
     { value: "cuisine", label: "Cuisine", icon: ChefHat },
     { value: "serveur", label: "Service", icon: ShoppingBag },
     ...(planInfo?.hasDelivery ? [{ value: "livraison", label: "Livraison", icon: Truck }] : []),
+    ...(planInfo?.hasInventory ? [{value:"stock",label:"Stock",icon:Store}] : []),
+    ...(planInfo?.hasAiSuggestions ? [{value:"suggestions",label:"Conseils",icon:Sparkles}] : []),
+    ...(isOwner && planInfo?.hasCustomPermissions ? [{value:"permissions",label:"Permissions",icon:Settings}] : []),
     { value: "abonnement", label: "Abonnement", icon: CreditCard },
+    ...(isOwner ? [{ value: "support", label: "Support", icon: Mail }] : []),
     { value: "audit", label: "Journal", icon: ScrollText },
   ];
   const activeNavItem = navItems.find((item) => item.value === tab) ?? navItems[0];
@@ -821,6 +841,12 @@ export default function Dashboard() {
             </div>
           </TabsContent>
 
+          {planInfo?.hasInventory && selectedId && <TabsContent value="stock" className="mt-5"><InventoryManagement restaurantId={selectedId} menuItems={menuItems.map((item)=>({id:item.id,name:item.name}))} enabled={tab==="stock"}/></TabsContent>}
+
+          {planInfo?.hasAiSuggestions && <TabsContent value="suggestions" className="mt-5 space-y-4"><Card><CardHeader><CardTitle>Conseils de pilotage</CardTitle><CardDescription>Observations calculées à partir des commandes des 30 derniers jours et des seuils de stock.</CardDescription></CardHeader><CardContent className="space-y-3">{(suggestionsPoll.data?.suggestions??[]).map((suggestion,index)=><div key={`${suggestion.type}-${index}`} className="rounded-lg border p-4"><Badge variant="outline">{suggestion.type === "popular"?"Ventes":suggestion.type === "stock"?"Stock":"Activité"}</Badge><p className="mt-2 text-sm">{suggestion.text}</p></div>)}{!suggestionsPoll.data?.suggestions.length&&<p className="py-8 text-sm text-muted-foreground">Pas encore assez de données pour une recommandation.</p>}</CardContent></Card></TabsContent>}
+
+          {planInfo?.hasCustomPermissions && isOwner && <TabsContent value="permissions" className="mt-5"><Card><CardHeader><CardTitle>Permissions de l’équipe</CardTitle><CardDescription>Tu peux accorder ou retirer chaque accès indépendamment du rôle. Les choix sont appliqués côté serveur.</CardDescription></CardHeader><CardContent className="space-y-4">{(permissionsPoll.data??[]).map((member)=><div key={member.user_id} className="rounded-lg border p-4"><p className="mb-1 font-medium">{member.full_name}</p><p className="mb-3 text-xs text-muted-foreground">Rôle : {ROLE_LABELS[member.role]??member.role}</p><div className="grid gap-2 sm:grid-cols-2">{[["orders.create","Créer des commandes"],["menu.manage","Gérer le menu"],["tables.manage","Gérer les tables"],["staff.manage","Gérer l’équipe"],["cashier.collect_payment","Encaisser"],["kitchen.update_order","Faire avancer les commandes"],["kitchen.manage","Gérer les postes cuisine"],["inventory.manage","Gérer le stock"]].map(([permission,label])=>{const roleDefault=member.role==="manager"||(member.role==="cashier"&&permission==="cashier.collect_payment")||(member.role==="kitchen"&&permission==="kitchen.update_order")||(member.role==="waiter"&&permission==="orders.create");return <label key={permission} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={member.permissions?.[permission]??roleDefault} onChange={(e)=>void savePermissions({restaurantId:selectedId!,userId:member.user_id,permissions:{[permission]:e.target.checked}}).then(()=>permissionsPoll.refresh()).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Mise à jour impossible."))}/>{label}</label>;})}</div></div>)}{!permissionsPoll.data?.length&&<p className="text-sm text-muted-foreground">Ajoute d’abord des membres à l’équipe.</p>}</CardContent></Card></TabsContent>}
+
           {/* ── Orders ───────────────────────────────────────────────── */}
           <TabsContent value="orders" className="mt-5 space-y-2">
             {orders.map((order) => (
@@ -1006,7 +1032,7 @@ export default function Dashboard() {
             <TabsContent key={ws} value={ws} className="mt-5">
               {activeId ? (
                 ws === "caisse"    ? <PosView        restaurantId={activeId} context={staffContext || fakeContext} embedded /> :
-                ws === "cuisine"   ? <KitchenView    restaurantId={activeId} context={staffContext || fakeContext} embedded /> :
+                ws === "cuisine"   ? <KitchenView    restaurantId={activeId} context={staffContext || fakeContext} embedded advanced={Boolean(planInfo?.hasAdvancedKds)} /> :
                 ws === "serveur"   ? <WaiterView     restaurantId={activeId} context={staffContext || fakeContext} embedded /> :
                 (() => {
                   const drivers: DriverLocation[] = driverLocationsPoll.data ?? [];
@@ -1075,6 +1101,14 @@ export default function Dashboard() {
             ))}
             {auditLogs.length === 0 && <EmptyState title="Journal vide" hint="Chaque action sensible est tracée ici." />}
           </TabsContent>
+          {isOwner && <TabsContent value="support" className="mt-5 space-y-4">
+            <Card><CardHeader><CardTitle>Contacter le support</CardTitle><CardDescription>Décris ton problème. L’équipe pourra suivre ta demande depuis l’administration.</CardDescription></CardHeader><CardContent className="space-y-3">
+              <Input value={supportSubject} onChange={(event)=>setSupportSubject(event.target.value)} maxLength={160} placeholder="Sujet de la demande" aria-label="Sujet de la demande" />
+              <Textarea value={supportMessage} onChange={(event)=>setSupportMessage(event.target.value)} maxLength={5000} placeholder="Explique le problème rencontré…" aria-label="Message de support" />
+              <Button disabled={!supportSubject.trim() || !supportMessage.trim()} onClick={()=>void createSupportTicket({subject:supportSubject,message:supportMessage}).then(()=>{setSupportSubject("");setSupportMessage("");supportPoll.refresh();toast.success("Demande envoyée au support.");}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Envoi impossible."))}>Envoyer la demande</Button>
+            </CardContent></Card>
+            <Card><CardHeader><CardTitle>Mes demandes</CardTitle></CardHeader><CardContent className="space-y-3">{(supportPoll.data??[]).map(ticket=><div key={ticket.id} className="rounded-lg border p-4"><div className="flex justify-between gap-3"><p className="font-medium">{ticket.subject}</p><Badge variant="outline">{ticket.status === "open" ? "À traiter" : ticket.status === "in_progress" ? "En cours" : "Résolu"}</Badge></div><p className="mt-2 whitespace-pre-wrap text-sm">{ticket.message}</p><p className="mt-2 text-xs text-muted-foreground">{formatDateTime(Date.parse(ticket.created_at))}</p></div>)}{!supportPoll.data?.length&&<p className="text-sm text-muted-foreground">Aucune demande envoyée.</p>}</CardContent></Card>
+          </TabsContent>}
         </Tabs>
       </div>
       </div>
@@ -1196,8 +1230,19 @@ export default function Dashboard() {
       />
       <CreateOrderDialog open={newOrderOpen} onOpenChange={setNewOrderOpen} tables={tables.map((t) => ({ id: t.id, tableNumber: t.tableNumber }))} menuItems={menuItems}
         onCreate={async (data) => {
-          try { const res = await createOrderAction({ restaurantId: activeId!, orderType: "dine_in", tableId: data.tableId, paymentMethod: data.paymentMethod, notes: data.notes, items: data.items }); toast.success(`Commande ${res.orderNumber} enregistrée (${formatFcfa(res.totalFcfa)}).`); setNewOrderOpen(false); refreshAll(); }
-          catch (err) { toast.error(err instanceof Error ? err.message : "Échec."); }
+          const basePayload = { restaurantId: activeId!, orderType: "dine_in" as const, tableId: data.tableId, paymentMethod: data.paymentMethod, notes: data.notes, items: data.items };
+          const signature = JSON.stringify(basePayload);
+          if (orderAttempt.current?.signature !== signature) orderAttempt.current = { signature, requestId: createRequestId() };
+          const requestId = orderAttempt.current.requestId;
+          const payload = { ...basePayload, requestId };
+          try { const res = await createOrderAction(payload); orderAttempt.current = null; toast.success(`Commande ${res.orderNumber} enregistrée (${formatFcfa(res.totalFcfa)}).`); setNewOrderOpen(false); refreshAll(); }
+          catch (err) {
+            if (isTemporaryConnectionError(err)) {
+              try { await enqueueOfflineOrder({ requestId, action: "orders.create", payload, restaurantId: activeId!, queuedAt: Date.now(), paymentAfterSync: false, status: "queued" }); orderAttempt.current = null; toast.info("Commande gardée sur cet appareil. Elle sera synchronisée dès le retour de la connexion."); setNewOrderOpen(false); return; }
+              catch { toast.error("La connexion est coupée et le stockage hors ligne est indisponible. Garde la fenêtre ouverte et réessaie."); return; }
+            }
+            toast.error(err instanceof Error ? err.message : "Échec.");
+          }
         }}
       />
 

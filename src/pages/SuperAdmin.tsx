@@ -5,6 +5,7 @@ import { apiClient, type SessionUser } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -19,7 +20,7 @@ import {
 import {
   ArrowLeft, BadgeDollarSign, Building2, CircleAlert, Clock3, LayoutDashboard,
   Loader2, LogOut, MapPin, MapPinned, RefreshCw, ScrollText, ShieldCheck, Store, Users,
-  TrendingUp,
+  TrendingUp, LifeBuoy, Activity,
 } from "lucide-react";
 import {
   Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip as RechartsTooltip,
@@ -133,6 +134,10 @@ type AuditEntry = {
   admin_name: string;
   admin_email: string;
 };
+type SupportTicket = { id:string; subject:string; message:string; status:"open"|"in_progress"|"resolved"; priority:string; created_at:string; updated_at:string; owner_id:string; owner_name:string; owner_email:string; replies:{message:string;created_at:string;author_name:string}[] };
+type RuntimeStatus = { database:string; checkedAt:string; events:{id:string;severity:string;category:string;message:string;created_at:string}[] };
+type AuditPage = {rows:AuditEntry[];total:number;page:number;pageSize:number};
+type AccountHistory = {payments:{id:string;kind:string;created_at:string;summary:string;plan_name:string;voided_at:string|null;void_reason:string|null;reference:string|null;actor:string}[];subscriptions:{id:string;created_at:string;summary:string;details:unknown;actor:string}[];actions:{id:string;created_at:string;summary:string;details:unknown;actor:string}[]};
 
 type AdminSubscriptionPayment = {
   id: string;
@@ -147,6 +152,8 @@ type AdminSubscriptionPayment = {
   paid_at: string;
   created_at: string;
   recorded_by_name: string;
+  voided_at?: string | null;
+  void_reason?: string | null;
 };
 
 type AdminFinancialOverview = {
@@ -614,7 +621,16 @@ function SuperAdminDashboard({
   const [detailMonths, setDetailMonths] = useState("1");
   const [busy, setBusy] = useState(false);
   const [accountSearch, setAccountSearch] = useState("");
+  const [accountPlanFilter, setAccountPlanFilter] = useState("all");
+  const [accountStatusFilter, setAccountStatusFilter] = useState("all");
+  const [accountPage, setAccountPage] = useState(1);
   const [restaurantSearch, setRestaurantSearch] = useState("");
+  const [supportReplies, setSupportReplies] = useState<Record<string,string>>({});
+  const [auditActionFilter, setAuditActionFilter] = useState("");
+  const [auditAdminFilter, setAuditAdminFilter] = useState("");
+  const [auditFrom, setAuditFrom] = useState("");
+  const [auditTo, setAuditTo] = useState("");
+  const [auditPage, setAuditPage] = useState(1);
   const [ownerName, setOwnerName] = useState("");
   const [ownerEmail, setOwnerEmail] = useState("");
   const [restaurantName, setRestaurantName] = useState("");
@@ -630,7 +646,12 @@ function SuperAdminDashboard({
   const accountsPoll = usePollAction<AdminAccount[]>(api.superAdmin.listAccounts, {});
   const restaurantsPoll = usePollAction<AdminRestaurant[]>(api.superAdmin.listRestaurants, {});
   const plansPoll = usePollAction<AdminPlan[]>(api.superAdmin.listPlans, {});
-  const auditPoll = usePollAction<AuditEntry[]>(api.superAdmin.listAudit, {});
+  const auditPoll = usePollAction<AuditPage>(api.superAdmin.listAudit, {page:auditPage,pageSize:25,action:auditActionFilter,admin:auditAdminFilter,from:auditFrom,to:auditTo});
+  const accountHistoryPoll = usePollAction<AccountHistory>(api.superAdmin.accountHistory, selectedAccount ? {ownerId:selectedAccount.id} : null, 30_000, Boolean(selectedAccount));
+  const supportPoll = usePollAction<SupportTicket[]>(api.superAdmin.supportList, {}, 30_000, activeTab === "support");
+  const runtimePoll = usePollAction<RuntimeStatus>(api.superAdmin.runtimeStatus, {}, 30_000, activeTab === "technical");
+  const updateTicket = useAction<{ticketId:string;status:string;reply?:string},{ok:true}>(api.superAdmin.supportUpdate);
+  const voidPayment = useAction<{paymentId:string;reason:string},{ok:true}>(api.superAdmin.voidPayment);
   const financialPoll = usePollAction<AdminFinancialOverview>(
     api.superAdmin.financialOverview,
     { period: revenuePeriod },
@@ -724,8 +745,12 @@ function SuperAdminDashboard({
     [restaurants],
   );
   const filteredAccounts = accounts.filter((account) =>
-    `${account.full_name} ${account.email}`.toLowerCase().includes(accountSearch.toLowerCase()),
+    `${account.full_name} ${account.email}`.toLowerCase().includes(accountSearch.toLowerCase()) &&
+    (accountPlanFilter === "all" || (account.plan_code ?? "none") === accountPlanFilter) &&
+    (accountStatusFilter === "all" || (accountStatusFilter === "suspended" ? !account.is_active : accountStatusFilter === "active" ? account.is_active : (account.subscription_status ?? "none") === accountStatusFilter)),
   );
+  const accountPageSize = 20;
+  const pagedAccounts = filteredAccounts.slice((accountPage - 1) * accountPageSize, accountPage * accountPageSize);
   const filteredRestaurants = restaurants.filter((restaurant) =>
     `${restaurant.name} ${restaurant.owner_name ?? ""} ${restaurant.owner_email ?? ""} ${restaurant.address ?? ""}`
       .toLowerCase()
@@ -738,6 +763,7 @@ function SuperAdminDashboard({
     restaurantsPoll.refresh();
     plansPoll.refresh();
     auditPoll.refresh();
+    accountHistoryPoll.refresh();
     financialPoll.refresh();
     dashboardPoll.refresh();
   };
@@ -898,6 +924,14 @@ function SuperAdminDashboard({
     );
   };
 
+  const exportPaymentsCsv = () => {
+    const rows = financialOverview?.payments ?? [];
+    const csv = [["Date","Client","Email","Plan","Montant FCFA","Moyen","Référence","Note","Saisi par"], ...rows.map((p)=>[p.paid_at,p.owner_name,p.owner_email,p.plan_name,p.amount_fcfa,p.payment_method,p.reference??"",p.note??"",p.recorded_by_name])]
+      .map((row)=>row.map((cell)=>`"${String(cell).replaceAll('"','""')}"`).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob(["\uFEFF",csv],{type:"text/csv;charset=utf-8"}));
+    const link=document.createElement("a"); link.href=url; link.download="paiements-saas.csv"; link.click(); URL.revokeObjectURL(url);
+  };
+
   if (!user?.isSuperAdmin) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-background p-6">
@@ -925,6 +959,8 @@ function SuperAdminDashboard({
     { value: "restaurants", label: "Restaurants", icon: Store },
     { value: "map", label: "Carte", icon: MapPinned },
     { value: "audit", label: "Journal d’audit", icon: ScrollText },
+    { value: "support", label: "Support", icon: LifeBuoy },
+    { value: "technical", label: "Supervision", icon: Activity },
   ];
 
   return (
@@ -985,7 +1021,7 @@ function SuperAdminDashboard({
                     : activeTab === "accounts" ? "Gestion des propriétaires"
                     : activeTab === "revenue" ? "Abonnements & revenus"
                       : activeTab === "restaurants" ? "Restaurants"
-                        : activeTab === "map" ? "Carte des restaurants" : "Journal d’audit"}
+                        : activeTab === "map" ? "Carte des restaurants" : activeTab === "support" ? "Support clients" : activeTab === "technical" ? "Supervision technique" : "Journal d’audit"}
                 </h1>
               </div>
             </div>
@@ -1363,7 +1399,7 @@ function SuperAdminDashboard({
                       </Button>
                     </CardHeader>
                     <CardContent className="space-y-2">
-                      {(auditPoll.data ?? []).slice(0, 6).map((entry) => (
+                      {(auditPoll.data?.rows ?? []).slice(0, 6).map((entry) => (
                         <div key={entry.id} className="flex items-start justify-between gap-3 rounded-lg border p-3">
                           <div className="min-w-0">
                             <p className="truncate text-sm font-medium">{entry.action.replace(/_/g, " ")}</p>
@@ -1374,7 +1410,7 @@ function SuperAdminDashboard({
                           <span className="shrink-0 text-right text-xs text-muted-foreground">{formatDate(entry.created_at)}</span>
                         </div>
                       ))}
-                      {!auditPoll.data?.length && (
+                      {!(Array.isArray(auditPoll.data) ? auditPoll.data : auditPoll.data?.rows ?? []).length && (
                         <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
                           Aucun événement administratif enregistré.
                         </p>
@@ -1403,143 +1439,45 @@ function SuperAdminDashboard({
                   value={accountSearch}
                   onChange={(event) => setAccountSearch(event.target.value)}
                 />
+                <select className="h-9 rounded-md border bg-background px-2 text-sm" value={accountPlanFilter} onChange={(event)=>{setAccountPlanFilter(event.target.value);setAccountPage(1);}}><option value="all">Tous les plans</option><option value="none">Sans plan</option>{plans.map((plan)=><option key={plan.id} value={plan.code}>{plan.name}</option>)}</select>
+                <select className="h-9 rounded-md border bg-background px-2 text-sm" value={accountStatusFilter} onChange={(event)=>{setAccountStatusFilter(event.target.value);setAccountPage(1);}}><option value="all">Tous les statuts</option><option value="active">Compte actif</option><option value="suspended">Compte suspendu</option><option value="trial">Essai</option><option value="expired">Expiré</option><option value="cancelled">Annulé</option><option value="none">Sans abonnement</option></select>
               </CardHeader>
-              <CardContent className="overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Propriétaire</TableHead>
-                      <TableHead>Origine</TableHead>
-                      <TableHead>Restaurants</TableHead>
-                      <TableHead>Plan / statut</TableHead>
-                      <TableHead>Usage 30 j</TableHead>
-                      <TableHead>Dernière activité</TableHead>
-                      <TableHead>Compte</TableHead>
-                      <TableHead>Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredAccounts.map((account) => (
-                      <TableRow key={account.id}>
-                        <TableCell>
-                          <button
-                            type="button"
-                            className="text-left"
-                            onClick={() => openAccountDetails(account)}
-                            aria-label={`Ouvrir la fiche de ${account.full_name}`}
-                          >
-                            <span className="font-medium text-primary underline-offset-4 hover:underline">
-                              {account.full_name}
-                            </span>
-                            <span className="block text-xs text-muted-foreground">{account.email}</span>
-                          </button>
-                        </TableCell>
-                        <TableCell>{account.created_by_admin ? "Admin" : "Inscription"}</TableCell>
-                        <TableCell>{account.restaurant_count}</TableCell>
-                        <TableCell>
-                          <p className="font-medium">{account.plan_name ?? "Aucun plan actif"}</p>
-                          {account.effective_price_fcfa != null && (
-                            <p className="text-xs text-muted-foreground">
-                              {Number(account.effective_price_fcfa).toLocaleString("fr-FR")} FCFA/mois
-                              {account.custom_price_fcfa != null &&
-                                account.override_expires_at != null &&
-                                new Date(account.override_expires_at).getTime() <= Date.now()
-                                ? " · prix personnalisé expiré"
-                                : account.custom_price_fcfa != null ? " · prix personnalisé" : ""}
-                            </p>
-                          )}
-                          <p className="text-xs text-muted-foreground">{account.subscription_status ?? "sans abonnement"}</p>
-                        </TableCell>
-                        <TableCell>{account.actions_30_days}</TableCell>
-                        <TableCell>{formatDate(account.last_active_at)}</TableCell>
-                        <TableCell>
-                          <span className={account.is_active ? "text-emerald-700" : "text-destructive"}>
-                            {account.is_active ? "Actif" : "Suspendu"}
-                          </span>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex min-w-48 flex-col gap-2">
-                            <select
-                              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-                              value={account.plan_id ?? ""}
-                              aria-label={`Plan de ${account.full_name}`}
-                              onChange={(event) => {
-                                const plan = plans.find((item) => item.id === event.target.value);
-                                if (!plan) return;
-                                const reason = askReason(`changer le plan de ${account.full_name}`);
-                                if (!reason) {
-                                  event.target.value = account.plan_id ?? "";
-                                  return;
-                                }
-                                void runAdminAction(
-                                  () => updateSubscription({
-                                    ownerId: account.id,
-                                    planId: plan.id,
-                                    status: account.subscription_status === "trial" ? "trial" : "active",
-                                    reason,
-                                  }),
-                                  "Abonnement mis à jour.",
-                                );
-                              }}
-                            >
-                              <option value="" disabled>Choisir un plan</option>
-                              {plans.map((plan) => <option key={plan.id} value={plan.id}>
-                                {plan.name} · {Number(plan.price_fcfa).toLocaleString("fr-FR")} FCFA/mois
-                              </option>)}
-                            </select>
-                            <select
-                              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-                              value={account.subscription_status ?? "active"}
-                              aria-label={`Statut d’abonnement de ${account.full_name}`}
-                              onChange={(event) => {
-                                const plan = plans.find((item) => item.id === account.plan_id);
-                                if (!plan) {
-                                  toast.error("Choisissez d’abord un plan.");
-                                  return;
-                                }
-                                const reason = askReason(`modifier le statut d’abonnement de ${account.full_name}`);
-                                if (!reason) return;
-                                void runAdminAction(
-                                  () => updateSubscription({
-                                    ownerId: account.id,
-                                    planId: plan.id,
-                                    status: event.target.value as "trial" | "active" | "expired" | "cancelled",
-                                    reason,
-                                  }),
-                                  "Statut d’abonnement mis à jour.",
-                                );
-                              }}
-                            >
-                              <option value="trial">Essai</option>
-                              <option value="active">Actif</option>
-                              <option value="expired">Expiré</option>
-                              <option value="cancelled">Annulé</option>
-                            </select>
-                            <div className="flex gap-1">
-                              <Button size="sm" variant="outline" onClick={() => openAccountDetails(account)}>Gérer</Button>
-                              <Button
-                                size="sm"
-                                variant={account.is_active ? "destructive" : "default"}
-                                disabled={busy}
-                                onClick={() => {
-                                  const reason = askReason(`${account.is_active ? "suspendre" : "réactiver"} ${account.full_name}`);
-                                  if (!reason) return;
-                                  void runAdminAction(
-                                    () => updateAccountStatus({ userId: account.id, active: !account.is_active, reason }),
-                                    account.is_active ? "Compte suspendu." : "Compte réactivé.",
-                                  );
-                                }}
-                              >
-                                {account.is_active ? "Suspendre" : "Réactiver"}
-                              </Button>
-                            </div>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                    {!filteredAccounts.length && <TableRow><TableCell colSpan={8} className="h-24 text-center text-muted-foreground">Aucun propriétaire trouvé.</TableCell></TableRow>}
-                  </TableBody>
-                </Table>
+              <CardContent>
+                <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
+                  {pagedAccounts.map((account) => (
+                    <article key={account.id} className="group rounded-xl border bg-background p-4 shadow-sm transition-shadow hover:shadow-md">
+                      <div className="flex items-start justify-between gap-3">
+                        <button type="button" className="min-w-0 text-left" onClick={() => openAccountDetails(account)}>
+                          <span className="block truncate font-semibold group-hover:text-primary">{account.full_name}</span>
+                          <span className="mt-0.5 block truncate text-sm text-muted-foreground">{account.email}</span>
+                        </button>
+                        <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${account.is_active ? "bg-emerald-500/10 text-emerald-700" : "bg-destructive/10 text-destructive"}`}>
+                          {account.is_active ? "Actif" : "Suspendu"}
+                        </span>
+                      </div>
+                      <div className="mt-4 flex items-center justify-between border-y py-3">
+                        <div><p className="text-xs text-muted-foreground">Abonnement</p><p className="mt-0.5 font-medium">{account.plan_name ?? "Sans plan"}</p></div>
+                        <span className="rounded-md bg-muted px-2 py-1 text-xs">{subscriptionStatusLabel(account.subscription_status)}</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3 py-3 text-sm">
+                        <div><p className="text-xs text-muted-foreground">Restaurants</p><p className="font-medium">{account.restaurant_count}</p></div>
+                        <div><p className="text-xs text-muted-foreground">Activité · 30 j</p><p className="font-medium">{account.actions_30_days} actions</p></div>
+                        <div><p className="text-xs text-muted-foreground">Dernière activité</p><p className="font-medium">{formatDate(account.last_active_at)}</p></div>
+                        <div><p className="text-xs text-muted-foreground">Origine</p><p className="font-medium">{account.created_by_admin ? "Administration" : "Inscription"}</p></div>
+                      </div>
+                      <div className="flex gap-2 pt-2">
+                        <Button className="flex-1" variant="outline" onClick={() => openAccountDetails(account)}>Gérer le compte</Button>
+                        <Button variant={account.is_active ? "destructive" : "default"} disabled={busy} onClick={() => {
+                          const reason = askReason(`${account.is_active ? "suspendre" : "réactiver"} ${account.full_name}`);
+                          if (!reason) return;
+                          void runAdminAction(() => updateAccountStatus({ userId: account.id, active: !account.is_active, reason }), account.is_active ? "Compte suspendu." : "Compte réactivé.");
+                        }}>{account.is_active ? "Suspendre" : "Réactiver"}</Button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+                {!filteredAccounts.length && <p className="py-12 text-center text-sm text-muted-foreground">Aucun propriétaire trouvé.</p>}
+                <div className="mt-4 flex items-center justify-between text-sm"><span>{filteredAccounts.length} compte(s) · page {accountPage} / {Math.max(1,Math.ceil(filteredAccounts.length/accountPageSize))}</span><div className="flex gap-2"><Button variant="outline" size="sm" disabled={accountPage===1} onClick={()=>setAccountPage((page)=>page-1)}>Précédent</Button><Button variant="outline" size="sm" disabled={accountPage>=Math.ceil(filteredAccounts.length/accountPageSize)} onClick={()=>setAccountPage((page)=>page+1)}>Suivant</Button></div></div>
               </CardContent>
             </Card>
           </TabsContent>
@@ -1558,6 +1496,7 @@ function SuperAdminDashboard({
                 </p>
               </div>
               <div className="flex flex-wrap items-end gap-2">
+                <Button variant="outline" size="sm" onClick={exportPaymentsCsv} disabled={!financialOverview?.payments.length}>Exporter CSV</Button>
                 <div className="space-y-1">
                   <Label htmlFor="revenue-period">Période des paiements</Label>
                   <select
@@ -1623,7 +1562,7 @@ function SuperAdminDashboard({
                         <TableCell>{row.active_count}</TableCell>
                       </TableRow>
                     ))}
-                    {!financialPoll.loading && !financialOverview?.byPlan.length && (
+                    {!financialPoll.loading && !(financialOverview?.byPlan ?? []).length && (
                       <TableRow><TableCell colSpan={5} className="h-20 text-center text-muted-foreground">Aucun revenu ou abonnement actif pour cette période.</TableCell></TableRow>
                     )}
                   </TableBody>
@@ -1664,7 +1603,7 @@ function SuperAdminDashboard({
                         <TableCell>{formatDate(subscription.current_period_end)}</TableCell>
                       </TableRow>
                     ))}
-                    {!financialPoll.loading && !financialOverview?.activeSubscriptions.length && (
+                    {!financialPoll.loading && !(financialOverview?.activeSubscriptions ?? []).length && (
                       <TableRow><TableCell colSpan={6} className="h-20 text-center text-muted-foreground">Aucun abonnement actif à prévoir.</TableCell></TableRow>
                     )}
                   </TableBody>
@@ -1690,6 +1629,7 @@ function SuperAdminDashboard({
                       <TableHead>Moyen</TableHead>
                       <TableHead>Référence / note</TableHead>
                       <TableHead>Enregistré par</TableHead>
+                      <TableHead>Correction</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -1708,10 +1648,11 @@ function SuperAdminDashboard({
                           {payment.note && <p className="max-w-56 whitespace-normal text-xs text-muted-foreground">{payment.note}</p>}
                         </TableCell>
                         <TableCell>{payment.recorded_by_name}</TableCell>
+                        <TableCell>{payment.voided_at ? <span className="text-destructive">Annulé · {payment.void_reason}</span> : <Button size="sm" variant="outline" onClick={()=>{const reason=askReason("annuler/corriger ce paiement");if(!reason)return;void runAdminAction(()=>voidPayment({paymentId:payment.id,reason}),"Paiement marqué comme annulé.");}}>Corriger</Button>}</TableCell>
                       </TableRow>
                     ))}
-                    {!financialPoll.loading && !financialOverview?.payments.length && (
-                      <TableRow><TableCell colSpan={7} className="h-20 text-center text-muted-foreground">Aucun paiement enregistré pour cette période.</TableCell></TableRow>
+                    {!financialPoll.loading && !(financialOverview?.payments ?? []).length && (
+                      <TableRow><TableCell colSpan={8} className="h-20 text-center text-muted-foreground">Aucun paiement enregistré pour cette période.</TableCell></TableRow>
                     )}
                   </TableBody>
                 </Table>
@@ -1868,12 +1809,23 @@ function SuperAdminDashboard({
             </Card>
           </TabsContent>
 
+          <TabsContent value="support" className="space-y-4">
+            <Card><CardHeader><CardTitle>Demandes de support</CardTitle><CardDescription>Tickets reçus des propriétaires. Les changements de statut sont journalisés dans l’audit administratif.</CardDescription></CardHeader><CardContent className="space-y-3">
+              {(supportPoll.data ?? []).map((ticket) => <div key={ticket.id} className="rounded-lg border p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="font-semibold">{ticket.subject}</p><p className="text-sm text-muted-foreground">{ticket.owner_name} · {ticket.owner_email} · {formatDate(ticket.created_at)}</p></div><select className="h-9 rounded-md border bg-background px-2 text-sm" value={ticket.status} onChange={(event) => { void updateTicket({ticketId:ticket.id,status:event.target.value}).then(()=>{toast.success("Ticket mis à jour."); supportPoll.refresh(); auditPoll.refresh();}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Échec de mise à jour")); }}><option value="open">À traiter</option><option value="in_progress">En cours</option><option value="resolved">Résolu</option></select></div><p className="mt-3 whitespace-pre-wrap text-sm">{ticket.message}</p>{ticket.replies?.map((reply,index)=><div key={`${ticket.id}-${index}`} className="mt-3 rounded-md bg-muted p-3"><p className="text-xs font-medium">{reply.author_name} · {formatDate(reply.created_at)}</p><p className="mt-1 whitespace-pre-wrap text-sm">{reply.message}</p></div>)}<div className="mt-3 space-y-2"><Textarea value={supportReplies[ticket.id]??""} onChange={(event)=>setSupportReplies((current)=>({...current,[ticket.id]:event.target.value}))} maxLength={5000} placeholder="Répondre au client…"/><Button size="sm" disabled={!supportReplies[ticket.id]?.trim()} onClick={()=>void updateTicket({ticketId:ticket.id,status:ticket.status,reply:supportReplies[ticket.id]}).then(()=>{setSupportReplies((current)=>({...current,[ticket.id]:""}));toast.success("Réponse envoyée.");supportPoll.refresh();auditPoll.refresh();}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Envoi impossible"))}>Envoyer la réponse</Button></div></div>)}
+              {!supportPoll.loading && !(supportPoll.data ?? []).length && <p className="py-10 text-center text-sm text-muted-foreground">Aucun ticket de support.</p>}
+            </CardContent></Card>
+          </TabsContent>
+          <TabsContent value="technical" className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2"><MetricCard title="API" value="Opérationnelle" detail={`Vérifiée ${formatDate(runtimePoll.data?.checkedAt)}`} icon={<Activity/>}/><MetricCard title="Base de données" value={runtimePoll.data?.database === "ok" ? "Connectée" : runtimePoll.loading ? "Vérification…" : "Indisponible"} detail="Contrôle de connexion direct" icon={<Building2/>}/></div>
+            <Card><CardHeader><CardTitle>Événements techniques récents</CardTitle><CardDescription>Exceptions API et incidents de notifications capturés par le serveur.</CardDescription></CardHeader><CardContent>{(runtimePoll.data?.events ?? []).length ? runtimePoll.data?.events.map((event)=><div key={event.id} className="border-b py-3"><p className="font-medium">{event.category} · {event.severity}</p><p className="text-sm">{event.message}</p><p className="text-xs text-muted-foreground">{formatDate(event.created_at)}</p></div>) : <p className="py-8 text-center text-sm text-muted-foreground">Aucun événement enregistré.</p>}</CardContent></Card>
+          </TabsContent>
           <TabsContent value="audit">
             <Card>
               <CardHeader>
                 <CardTitle>Journal d’audit administratif</CardTitle>
-                <CardDescription>Les 100 dernières actions sensibles et leur motif associé.</CardDescription>
+                <CardDescription>{auditPoll.data?.total ?? 0} actions au total · filtrables par période, action et administrateur.</CardDescription>
               </CardHeader>
+              <div className="flex flex-wrap gap-2 px-6 pb-4"><Input className="sm:max-w-48" placeholder="Action" value={auditActionFilter} onChange={(event)=>{setAuditActionFilter(event.target.value);setAuditPage(1);}}/><Input className="sm:max-w-56" placeholder="Administrateur" value={auditAdminFilter} onChange={(event)=>{setAuditAdminFilter(event.target.value);setAuditPage(1);}}/><Input aria-label="Depuis le" type="date" value={auditFrom} onChange={(event)=>{setAuditFrom(event.target.value);setAuditPage(1);}}/><Input aria-label="Jusqu’au" type="date" value={auditTo} onChange={(event)=>{setAuditTo(event.target.value);setAuditPage(1);}}/></div>
               <CardContent className="overflow-x-auto">
                 <Table>
                   <TableHeader>
@@ -1886,7 +1838,7 @@ function SuperAdminDashboard({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {(auditPoll.data ?? []).map((entry) => (
+                    {(auditPoll.data?.rows ?? []).map((entry) => (
                       <TableRow key={entry.id}>
                         <TableCell className="whitespace-nowrap">{formatDate(entry.created_at)}</TableCell>
                         <TableCell className="font-medium">{entry.action}</TableCell>
@@ -1897,9 +1849,10 @@ function SuperAdminDashboard({
                         </TableCell>
                       </TableRow>
                     ))}
-                    {!auditPoll.data?.length && <TableRow><TableCell colSpan={5} className="h-24 text-center text-muted-foreground">Aucune action administrative enregistrée.</TableCell></TableRow>}
+                    {!(Array.isArray(auditPoll.data) ? auditPoll.data : auditPoll.data?.rows ?? []).length && <TableRow><TableCell colSpan={5} className="h-24 text-center text-muted-foreground">Aucune action administrative enregistrée.</TableCell></TableRow>}
                   </TableBody>
                 </Table>
+                <div className="mt-4 flex items-center justify-between text-sm"><span>Page {auditPage} sur {Math.max(1,Math.ceil((auditPoll.data?.total??0)/25))}</span><div className="flex gap-2"><Button size="sm" variant="outline" disabled={auditPage<=1} onClick={()=>setAuditPage((page)=>page-1)}>Précédent</Button><Button size="sm" variant="outline" disabled={auditPage*25 >= (auditPoll.data?.total??0)} onClick={()=>setAuditPage((page)=>page+1)}>Suivant</Button></div></div>
               </CardContent>
             </Card>
           </TabsContent>
@@ -2332,6 +2285,12 @@ function SuperAdminDashboard({
                   >
                     {detailAccount.is_active ? "Suspendre le compte" : "Réactiver le compte"}
                   </Button>
+                </section>
+                <section className="space-y-3 border-t pt-4">
+                  <h3 className="text-sm font-semibold">Historique du client</h3>
+                  {accountHistoryPoll.loading && <p className="text-sm text-muted-foreground">Chargement de l’historique…</p>}
+                  {[...(accountHistoryPoll.data?.subscriptions??[]),...(accountHistoryPoll.data?.payments??[]),...(accountHistoryPoll.data?.actions??[])].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime()).map((entry,index)=><div key={`${entry.id}-${index}`} className="rounded-md border p-3"><div className="flex justify-between gap-2"><span className="font-medium">{"kind" in entry && entry.kind === "payment" ? `Paiement · ${entry.summary} FCFA · ${entry.plan_name}` : entry.summary}</span><span className="text-xs text-muted-foreground">{formatDate(entry.created_at)}</span></div><p className="mt-1 text-xs text-muted-foreground">Par {entry.actor}{"voided_at" in entry && entry.voided_at ? ` · Annulé: ${entry.void_reason}` : ""}{"reference" in entry && entry.reference ? ` · Réf. ${entry.reference}` : ""}</p></div>)}
+                  {!accountHistoryPoll.loading && !(accountHistoryPoll.data?.actions??[]).length && !(accountHistoryPoll.data?.payments??[]).length && !(accountHistoryPoll.data?.subscriptions??[]).length && <p className="text-sm text-muted-foreground">Aucun historique disponible.</p>}
                 </section>
               </div>
             </>

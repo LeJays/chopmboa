@@ -56,7 +56,9 @@ if (vapidPublicKey && vapidPrivateKey) {
 }
 
 const { app, ensureSchema } = createApp(env);
-void ensureSchema();
+void ensureSchema().catch((error) => {
+  console.error("Database schema initialization failed. The interface remains available; database actions will report connection errors.", error);
+});
 
 // Servir les fichiers statiques du build Vite
 app.use("/*", serveStatic({ root: "./dist" }));

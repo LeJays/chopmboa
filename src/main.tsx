@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Route, Routes, useLocation } from "react-router";
 import "./index.css";
 import { registerServiceWorker } from "@/lib/push-notifications";
+import { ConnectionStatus } from "@/components/ConnectionStatus";
 
 // Enregistrer le Service Worker dès le démarrage (push en arrière-plan)
 registerServiceWorker();
@@ -193,6 +194,7 @@ createRoot(document.getElementById("root")!).render(
           </Suspense>
       </BrowserRouter>
       <Toaster />
+      <ConnectionStatus />
     </RootErrorBoundary>
   </StrictMode>,
 );

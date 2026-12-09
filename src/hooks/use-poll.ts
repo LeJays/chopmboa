@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAction, type ActionRef } from "@/lib/neon-actions";
+import { readCachedSnapshot, writeCachedSnapshot } from "@/lib/offline-orders";
 
 /* ====================================================================== */
 /* ChopMboa — polling bridge for Neon-backed actions                      */
@@ -8,6 +9,11 @@ import { useAction, type ActionRef } from "@/lib/neon-actions";
 /* ====================================================================== */
 
 const DEFAULT_INTERVAL_MS = 15_000;
+const OFFLINE_READ_SNAPSHOTS = new Set([
+  "staff.whoAmI", "plans.current", "restaurants.listMine", "restaurants.kpis",
+  "orders.listRecent", "orders.activeWithItems", "menu.listItems", "menu.listCategories",
+  "tables.list", "tables.resolveByToken", "inventory.list",
+]);
 
 export function usePollAction<T>(
   actionRef: ActionRef,
@@ -26,8 +32,13 @@ export function usePollAction<T>(
   argsRef.current = argsKey;
   const [tick, setTick] = useState(0);
   const mounted = useRef(true);
+  const networkSucceeded = useRef(false);
+  const inFlight = useRef(false);
+  const consecutiveFailures = useRef(0);
+  const retryAfter = useRef(0);
 
   const run = useCallback(async () => {
+    if (inFlight.current || Date.now() < retryAfter.current) return;
     if (argsRef.current === "null") {
       if (mounted.current) {
         setData(undefined);
@@ -38,20 +49,30 @@ export function usePollAction<T>(
       }
       return;
     }
+    inFlight.current = true;
     if (!hasLoadedRef.current) setLoading(true);
     try {
       const parsed = JSON.parse(argsRef.current) as Record<string, unknown>;
       const result = await runAction(parsed);
       if (mounted.current) {
-        setData(result);
+        networkSucceeded.current = true;
+        consecutiveFailures.current = 0;
+        retryAfter.current = 0;
+        setData(result as T);
         setError(undefined);
+        if (OFFLINE_READ_SNAPSHOTS.has(actionRef)) {
+          void writeCachedSnapshot(`${actionRef}:${argsRef.current}`, result).catch(() => undefined);
+        }
       }
     } catch (err) {
       console.warn("usePollAction error:", err);
+      consecutiveFailures.current = Math.min(6, consecutiveFailures.current + 1);
+      retryAfter.current = Date.now() + Math.min(60_000, intervalMs * 2 ** consecutiveFailures.current);
       if (mounted.current) {
         setError(err instanceof Error ? err : new Error(String(err)));
       }
     } finally {
+      inFlight.current = false;
       if (mounted.current) {
         setLoading(false);
         hasLoadedRef.current = true;
@@ -59,15 +80,28 @@ export function usePollAction<T>(
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runAction]);
+  }, [runAction, intervalMs]);
 
   useEffect(() => {
     mounted.current = true;
+    consecutiveFailures.current = 0;
+    retryAfter.current = 0;
     if (!enabled) {
       setLoading(false);
       return () => {
         mounted.current = false;
       };
+    }
+    if (args !== null && OFFLINE_READ_SNAPSHOTS.has(actionRef)) {
+      networkSucceeded.current = false;
+      void readCachedSnapshot<T>(`${actionRef}:${argsKey}`).then((cached) => {
+        if (cached !== undefined && mounted.current && !networkSucceeded.current) {
+          setData(cached);
+          setLoading(false);
+          hasLoadedRef.current = true;
+          setHasLoaded(true);
+        }
+      }).catch(() => undefined);
     }
     void run();
     const id = window.setInterval(() => void run(), intervalMs);

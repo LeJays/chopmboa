@@ -13,5 +13,5 @@ import { createApp, type Env } from "../../server/index";
 
 export const onRequest: PagesFunction<Env> = async (context) => {
   const { app } = createApp(context.env);
-  return app.fetch(context.request, context.env, context);
+  return app.fetch(context.request, context.env, context as unknown as ExecutionContext);
 };

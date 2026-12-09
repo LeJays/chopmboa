@@ -1,4 +1,5 @@
-import { useAction, api } from "@/lib/neon-actions";
+import { createRequestId, isTemporaryConnectionError, useAction, api } from "@/lib/neon-actions";
+import { enqueueOfflineOrder, ORDER_SYNCED_EVENT } from "@/lib/offline-orders";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,11 +10,12 @@ import {
   Minus, Navigation, Phone, Plus, RefreshCw, Store, UtensilsCrossed,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { toast } from "sonner";
 import { formatFcfa } from "@/lib/chopmboa";
 import { mapCategory, mapItem, mapOrder, type UIMenuItem } from "@/lib/neonMappers";
+import { readCachedSnapshot, writeCachedSnapshot } from "@/lib/offline-orders";
 import logo from "@/assets/logo.svg";
 
 interface TableInfo {
@@ -40,6 +42,7 @@ export default function TableMenu() {
   const [items, setItems]         = useState<UIMenuItem[]>([]);
   const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
   const [menuLoading, setMenuLoading] = useState(false);
+  const [menuUnavailable, setMenuUnavailable] = useState(false);
   const [cart, setCart]           = useState<Record<string, number>>({});
   const [name, setName]           = useState("");
   const [phone, setPhone]         = useState("");
@@ -50,8 +53,10 @@ export default function TableMenu() {
     id: string; orderNumber: string; totalFcfa: number;
     paymentMethod?: string; status: string;
     waiterName?: string | null; waiterAvatar?: string | null;
+    requestId?: string; queued?: boolean;
   } | null>(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
+  const checkoutRequest = useRef<{ signature: string; requestId: string } | null>(null);
 
   const statusLabel = (s: string) => ({ pending: "En attente", confirmed: "Confirmée", in_kitchen: "En préparation", ready: "Prête !", served: "Servie", delivered: "Livrée", cancelled: "Annulée" }[s] ?? s);
 
@@ -69,17 +74,38 @@ export default function TableMenu() {
   };
 
   useEffect(() => {
-    if (!placed?.id) return;
+    if (!placed?.id || placed.queued) return;
     void fetchTracking();
     const id = setInterval(() => void fetchTracking(), 6_000);
     return () => clearInterval(id);
   }, [placed?.id]);
 
   useEffect(() => {
+    const onOrderSynced = (event: Event) => {
+      const detail = (event as CustomEvent<{requestId:string;order:any}>).detail;
+      setPlaced((current) => {
+        if (!current || current.requestId !== detail?.requestId) return current;
+        const mapped = mapOrder(detail.order);
+        return { id: mapped.id, orderNumber: mapped.orderNumber, totalFcfa: mapped.totalFcfa, paymentMethod: current.paymentMethod, status: mapped.status || "pending" };
+      });
+    };
+    window.addEventListener(ORDER_SYNCED_EVENT, onOrderSynced);
+    return () => window.removeEventListener(ORDER_SYNCED_EVENT, onOrderSynced);
+  }, []);
+
+  useEffect(() => {
     if (!token) return;
     void (async () => {
-      try { setInfo((await resolveTable({ token })) as TableInfo); }
-      catch (err) { setInfoError(err instanceof Error ? err.message : "QR Code invalide."); }
+      const args = { token };
+      try {
+        const result = await resolveTable(args) as TableInfo;
+        setInfo(result);
+        void writeCachedSnapshot(`tables.resolveByToken:${JSON.stringify(args)}`, result).catch(() => undefined);
+      } catch (err) {
+        const cached = await readCachedSnapshot<TableInfo>(`tables.resolveByToken:${JSON.stringify(args)}`).catch(() => undefined);
+        if (cached) setInfo(cached);
+        else setInfoError(err instanceof Error ? err.message : "QR Code invalide.");
+      }
     })();
   }, [token, resolveTable]);
 
@@ -87,17 +113,30 @@ export default function TableMenu() {
     if (!info) return;
     setMenuLoading(true);
     void (async () => {
-      try {
-        const [rawItems, rawCats] = await Promise.all([loadMenu({ restaurantId: info.restaurantId }), loadCategories({ restaurantId: info.restaurantId })]);
-        setItems((rawItems as never[]).map((i) => mapItem(i as never)));
-        setCategories((rawCats as never[]).map((c) => mapCategory(c as never)));
-      } catch { /* silencieux */ }
-      finally { setMenuLoading(false); }
+      const itemArgs = { restaurantId: info.restaurantId };
+      const [itemsResult, categoriesResult] = await Promise.allSettled([loadMenu(itemArgs), loadCategories(itemArgs)]);
+      if (itemsResult.status === "fulfilled") {
+        setMenuUnavailable(false);
+        void writeCachedSnapshot(`menu.listItems:${JSON.stringify(itemArgs)}`, itemsResult.value).catch(() => undefined);
+        setItems((itemsResult.value as never[]).map((i) => mapItem(i as never)));
+      } else {
+        const cached = await readCachedSnapshot<never[]>(`menu.listItems:${JSON.stringify(itemArgs)}`).catch(() => undefined);
+        if (cached) setItems(cached.map((item) => mapItem(item as never)));
+        else setMenuUnavailable(true);
+      }
+      if (categoriesResult.status === "fulfilled") {
+        void writeCachedSnapshot(`menu.listCategories:${JSON.stringify(itemArgs)}`, categoriesResult.value).catch(() => undefined);
+        setCategories((categoriesResult.value as never[]).map((c) => mapCategory(c as never)));
+      } else {
+        const cached = await readCachedSnapshot<never[]>(`menu.listCategories:${JSON.stringify(itemArgs)}`).catch(() => undefined);
+        if (cached) setCategories(cached.map((category) => mapCategory(category as never)));
+      }
+      setMenuLoading(false);
     })();
   }, [info, loadMenu, loadCategories]);
 
-  const add    = (id: string) => setCart((c) => ({ ...c, [id]: (c[id] ?? 0) + 1 }));
-  const remove = (id: string) => setCart((c) => { const n = { ...c }; if (!n[id]) return c; n[id]--; if (n[id] <= 0) delete n[id]; return n; });
+  const add    = (id: string) => { checkoutRequest.current = null; setCart((c) => ({ ...c, [id]: (c[id] ?? 0) + 1 })); };
+  const remove = (id: string) => { checkoutRequest.current = null; setCart((c) => { const n = { ...c }; if (!n[id]) return c; n[id]--; if (n[id] <= 0) delete n[id]; return n; }); };
 
   const available = items.filter((i) => i.isAvailable);
   const total     = available.reduce((s, i) => s + (cart[i.id] ?? 0) * i.priceFcfa, 0);
@@ -106,12 +145,30 @@ export default function TableMenu() {
   const submit = async () => {
     if (!info || !name.trim() || lineCount === 0 || pending) return;
     setPending(true);
+    const basePayload = { tableToken: token, customerName: name.trim(), customerPhone: phone.trim() || undefined, paymentMethod, items: Object.entries(cart).map(([menuItemId, quantity]) => ({ menuItemId, quantity })) };
+    const signature = JSON.stringify(basePayload);
+    if (checkoutRequest.current?.signature !== signature) checkoutRequest.current = { signature, requestId: createRequestId() };
+    const requestId = checkoutRequest.current.requestId;
+    const payload = { ...basePayload, requestId };
     try {
-      const res = await submitOrder({ tableToken: token, customerName: name.trim(), customerPhone: phone.trim() || undefined, paymentMethod, items: Object.entries(cart).map(([menuItemId, quantity]) => ({ menuItemId, quantity })) }) as any;
+      const res = await submitOrder(payload) as any;
       const mapped = mapOrder(res);
       setPlaced({ id: mapped.id, orderNumber: mapped.orderNumber, totalFcfa: mapped.totalFcfa, paymentMethod, status: mapped.status || "pending" });
+      checkoutRequest.current = null;
       setCart({}); setCheckoutOpen(false);
-    } catch (err) { toast.error(err instanceof Error ? err.message : "Échec de la commande."); }
+    } catch (err) {
+      if (isTemporaryConnectionError(err)) {
+        try {
+          await enqueueOfflineOrder({ requestId, action: "orders.createByQr", payload, restaurantId: info.restaurantId, queuedAt: Date.now(), paymentAfterSync: false, status: "queued" });
+          checkoutRequest.current = null;
+          setPlaced({ id: `offline-${requestId}`, orderNumber: "À synchroniser", totalFcfa: total, paymentMethod, status: "pending", requestId, queued: true });
+          setCart({}); setCheckoutOpen(false);
+          toast.info("Commande gardée sur cet appareil. Elle sera envoyée dès le retour de la connexion.");
+        } catch {
+          toast.error("La connexion est coupée et le stockage hors ligne est indisponible. Garde cette page ouverte et réessaie.");
+        }
+      } else toast.error(err instanceof Error ? err.message : "Échec de la commande.");
+    }
     finally { setPending(false); }
   };
 
@@ -170,16 +227,17 @@ export default function TableMenu() {
                 <span className="absolute inline-flex size-full animate-ping rounded-full bg-primary opacity-60" />
                 <span className="relative inline-flex size-1.5 rounded-full bg-primary" />
               </span>
-              Suivi en temps réel
+              {placed.queued ? "En attente de connexion" : "Suivi en temps réel"}
             </span>
           )}
           <h1 className="mt-3 text-lg font-bold tracking-tight">
-            {cancelled ? "Commande annulée" : "Où en est ma commande ?"}
+            {cancelled ? "Commande annulée" : placed.queued ? "Commande enregistrée sur cet appareil" : "Où en est ma commande ?"}
           </h1>
+          {placed.queued && <p className="mt-2 text-xs text-muted-foreground">Elle sera envoyée au restaurant dès que la connexion à la base sera rétablie. Garde cette page ouverte.</p>}
         </div>
 
         {/* Timeline */}
-        {!cancelled && (
+        {!cancelled && !placed.queued && (
           <div className="mb-6 space-y-5 rounded-lg border border-border/60 bg-card p-5">
             {steps.map((step, i) => (
               <div key={step.key} className="flex items-start gap-3">
@@ -297,6 +355,8 @@ export default function TableMenu() {
           </div>
         </div>
       </header>
+
+      {menuUnavailable && <div className="mx-auto max-w-xl px-4 pt-4"><p className="rounded-lg border border-amber-400/60 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200">Le réseau est indisponible et ce menu n’est pas encore enregistré sur cet appareil. Réessaie quand la connexion revient.</p></div>}
 
       {/* Body */}
       <div className="mx-auto max-w-xl px-4 py-5">

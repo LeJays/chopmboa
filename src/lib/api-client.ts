@@ -6,30 +6,53 @@ export interface SessionUser {
   isSuperAdmin?: boolean;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: { "Content-Type": "application/json", ...init?.headers },
-  });
-
-  // Lire le body une seule fois en tant que texte, puis tenter le parsing JSON
-  const text = await response.text();
-  let body: any;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    // La réponse n'est pas du JSON
-    if (!response.ok) throw new Error(`HTTP ${response.status}: ${text}`);
-    throw new Error(`Réponse inattendue du serveur: ${text}`);
+async function request<T>(path: string, init?: RequestInit, retrySafe = false): Promise<T> {
+  const attempts = retrySafe ? 3 : 1;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(path, {
+        ...init,
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...init?.headers },
+        signal: init?.signal ?? AbortSignal.timeout(10_000),
+      });
+      if (retrySafe && [502, 503, 504].includes(response.status) && attempt < attempts) {
+        await new Promise((resolve) => window.setTimeout(resolve, 300 * 2 ** (attempt - 1)));
+        continue;
+      }
+      const text = await response.text();
+      let body: any;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${text}`), { status: response.status });
+        throw new Error(`Réponse inattendue du serveur: ${text}`);
+      }
+      if (!response.ok) throw Object.assign(new Error(body?.error || "La requête a échoué."), { status: response.status });
+      return body;
+    } catch (error) {
+      const status = (error as { status?: number })?.status;
+      const retryable = error instanceof TypeError || (error as { name?: string })?.name === "AbortError" || [502,503,504].includes(status ?? 0);
+      if (!retrySafe || !retryable || attempt >= attempts) throw error;
+      await new Promise((resolve) => window.setTimeout(resolve, 300 * 2 ** (attempt - 1)));
+    }
   }
-
-  if (!response.ok) throw new Error(body?.error || "La requête a échoué.");
-  return body;
 }
 
 export const apiClient = {
-  me: () => request<{ user: SessionUser | null }>("/api/auth/me"),
+  me: async () => {
+    try {
+      const result = await request<{ user: SessionUser | null }>("/api/auth/me", undefined, true);
+      try { sessionStorage.setItem("chopmboa:session-user", JSON.stringify(result)); } catch { /* stockage navigateur désactivé */ }
+      return result;
+    } catch (error) {
+      try {
+        const cached = sessionStorage.getItem("chopmboa:session-user");
+        if (cached) return JSON.parse(cached) as { user: SessionUser | null };
+      } catch { /* ignore corrupted session cache */ }
+      throw error;
+    }
+  },
   superAdminSetupStatus: () =>
     request<{
       configured: boolean;
@@ -68,6 +91,11 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify({ token, password }),
     }),
-  signOut: () =>
-    request<{ ok: true }>("/api/auth/signout", { method: "POST" }),
+  signOut: async () => {
+    try {
+      return await request<{ ok: true }>("/api/auth/signout", { method: "POST" });
+    } finally {
+      try { sessionStorage.removeItem("chopmboa:session-user"); } catch { /* stockage navigateur désactivé */ }
+    }
+  },
 };

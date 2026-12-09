@@ -2,6 +2,7 @@ import { useAction } from "@/lib/neon-actions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/neon-actions";
 import type { StaffRoleName } from "@/lib/chopmboa";
+import { readCachedSnapshot, writeCachedSnapshot } from "@/lib/offline-orders";
 
 /* ====================================================================== */
 /* ChopMboa — connexion par rôle                                          */
@@ -35,7 +36,7 @@ export function useStaffContext(): {
   homePath: string;
   refresh: () => void;
 } {
-  const whoAmI = useAction(api.staff.whoAmI);
+  const whoAmI = useAction<Record<string, unknown>, StaffContext | null>(api.staff.whoAmI);
 
   // Plain fetch-on-mount (not usePollAction): role rarely changes mid-session.
   const state = useWhoAmIOnce(whoAmI);
@@ -59,9 +60,11 @@ function useWhoAmIOnce(
     try {
       const result = await run();
       if (mounted.current) setData(result);
+      void writeCachedSnapshot("staff.whoAmI:{}", result).catch(() => undefined);
     } catch (err) {
       console.warn("whoAmI error:", err);
-      if (mounted.current) setData(null);
+      const cached = await readCachedSnapshot<StaffContext | null>("staff.whoAmI:{}").catch(() => undefined);
+      if (mounted.current) setData(cached ?? null);
     } finally {
       if (mounted.current) setLoading(false);
     }
