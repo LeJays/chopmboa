@@ -34,7 +34,7 @@ export function isTemporaryConnectionError(error: unknown): boolean {
   if (error && typeof error === "object") {
     const candidate = error as { status?: number; name?: string; message?: string };
     if ([502, 503, 504].includes(candidate.status ?? 0)) return true;
-    if (candidate.name === "TypeError" || candidate.name === "AbortError" || candidate.name === "NetworkError") return true;
+    if (candidate.name === "TypeError" || candidate.name === "AbortError" || candidate.name === "TimeoutError" || candidate.name === "NetworkError") return true;
     return /failed to fetch|network|hors connexion|connexion.*indisponible|temporarily unavailable/i.test(candidate.message ?? "");
   }
   return false;
@@ -59,7 +59,7 @@ export async function requestAction<T = unknown>(actionRef: ActionRef, args?: ob
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyArgs),
-        signal: AbortSignal.timeout(orderWrite ? 7_000 : 10_000),
+        signal: AbortSignal.timeout(20_000),
       });
       const text = await response.text();
       let result: any;

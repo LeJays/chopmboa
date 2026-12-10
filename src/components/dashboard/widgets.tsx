@@ -2,6 +2,15 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { ChefHat } from "lucide-react";
 import { ORDER_STATUS_LABELS } from "@/lib/chopmboa";
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 
 export function KpiCard({
   label,
@@ -49,26 +58,52 @@ export function RevenueBars({
 }: {
   data: { day: string; totalFcfa: number }[];
 }) {
-  const max = Math.max(1, ...data.map((d) => d.totalFcfa));
   return (
-    <div className="flex h-48 items-end gap-2 sm:gap-3">
-      {data.map((d) => (
-        <div
-          key={d.day}
-          className="flex h-full flex-1 flex-col items-center justify-end gap-2"
-        >
-          <span className="text-[10px] font-semibold text-muted-foreground">
-            {d.totalFcfa > 0 ? d.totalFcfa.toLocaleString("fr-FR") : ""}
-          </span>
-          <div
-            className="w-full rounded-t-md bg-gradient-to-t from-orange-600/90 to-amber-400 transition-all"
-            style={{ height: `${Math.max(2, (d.totalFcfa / max) * 100)}%` }}
+    <div className="h-56 w-full sm:h-64">
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={data} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
+          <defs>
+            <linearGradient id="ownerRevenueFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#f97316" stopOpacity={0.28} />
+              <stop offset="95%" stopColor="#f97316" stopOpacity={0.015} />
+            </linearGradient>
+          </defs>
+          <CartesianGrid stroke="hsl(var(--border))" strokeDasharray="4 5" vertical={false} opacity={0.65} />
+          <XAxis
+            dataKey="day"
+            axisLine={false}
+            tickLine={false}
+            tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+            interval={data.length > 10 ? Math.ceil(data.length / 8) - 1 : 0}
+            tickMargin={10}
           />
-          <span className="text-xs font-medium text-muted-foreground">
-            {d.day}
-          </span>
-        </div>
-      ))}
+          <YAxis
+            axisLine={false}
+            tickLine={false}
+            width={64}
+            tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }}
+            tickFormatter={(value: number) => value >= 1_000_000 ? `${(value / 1_000_000).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} M` : value >= 1_000 ? `${Math.round(value / 1_000)} k` : String(value)}
+          />
+          <Tooltip
+            cursor={{ stroke: "hsl(var(--muted-foreground))", strokeDasharray: "4 4", opacity: 0.35 }}
+            contentStyle={{ background: "hsl(var(--popover))", border: "1px solid hsl(var(--border))", borderRadius: 12, boxShadow: "0 8px 24px rgb(0 0 0 / 0.08)" }}
+            labelStyle={{ color: "hsl(var(--foreground))", fontWeight: 600, marginBottom: 4 }}
+            itemStyle={{ color: "hsl(var(--foreground))", fontSize: 12 }}
+            formatter={(value) => [`${Number(value ?? 0).toLocaleString("fr-FR")} FCFA`, "Chiffre d’affaires"]}
+            labelFormatter={(label) => `Le ${label}`}
+          />
+          <Area
+            type="monotone"
+            dataKey="totalFcfa"
+            name="Chiffre d’affaires"
+            stroke="#f97316"
+            strokeWidth={3}
+            fill="url(#ownerRevenueFill)"
+            activeDot={{ r: 5, fill: "#f97316", stroke: "hsl(var(--card))", strokeWidth: 3 }}
+            isAnimationActive={false}
+          />
+        </AreaChart>
+      </ResponsiveContainer>
     </div>
   );
 }

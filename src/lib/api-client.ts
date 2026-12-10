@@ -14,7 +14,7 @@ async function request<T>(path: string, init?: RequestInit, retrySafe = false): 
         ...init,
         credentials: "include",
         headers: { "Content-Type": "application/json", ...init?.headers },
-        signal: init?.signal ?? AbortSignal.timeout(10_000),
+        signal: init?.signal ?? AbortSignal.timeout(20_000),
       });
       if (retrySafe && [502, 503, 504].includes(response.status) && attempt < attempts) {
         await new Promise((resolve) => window.setTimeout(resolve, 300 * 2 ** (attempt - 1)));
@@ -32,7 +32,8 @@ async function request<T>(path: string, init?: RequestInit, retrySafe = false): 
       return body;
     } catch (error) {
       const status = (error as { status?: number })?.status;
-      const retryable = error instanceof TypeError || (error as { name?: string })?.name === "AbortError" || [502,503,504].includes(status ?? 0);
+      const errorName = (error as { name?: string })?.name;
+      const retryable = error instanceof TypeError || errorName === "AbortError" || errorName === "TimeoutError" || [502,503,504].includes(status ?? 0);
       if (!retrySafe || !retryable || attempt >= attempts) throw error;
       await new Promise((resolve) => window.setTimeout(resolve, 300 * 2 ** (attempt - 1)));
     }

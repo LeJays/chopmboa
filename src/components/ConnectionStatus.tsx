@@ -60,7 +60,7 @@ export function ConnectionStatus() {
       return;
     }
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 6_000);
+    const timeout = window.setTimeout(() => controller.abort(), 20_000);
     try {
       const response = await fetch("/api/health", { cache: "no-store", signal: controller.signal });
       const result = await response.json() as { database?: string };

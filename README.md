@@ -27,9 +27,9 @@ Password reset links are sent through [Resend](https://resend.com/). Configure
 development, `APP_URL` is usually `http://localhost:3000`; production must use
 the public HTTPS URL of the app.
 
-The Node.js server creates the `password_reset_tokens` table at startup. Before
-deploying to Cloudflare, run [`server/password-reset-migration.sql`](./server/password-reset-migration.sql)
-against the Neon database once.
+The local Node.js server applies additive schema updates once at startup. Cloudflare
+deployments must apply [`server/password-reset-migration.sql`](./server/password-reset-migration.sql)
+and the other documented SQL migrations to the Neon branch used by the app.
 
 ## Vercel deployment
 
@@ -38,6 +38,20 @@ The Vercel function in [`api/index.ts`](./api/index.ts) serves the Hono API;
 to the Vite SPA. Configure `DATABASE_URL` and `JWT_SECRET` as Vercel
 environment variables. Set `RESEND_API_KEY`, `EMAIL_FROM`, and `APP_URL` as
 well to enable password reset emails.
+
+Vercel functions do not run schema migrations while handling requests. Before
+the first deployment of schema changes, pull the production environment and run
+the migration command once against the same Neon branch configured in Vercel:
+
+```sh
+vercel env pull .env.vercel.local --environment=production
+npm run db:migrate:vercel
+```
+
+The Vercel adapter reuses a small PostgreSQL pool within each warm Node.js
+function instance and closes idle connections after five seconds. Functions can
+still scale down, so the pool is not a single permanent connection shared by all
+instances. The Cloudflare adapter continues to use Neon's HTTP serverless driver.
 
 ## Super-admin
 
@@ -62,8 +76,8 @@ endpoint cannot register an allowlisted super-admin email.
 Before deploying the super-admin and subscription features to Cloudflare, apply
 [`server/super-admin-migration.sql`](./server/super-admin-migration.sql), then
 [`server/subscription-plans-migration.sql`](./server/subscription-plans-migration.sql),
-to Neon. The Node server also creates the additive schema and seeds the plans
-at startup; Vercel/Cloudflare deployments should run both migrations explicitly.
+to Neon. The Vercel migration command applies the additive schema and seeds the
+plans outside request handling.
 The admin area manages owner accounts, restaurant metadata and GPS locations,
 subscriptions, per-owner restaurant/table/user limits, aggregated daily API
 usage, and an audit trail. Its home dashboard summarizes SaaS growth, active

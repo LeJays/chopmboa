@@ -703,7 +703,7 @@ export function DeliveriesPage() {
   return <DeliveriesView restaurantId={g.context!.primaryRestaurantId!} context={g.context!} />;
 }
 
-export function DeliveriesView({ restaurantId, context, embedded }: { restaurantId: string; context: StaffContext; embedded?: boolean }) {
+export function DeliveriesView({ restaurantId, context, embedded, trackLocation = true }: { restaurantId: string; context: StaffContext; embedded?: boolean; trackLocation?: boolean }) {
   const poll         = usePollAction<ActiveOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
   const setStatus    = useAction(api.orders.setStatus);
   const updateLoc    = useAction(api.delivery.updateLocation);
@@ -720,11 +720,12 @@ export function DeliveriesView({ restaurantId, context, embedded }: { restaurant
   }, [restaurantId, updateLoc]);
 
   useEffect(() => {
+    if (!trackLocation) return;
     if (!navigator.geolocation) { setGps("denied"); return; }
     navigator.geolocation.getCurrentPosition(p => { setGps("active"); sendLoc(p); }, () => setGps("denied"));
     watchRef.current = navigator.geolocation.watchPosition(p => { setGps("active"); sendLoc(p); }, () => setGps("denied"), { maximumAge: 30_000, timeout: 10_000 });
     return () => { if (watchRef.current != null) navigator.geolocation.clearWatch(watchRef.current); };
-  }, [sendLoc]);
+  }, [sendLoc, trackLocation]);
 
   const move = async (o: ActiveOrder, to: "out_for_delivery" | "delivered") => {
     setPendingId(o.id);
@@ -762,15 +763,15 @@ export function DeliveriesView({ restaurantId, context, embedded }: { restaurant
   const inner = (
     <div className="space-y-5">
       {/* GPS status */}
-      <div className={["flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
+      {trackLocation && <div className={["flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
         gps === "active"  ? "border-emerald-200 bg-emerald-50/50 text-emerald-700" :
         gps === "denied"  ? "border-red-200 bg-red-50/50 text-destructive" :
                             "border-border bg-muted/40 text-muted-foreground"].join(" ")}>
         <span>{gps === "active" ? "📡" : gps === "denied" ? "❌" : "⏳"}</span>
-        {gps === "active" && "Position partagée avec le restaurant"}
+        {gps === "active" && `Position partagée avec ${context.primaryRestaurantName ?? "le restaurant"}`}
         {gps === "denied" && "GPS refusé — activez la localisation"}
         {gps === "idle"   && "Demande de localisation en cours…"}
-      </div>
+      </div>}
 
       {/* À récupérer */}
       <section>

@@ -37,7 +37,9 @@ export interface Env {
    On utilise une factory pour que chaque requête CF Workers reçoive ses
    propres bindings (DATABASE_URL, JWT_SECRET, etc.)
    ====================================================================== */
-export function createApp(env: Env) {
+export type DatabaseQueryExecutor = (query: string, params?: unknown[]) => Promise<unknown[]>;
+
+export function createApp(env: Env, queryExecutor?: DatabaseQueryExecutor) {
   const app = new Hono();
 
   const databaseUrl = env.DATABASE_URL?.replace(/^"|"$/g, "");
@@ -55,6 +57,9 @@ export function createApp(env: Env) {
 
   // Connexion Neon (compatible CF Workers via fetch)
   const neonSql = neon(databaseUrl);
+  const executeQuery: DatabaseQueryExecutor = queryExecutor ?? (async (query, params) =>
+    await neonSql.query(query, params) as unknown as unknown[]
+  );
   const isTransientDatabaseError = (error: unknown) => {
     let current: unknown = error;
     for (let depth = 0; current && depth < 5; depth++) {
@@ -85,8 +90,8 @@ export function createApp(env: Env) {
     const maxAttempts = isReadOnlySelect ? 3 : 1;
     for (let attempt = 1; ; attempt++) {
       try {
-        const rows = await neonSql.query(query, params);
-        return rows as unknown as T;
+        const rows = await executeQuery(query, params);
+        return rows as T;
       } catch (error) {
         if (attempt >= maxAttempts || !isTransientDatabaseError(error)) throw error;
         const delayMs = 250 * 2 ** (attempt - 1) + Math.floor(Math.random() * 100);
@@ -737,6 +742,16 @@ export function createApp(env: Env) {
   });
 
   app.onError((err, c) => {
+    const requestError = err as Error & { code?: string };
+    const isAbortedHttpRequest = c.req.raw.signal.aborted || (
+      requestError.code === "ECONNRESET" &&
+      (requestError.message.toLowerCase() === "aborted" || requestError.stack?.includes("abortIncoming") === true)
+    );
+    if (isAbortedHttpRequest) {
+      // Le client a fermé la requête (navigation, délai navigateur ou réseau).
+      // Ne pas la présenter comme une panne Neon ni polluer les logs au démarrage.
+      return new Response(null, { status: 499 });
+    }
     void sql(`INSERT INTO saas_runtime_events (severity, category, message) VALUES ($1, $2, $3)`, [
       isTransientDatabaseError(err) ? "warning" : "error", "http_exception", `${c.req.method} ${new URL(c.req.url).pathname}: ${err.message}`.slice(0, 2000),
     ]).catch(() => undefined);
@@ -2493,37 +2508,87 @@ export function createApp(env: Env) {
 
     /* ── restaurants.kpis ── */
     if (actionRef === "restaurants.kpis") {
-      const body = await c.req.json<{ restaurantId?: string }>();
-      if (!body.restaurantId) return c.json({ revenueTodayFcfa: 0, ordersToday: 0, avgTicketFcfa: 0, activeOrders: 0, menuCount: 0, tableCount: 0, occupiedTables: 0, revenueSeries: [] });
+      const body = await c.req.json<{ restaurantId?: string; period?: 7 | 30 }>();
+      if (!body.restaurantId) return c.json({ revenueTodayFcfa: 0, revenueYesterdayFcfa: 0, ordersToday: 0, ordersYesterday: 0, avgTicketFcfa: 0, activeOrders: 0, menuCount: 0, tableCount: 0, occupiedTables: 0, revenuePeriodDays: 7, revenueSeries: [], attention: { pendingOrders: 0, lowStockItems: 0, deliveriesToFollow: 0 } });
       const resId = body.restaurantId;
-      const ordersRes = await sql(`SELECT status, total_fcfa, created_at, payment_method, order_type FROM orders WHERE restaurant_id = $1::uuid`, [resId]);
-      const now = new Date();
-      const todayStr = now.toISOString().split("T")[0];
-      let revenueTodayFcfa = 0, ordersToday = 0, activeOrders = 0, cashCount = 0, momoCount = 0, cashVolume = 0, momoVolume = 0, dineInCount = 0, deliveryCount = 0, takeoutCount = 0;
-      const last7Days: { dateStr: string; label: string; totalFcfa: number }[] = [];
-      for (let i = 6; i >= 0; i--) {
-        const d = new Date();
-        d.setDate(d.getDate() - i);
-        last7Days.push({ dateStr: d.toISOString().split("T")[0], label: `${d.getDate().toString().padStart(2, "0")}/${(d.getMonth() + 1).toString().padStart(2, "0")}`, totalFcfa: 0 });
-      }
-      ordersRes.forEach((o: { status: string; total_fcfa: number; created_at: string; payment_method: string; order_type: string }) => {
-        const dateStr = new Date(o.created_at).toISOString().split("T")[0];
-        const isToday = dateStr === todayStr;
-        if (o.status !== "cancelled") {
-          const dayMatch = last7Days.find(d => d.dateStr === dateStr);
-          if (dayMatch) dayMatch.totalFcfa += Number(o.total_fcfa || 0);
-        }
-        if (isToday && o.status !== "cancelled") {
-          revenueTodayFcfa += Number(o.total_fcfa || 0); ordersToday++;
-          if (o.payment_method === "cash") { cashCount++; cashVolume += Number(o.total_fcfa || 0); } else { momoCount++; momoVolume += Number(o.total_fcfa || 0); }
-          if (o.order_type === "dine_in") dineInCount++; else if (o.order_type === "delivery") deliveryCount++; else takeoutCount++;
-        }
-        if (["pending", "confirmed", "in_kitchen", "ready", "out_for_delivery"].includes(o.status)) activeOrders++;
+      const periodDays = body.period === 30 ? 30 : 7;
+      const rows = await sql<any[]>(`WITH restaurant_context AS (
+          SELECT id, owner_id FROM restaurants WHERE id = $1::uuid AND deleted_at IS NULL
+        ), effective_features AS (
+          SELECT COALESCE(
+            CASE WHEN o.custom_features IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
+              THEN o.custom_features ELSE p.features END,
+            '[]'::jsonb
+          ) AS features
+          FROM restaurant_context r
+          LEFT JOIN LATERAL (
+            SELECT s.plan_id, s.owner_id FROM subscriptions s
+            WHERE s.owner_id = r.owner_id ORDER BY s.created_at DESC LIMIT 1
+          ) s ON true
+          LEFT JOIN subscription_plans p ON p.id = s.plan_id AND p.is_active = true
+          LEFT JOIN saas_subscription_overrides o ON o.owner_id = r.owner_id
+        ), order_summary AS (
+          SELECT
+          COALESCE(SUM(total_fcfa) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled'),0)::bigint AS revenue_today,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled')::int AS orders_today,
+          COALESCE(SUM(total_fcfa) FILTER (WHERE created_at >= CURRENT_DATE - INTERVAL '1 day' AND created_at < CURRENT_DATE AND status <> 'cancelled'),0)::bigint AS revenue_yesterday,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE - INTERVAL '1 day' AND created_at < CURRENT_DATE AND status <> 'cancelled')::int AS orders_yesterday,
+          COUNT(*) FILTER (WHERE status IN ('pending','confirmed','in_kitchen','ready','out_for_delivery'))::int AS active_orders,
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_orders,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND payment_method = 'cash')::int AS cash_count,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND payment_method <> 'cash')::int AS momo_count,
+          COALESCE(SUM(total_fcfa) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND payment_method = 'cash'),0)::bigint AS cash_volume,
+          COALESCE(SUM(total_fcfa) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND payment_method <> 'cash'),0)::bigint AS momo_volume,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND order_type = 'dine_in')::int AS dine_in_count,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND order_type = 'delivery')::int AS delivery_count,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE AND status <> 'cancelled' AND order_type NOT IN ('dine_in','delivery'))::int AS takeout_count,
+          COUNT(*) FILTER (WHERE order_type = 'delivery' AND status IN ('ready','out_for_delivery'))::int AS deliveries_to_follow
+          FROM orders WHERE restaurant_id = $1::uuid
+        ), days AS (
+          SELECT generate_series(CURRENT_DATE - (($2::int - 1) * INTERVAL '1 day'), CURRENT_DATE, INTERVAL '1 day')::date AS day
+        ), revenue_series AS (
+          SELECT days.day,
+          COALESCE(SUM(o.total_fcfa) FILTER (WHERE o.status <> 'cancelled'),0)::bigint AS total_fcfa,
+          COUNT(o.id) FILTER (WHERE o.status <> 'cancelled')::int AS orders
+          FROM days LEFT JOIN orders o ON o.restaurant_id = $1::uuid AND o.created_at >= days.day AND o.created_at < days.day + INTERVAL '1 day'
+          GROUP BY days.day
+        ), top_items AS (
+          SELECT mi.id, mi.name, SUM(oi.quantity)::int AS quantity_sold, SUM(oi.subtotal_fcfa)::bigint AS total_revenue
+          FROM order_items oi JOIN menu_items mi ON oi.menu_item_id = mi.id JOIN orders o ON oi.order_id = o.id
+          WHERE o.restaurant_id = $1::uuid AND o.status <> 'cancelled' AND o.created_at >= CURRENT_DATE - (($2::int - 1) * INTERVAL '1 day')
+          GROUP BY mi.id, mi.name ORDER BY quantity_sold DESC LIMIT 5
+        )
+        SELECT
+          s.*,
+          (SELECT COUNT(*)::int FROM menu_items WHERE restaurant_id = $1::uuid AND deleted_at IS NULL) AS menu_count,
+          (SELECT COUNT(*)::int FROM restaurant_tables WHERE restaurant_id = $1::uuid AND deleted_at IS NULL) AS table_count,
+          (SELECT COUNT(*)::int FROM restaurant_tables WHERE restaurant_id = $1::uuid AND deleted_at IS NULL AND status = 'occupied') AS occupied_tables,
+          COALESCE((SELECT json_agg(json_build_object('day',to_char(day,'DD/MM'),'totalFcfa',total_fcfa,'orders',orders) ORDER BY day) FROM revenue_series),'[]'::json) AS revenue_series,
+          COALESCE((SELECT json_agg(json_build_object('name',name,'quantity_sold',quantity_sold,'total_revenue',total_revenue) ORDER BY quantity_sold DESC) FROM top_items),'[]'::json) AS top_items,
+          CASE WHEN COALESCE((SELECT features ? 'inventory' FROM effective_features),false)
+            THEN (SELECT COUNT(*)::int FROM inventory_items WHERE restaurant_id = $1::uuid AND is_active AND quantity <= min_quantity)
+            ELSE 0 END AS low_stock_items
+        FROM order_summary s`, [resId, periodDays]);
+      const summary = rows[0] ?? {};
+      const revenueTodayFcfa = Number(summary.revenue_today ?? 0);
+      const ordersToday = Number(summary.orders_today ?? 0);
+      return c.json({
+        revenueTodayFcfa,
+        revenueYesterdayFcfa: Number(summary.revenue_yesterday ?? 0),
+        ordersToday,
+        ordersYesterday: Number(summary.orders_yesterday ?? 0),
+        avgTicketFcfa: ordersToday > 0 ? Math.round(revenueTodayFcfa / ordersToday) : 0,
+        activeOrders: Number(summary.active_orders ?? 0),
+        menuCount: Number(summary.menu_count ?? 0),
+        tableCount: Number(summary.table_count ?? 0),
+        occupiedTables: Number(summary.occupied_tables ?? 0),
+        revenuePeriodDays: periodDays,
+        revenueSeries: (summary.revenue_series ?? []).map((row: any) => ({ day: row.day, totalFcfa: Number(row.totalFcfa ?? 0), orders: Number(row.orders ?? 0) })),
+        paymentMethodBreakdown: { cash: Number(summary.cash_count ?? 0), momo: Number(summary.momo_count ?? 0), cashVolume: Number(summary.cash_volume ?? 0), momoVolume: Number(summary.momo_volume ?? 0) },
+        orderTypeBreakdown: { dine_in: Number(summary.dine_in_count ?? 0), delivery: Number(summary.delivery_count ?? 0), takeout: Number(summary.takeout_count ?? 0) },
+        topItems: (summary.top_items ?? []).map((row: any) => ({ ...row, total_revenue: Number(row.total_revenue ?? 0) })),
+        attention: { pendingOrders: Number(summary.pending_orders ?? 0), lowStockItems: Number(summary.low_stock_items ?? 0), deliveriesToFollow: Number(summary.deliveries_to_follow ?? 0) },
       });
-      const menuCountRes = await sql<{ count: number }[]>(`SELECT COUNT(*)::int as count FROM menu_items WHERE restaurant_id = $1::uuid AND deleted_at IS NULL`, [resId]);
-      const tableCountRes = await sql<{ count: number; occupied: number }[]>(`SELECT COUNT(*)::int as count, COUNT(*) FILTER (WHERE status = 'occupied')::int as occupied FROM restaurant_tables WHERE restaurant_id = $1::uuid AND deleted_at IS NULL`, [resId]);
-      const topItemsRes = await sql(`SELECT mi.name, SUM(oi.quantity)::int as quantity_sold, SUM(oi.subtotal_fcfa)::int as total_revenue FROM order_items oi JOIN menu_items mi ON oi.menu_item_id = mi.id JOIN orders o ON oi.order_id = o.id WHERE o.restaurant_id = $1::uuid AND o.status != 'cancelled' GROUP BY mi.id, mi.name ORDER BY quantity_sold DESC LIMIT 5`, [resId]);
-      return c.json({ revenueTodayFcfa, ordersToday, avgTicketFcfa: ordersToday > 0 ? Math.round(revenueTodayFcfa / ordersToday) : 0, activeOrders, menuCount: menuCountRes[0]?.count || 0, tableCount: tableCountRes[0]?.count || 0, occupiedTables: tableCountRes[0]?.occupied || 0, revenueSeries: last7Days.map(d => ({ day: d.label, totalFcfa: d.totalFcfa })), paymentMethodBreakdown: { cash: cashCount, momo: momoCount, cashVolume, momoVolume }, orderTypeBreakdown: { dine_in: dineInCount, delivery: deliveryCount, takeout: takeoutCount }, topItems: topItemsRes });
     }
 
     if (actionRef.startsWith("inventory.")) {
@@ -3224,8 +3289,11 @@ export function createApp(env: Env) {
     if (actionRef === "delivery.updateLocation") {
       const payload = await getAuth();
       if (!payload) return c.json({ error: "Unauthorized" }, 401);
-      const body = await c.req.json<{ restaurantId: string; lat: number; lng: number }>();
-      if (!body.restaurantId || body.lat == null || body.lng == null) return c.json({ error: "restaurantId, lat, lng requis" }, 400);
+      const body = await c.req.json<{ restaurantId?: string; lat?: number; lng?: number }>();
+      if (!body.restaurantId || !Number.isFinite(body.lat) || !Number.isFinite(body.lng) || Math.abs(body.lat!)>90 || Math.abs(body.lng!)>180) return c.json({ error: "Restaurant et coordonnées GPS valides requis." }, 400);
+      const assignment = await sql<{id:string}[]>(`SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id=rs.restaurant_id
+        WHERE rs.restaurant_id=$1::uuid AND rs.user_id=$2::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`,[body.restaurantId,payload.sub]);
+      if (!assignment.length) return c.json({error:"La position doit être envoyée depuis le compte d’un livreur affecté à ce restaurant."},403);
       await sql(`INSERT INTO driver_locations (user_id, restaurant_id, lat, lng, updated_at) VALUES ($1::uuid, $2::uuid, $3, $4, NOW()) ON CONFLICT (user_id) DO UPDATE SET restaurant_id = EXCLUDED.restaurant_id, lat = EXCLUDED.lat, lng = EXCLUDED.lng, updated_at = NOW()`, [payload.sub, body.restaurantId, body.lat, body.lng]);
       return c.json({ ok: true });
     }
@@ -3234,7 +3302,14 @@ export function createApp(env: Env) {
       if (!payload) return c.json({ error: "Unauthorized" }, 401);
       const body = await c.req.json<{ restaurantId: string }>();
       if (!body.restaurantId) return c.json([]);
-      const locRes = await sql(`SELECT dl.user_id::text, u.full_name, u.avatar_url, dl.lat, dl.lng, dl.updated_at FROM driver_locations dl JOIN users u ON u.id = dl.user_id WHERE dl.restaurant_id = $1::uuid AND dl.updated_at > NOW() - INTERVAL '5 minutes'`, [body.restaurantId]);
+      const access = await sql<{owner_id:string;role:string|null}[]>(`SELECT r.owner_id,rs.role::text AS role FROM restaurants r
+        LEFT JOIN restaurant_staff rs ON rs.restaurant_id=r.id AND rs.user_id=$2::uuid AND rs.deleted_at IS NULL
+        WHERE r.id=$1::uuid AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`,[body.restaurantId,payload.sub]);
+      if (!access[0] || (access[0].owner_id!==payload.sub && access[0].role!=="manager")) return c.json({error:"La supervision des livreurs est réservée au propriétaire et au manager du restaurant."},403);
+      const locRes = await sql(`SELECT dl.user_id::text, u.full_name, u.avatar_url, dl.lat, dl.lng, dl.updated_at FROM driver_locations dl
+        JOIN users u ON u.id = dl.user_id
+        JOIN restaurant_staff rs ON rs.restaurant_id=dl.restaurant_id AND rs.user_id=dl.user_id AND rs.role='delivery' AND rs.deleted_at IS NULL
+        WHERE dl.restaurant_id = $1::uuid AND dl.updated_at > NOW() - INTERVAL '5 minutes'`, [body.restaurantId]);
       const result = await Promise.all(locRes.map(async (driver: { user_id: string; full_name: string; avatar_url: string | null; lat: number; lng: number; updated_at: string }) => {
         const ordRes = await sql(`SELECT id::text, order_number, status, customer_name, delivery_address, total_fcfa FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status IN ('ready', 'out_for_delivery') AND waiter_id = $2::uuid`, [body.restaurantId, driver.user_id]);
         return { userId: driver.user_id, fullName: driver.full_name, avatarUrl: driver.avatar_url, lat: Number(driver.lat), lng: Number(driver.lng), updatedAt: driver.updated_at, activeOrders: ordRes.map((o: { id: string; order_number: string; status: string; customer_name: string; delivery_address: string; total_fcfa: number }) => ({ id: o.id, orderNumber: o.order_number, status: o.status, customerName: o.customer_name, deliveryAddress: o.delivery_address, totalFcfa: Number(o.total_fcfa) })) };
@@ -3247,7 +3322,16 @@ export function createApp(env: Env) {
     if (actionRef === "plans.effective") {
       const payload = await getAuth();
       if (!payload) return c.json({ error: "Non autorisé" }, 401);
-      const plan = await getOwnerPlan(payload.sub);
+      const body = await c.req.json<{restaurantId?:string}>();
+      let planOwnerId = payload.sub;
+      if (body.restaurantId) {
+        const access = await sql<{owner_id:string;role:string|null}[]>(`SELECT r.owner_id,rs.role::text AS role FROM restaurants r
+          LEFT JOIN restaurant_staff rs ON rs.restaurant_id=r.id AND rs.user_id=$2::uuid AND rs.deleted_at IS NULL
+          WHERE r.id=$1::uuid AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`,[body.restaurantId,payload.sub]);
+        if (!access[0] || (access[0].owner_id!==payload.sub && access[0].role!=="manager")) return c.json({error:"Accès aux informations de l’abonnement refusé."},403);
+        planOwnerId = access[0].owner_id;
+      }
+      const plan = await getOwnerPlan(planOwnerId);
       if (!plan) {
         return c.json({
           planCode: "discovery", planName: "Découverte",

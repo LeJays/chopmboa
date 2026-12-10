@@ -155,13 +155,21 @@ export interface UIMember {
 
 export interface UIKpis {
   revenueTodayFcfa: number;
+  revenueYesterdayFcfa?: number;
   ordersToday: number;
+  ordersYesterday?: number;
   avgTicketFcfa: number;
   activeOrders: number;
   menuCount: number;
   tableCount: number;
   occupiedTables: number;
   revenueSeries: { day: string; totalFcfa: number; orders: number }[];
+  revenuePeriodDays?: 7 | 30;
+  attention?: {
+    pendingOrders: number;
+    lowStockItems: number;
+    deliveriesToFollow: number;
+  };
   paymentMethodBreakdown?: {
     cash: number;
     momo: number;

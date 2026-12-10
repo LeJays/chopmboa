@@ -662,159 +662,27 @@ export function Reports() {
                 </div>
               </div>
 
-              <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-sm">
-                    <thead className="border-b bg-muted/40 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      <tr>
-                        <th className="px-4 py-3">Établissement</th>
-                        <th className="px-4 py-3">CA Total</th>
-                        <th className="px-4 py-3">Aujourd'hui</th>
-                        <th className="px-4 py-3">Commandes</th>
-                        <th className="px-4 py-3">Panier Moyen</th>
-                        <th className="px-4 py-3">Occupation Tables</th>
-                        <th className="px-4 py-3">Carte</th>
-                        <th className="px-4 py-3">Équipe</th>
-                        <th className="px-4 py-3 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {sortedRestaurants.map((rest, index) => (
-                        <tr
-                          key={rest.id}
-                          className="hover:bg-muted/30 transition-colors"
-                        >
-                          <td className="px-4 py-3.5">
-                            <div className="flex items-start gap-2.5">
-                              <span
-                                className="mt-1 size-2 rounded-full shrink-0"
-                                style={{
-                                  backgroundColor: PALETTE[index % PALETTE.length],
-                                }}
-                              />
-                              <div>
-                                <p className="font-bold text-foreground">
-                                  {rest.name}
-                                </p>
-                                <p className="text-xs text-muted-foreground">
-                                  {rest.address || "Adresse non renseignée"}
-                                </p>
-                                <div className="mt-1 flex items-center gap-1.5">
-                                  <Badge
-                                    variant={rest.isActive ? "default" : "secondary"}
-                                    className="text-[10px] px-1.5 py-0"
-                                  >
-                                    {rest.isActive ? "Ouvert" : "Fermé"}
-                                  </Badge>
-                                  <span className="text-[10px] text-muted-foreground">
-                                    Part: {rest.revenueSharePercent}%
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <p className="font-bold text-foreground">
-                              {formatFcfa(rest.revenueAllTime)}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              7j: {formatFcfa(rest.revenue7d)}
-                            </p>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <p className="font-bold text-emerald-600 dark:text-emerald-400">
-                              {formatFcfa(rest.revenueToday)}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              {rest.ordersToday} cmd du jour
-                            </p>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <p className="font-semibold text-foreground">
-                              {rest.totalOrders}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              {rest.activeOrders > 0 ? (
-                                <span className="font-medium text-primary">
-                                  {rest.activeOrders} en préparation
-                                </span>
-                              ) : (
-                                "Aucune en cours"
-                              )}
-                            </p>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <p className="font-semibold text-foreground">
-                              {formatFcfa(rest.avgTicket)}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              Auj: {formatFcfa(rest.avgTicketToday)}
-                            </p>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <div className="w-28">
-                              <div className="flex items-center justify-between text-xs mb-1">
-                                <span className="font-semibold">
-                                  {rest.occupancyRate}%
-                                </span>
-                                <span className="text-muted-foreground text-[11px]">
-                                  {rest.occupiedTables}/{rest.totalTables}
-                                </span>
-                              </div>
-                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                                <div
-                                  className="h-full bg-indigo-500 rounded-full transition-all"
-                                  style={{ width: `${rest.occupancyRate}%` }}
-                                />
-                              </div>
-                            </div>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <p className="font-semibold text-foreground">
-                              {rest.menuAvailableCount} plats
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              {rest.menuItemsCount} au total
-                            </p>
-                          </td>
-
-                          <td className="px-4 py-3.5 whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
-                              <Users className="size-3.5 text-muted-foreground" />
-                              <span className="font-semibold text-foreground">
-                                {rest.staffCount}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-muted-foreground">
-                              {rest.staffBreakdown.manager} gérant · {rest.staffBreakdown.waiter + rest.staffBreakdown.kitchen + rest.staffBreakdown.cashier} staff
-                            </p>
-                          </td>
-
-                          <td className="px-4 py-3.5 text-right whitespace-nowrap">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => {
-                                // Navigate to dashboard with this restaurant selected
-                                navigate(`/dashboard?restaurantId=${rest.id}`);
-                              }}
-                              className="gap-1 text-xs"
-                            >
-                              Gérer
-                              <ChevronRight className="size-3.5" />
-                            </Button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+              <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
+                {sortedRestaurants.map((rest, index) => (
+                  <article key={rest.id} className="overflow-hidden rounded-2xl border bg-card shadow-sm transition-shadow hover:shadow-md">
+                    <div className="flex items-start justify-between gap-3 border-b bg-muted/20 p-4">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <span className="mt-1.5 size-2.5 shrink-0 rounded-full" style={{ backgroundColor: PALETTE[index % PALETTE.length] }} />
+                        <div className="min-w-0"><h3 className="truncate text-base font-bold">{rest.name}</h3><p className="mt-1 truncate text-xs text-muted-foreground">{rest.address || "Adresse non renseignée"}</p></div>
+                      </div>
+                      <Badge variant={rest.isActive ? "default" : "secondary"}>{rest.isActive ? "Ouvert" : "Fermé"}</Badge>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 p-4">
+                      <div className="rounded-xl bg-muted/40 p-3"><p className="text-[11px] text-muted-foreground">Chiffre d’affaires total</p><p className="mt-1 text-sm font-bold">{formatFcfa(rest.revenueAllTime)}</p><p className="mt-0.5 text-[10px] text-muted-foreground">7 jours · {formatFcfa(rest.revenue7d)}</p></div>
+                      <div className="rounded-xl bg-emerald-500/5 p-3"><p className="text-[11px] text-muted-foreground">Aujourd’hui</p><p className="mt-1 text-sm font-bold text-emerald-700 dark:text-emerald-400">{formatFcfa(rest.revenueToday)}</p><p className="mt-0.5 text-[10px] text-muted-foreground">{rest.ordersToday} commande{rest.ordersToday !== 1 ? "s" : ""}</p></div>
+                      <div className="rounded-xl border p-3"><p className="text-[11px] text-muted-foreground">Commandes</p><p className="mt-1 text-sm font-bold">{rest.totalOrders}</p><p className="mt-0.5 text-[10px] text-muted-foreground">{rest.activeOrders > 0 ? `${rest.activeOrders} en cours` : "Aucune en cours"}</p></div>
+                      <div className="rounded-xl border p-3"><p className="text-[11px] text-muted-foreground">Panier moyen</p><p className="mt-1 text-sm font-bold">{formatFcfa(rest.avgTicket)}</p><p className="mt-0.5 text-[10px] text-muted-foreground">Aujourd’hui · {formatFcfa(rest.avgTicketToday)}</p></div>
+                      <div className="rounded-xl border p-3"><div className="flex items-center justify-between text-[11px]"><span className="text-muted-foreground">Occupation des tables</span><span className="font-semibold">{rest.occupancyRate}%</span></div><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-indigo-500 transition-all" style={{ width: `${rest.occupancyRate}%` }} /></div><p className="mt-1 text-[10px] text-muted-foreground">{rest.occupiedTables} occupée{rest.occupiedTables !== 1 ? "s" : ""} / {rest.totalTables}</p></div>
+                      <div className="rounded-xl border p-3"><p className="text-[11px] text-muted-foreground">Carte & équipe</p><p className="mt-1 text-sm font-semibold">{rest.menuAvailableCount} plats disponibles</p><p className="mt-0.5 text-[10px] text-muted-foreground">{rest.menuItemsCount} au total · {rest.staffCount} membre{rest.staffCount !== 1 ? "s" : ""}</p></div>
+                    </div>
+                    <div className="flex items-center justify-between border-t px-4 py-3"><p className="text-[11px] text-muted-foreground">Part de revenus · {rest.revenueSharePercent}%</p><Button variant="outline" size="sm" onClick={() => navigate(`/dashboard?restaurantId=${rest.id}`)} className="gap-1.5">Gérer <ChevronRight className="size-3.5" /></Button></div>
+                  </article>
+                ))}
               </div>
             </section>
           </div>

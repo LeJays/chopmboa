@@ -9,10 +9,9 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
-  BarChart3, Check, ChefHat, ClipboardList, LayoutDashboard, Loader2, Pencil, Plus, Printer,
+  AlertTriangle, BarChart3, Check, ChefHat, ClipboardList, LayoutDashboard, Loader2, PackageSearch, Pencil, Plus, Printer,
   QrCode, ScrollText, Settings, Sparkles, Store, TrendingUp, Truck, Users, UtensilsCrossed,
   Wallet, Zap, CreditCard, ShoppingBag, Star, Mail, Phone,
   ChevronDown, Ellipsis, LogOut,
@@ -173,6 +172,7 @@ export default function Dashboard() {
   const paramRestaurantId = searchParams.get("restaurantId");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tab, setTab] = useState("overview");
+  const [overviewPeriod, setOverviewPeriod] = useState<7 | 30>(7);
   const [newItemOpen, setNewItemOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<UIMenuItem | null>(null);
   const [newTableOpen, setNewTableOpen] = useState(false);
@@ -193,26 +193,30 @@ export default function Dashboard() {
   const restaurantsPoll = usePollAction<unknown[]>(
     api.restaurants.listMine,
     {},
-    undefined,
+    60_000,
     !newRestaurantOpen,
   );
+  const canViewRestaurantPlan = isOwner || staffContext?.role === "manager";
+  const planScope = selectedId ? { restaurantId: selectedId } : isOwner ? {} : null;
   const planPoll        = usePollAction<PlanInfo>(
     api.plans.effective,
-    {},
-    undefined,
-    !newRestaurantOpen && isOwner,
+    planScope,
+    60_000,
+    !newRestaurantOpen && canViewRestaurantPlan,
   );
-  const membersPoll     = usePollAction<unknown[]>(api.restaurants.listMembers, selectedId ? { restaurantId: selectedId } : null);
-  const kpisPoll        = usePollAction<UIKpis>(api.restaurants.kpis, selectedId ? { restaurantId: selectedId } : null);
-  const ordersPoll      = usePollAction<unknown[]>(api.orders.listRecent, selectedId ? { restaurantId: selectedId, limit: 25 } : null);
-  const menuPoll        = usePollAction<unknown[]>(api.menu.listItems, selectedId ? { restaurantId: selectedId } : null);
-  const categoriesPoll  = usePollAction<unknown[]>(api.menu.listCategories, selectedId ? { restaurantId: selectedId } : null);
-  const tablesPoll      = usePollAction<unknown[]>(api.tables.list, selectedId ? { restaurantId: selectedId } : null);
-  const tableUsagePoll  = usePollAction<{ count: number; max: number; canAdd: boolean }>(api.tables.usage, selectedId ? { restaurantId: selectedId } : null);
-  const auditPoll       = usePollAction<unknown[]>(api.audit.listByRestaurant, selectedId ? { restaurantId: selectedId } : null);
+  // Keep the overview live, but only poll detailed data while its section is open.
+  // This avoids keeping every owner dashboard query active in parallel.
+  const membersPoll     = usePollAction<unknown[]>(api.restaurants.listMembers, selectedId ? { restaurantId: selectedId } : null, 30_000, tab === "overview" || tab === "staff");
+  const kpisPoll        = usePollAction<UIKpis>(api.restaurants.kpis, selectedId ? { restaurantId: selectedId, period: overviewPeriod } : null, 30_000, tab === "overview");
+  const ordersPoll      = usePollAction<unknown[]>(api.orders.listRecent, selectedId ? { restaurantId: selectedId, limit: 25 } : null, 15_000, tab === "overview" || tab === "orders");
+  const menuPoll        = usePollAction<unknown[]>(api.menu.listItems, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "menu" || tab === "stock");
+  const categoriesPoll  = usePollAction<unknown[]>(api.menu.listCategories, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "menu");
+  const tablesPoll      = usePollAction<unknown[]>(api.tables.list, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "tables");
+  const tableUsagePoll  = usePollAction<{ count: number; max: number; canAdd: boolean }>(api.tables.usage, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "tables");
+  const auditPoll       = usePollAction<unknown[]>(api.audit.listByRestaurant, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "audit");
   const suggestionsPoll = usePollAction<{suggestions:{type:string;text:string}[];generatedAt:string}>(api.suggestions.owner, selectedId ? {restaurantId:selectedId}:null, 60_000, tab === "suggestions" && Boolean(planPoll.data?.hasAiSuggestions));
   const permissionsPoll = usePollAction<{user_id:string;full_name:string;role:string;permissions:Record<string,boolean>}[]>(api.permissions.list, selectedId ? {restaurantId:selectedId}:null, 30_000, tab === "permissions" && Boolean(planPoll.data?.hasCustomPermissions));
-  const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, Boolean(planPoll.data?.hasDelivery));
+  const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -520,7 +524,7 @@ export default function Dashboard() {
           </DropdownMenu>
         </div>
 
-        <div className="px-3 pt-5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-5">
           <p className="px-3 pb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
             Gestion
           </p>
@@ -545,7 +549,7 @@ export default function Dashboard() {
           </nav>
         </div>
 
-        <div className="mt-auto border-t p-4">
+        <div className="mt-auto shrink-0 border-t p-4">
           <p className="truncate text-xs font-medium">{staffContext?.fullName ?? user?.name ?? roleLabel}</p>
           <p className="truncate text-[11px] text-muted-foreground" title={staffContext?.email ?? user?.email ?? undefined}>
             {staffContext?.email ?? user?.email}
@@ -676,7 +680,7 @@ export default function Dashboard() {
                 {
                   label: "Chiffre d’affaires",
                   value: kpisPoll.data ? formatFcfa(kpisPoll.data.revenueTodayFcfa) : "—",
-                  detail: `${kpisPoll.data?.ordersToday ?? 0} commandes aujourd’hui`,
+                  detail: `${kpisPoll.data?.ordersToday ?? 0} commandes · ${(() => { const today = kpisPoll.data?.revenueTodayFcfa ?? 0; const yesterday = kpisPoll.data?.revenueYesterdayFcfa ?? 0; return yesterday === 0 ? (today > 0 ? "nouveau vs hier" : "stable vs hier") : `${today >= yesterday ? "+" : ""}${Math.round(((today - yesterday) / yesterday) * 100)}% vs hier`; })()}`,
                   icon: Wallet,
                   iconClass: "bg-primary/10 text-primary",
                 },
@@ -690,7 +694,7 @@ export default function Dashboard() {
                 {
                   label: "Commandes actives",
                   value: String(kpisPoll.data?.activeOrders ?? 0),
-                  detail: "À traiter",
+                  detail: `${kpisPoll.data?.ordersToday ?? 0} commandes aujourd’hui · ${(() => { const today = kpisPoll.data?.ordersToday ?? 0; const yesterday = kpisPoll.data?.ordersYesterday ?? 0; return yesterday === 0 ? (today > 0 ? "nouveau vs hier" : "stable vs hier") : `${today >= yesterday ? "+" : ""}${Math.round(((today - yesterday) / yesterday) * 100)}% vs hier`; })()}`,
                   icon: ClipboardList,
                   iconClass: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
                 },
@@ -717,11 +721,49 @@ export default function Dashboard() {
               ))}
             </div>
 
+            {/* Actionable alerts */}
+            {(() => {
+              const attention = kpisPoll.data?.attention;
+              const alertItems = [
+                { key: "orders", label: "Commandes à confirmer", count: attention?.pendingOrders ?? 0, icon: AlertTriangle, action: () => setTab("orders"), visible: true },
+                { key: "stock", label: "Articles sous le seuil", count: attention?.lowStockItems ?? 0, icon: PackageSearch, action: () => setTab("stock"), visible: Boolean(planInfo?.hasInventory) },
+                { key: "delivery", label: "Livraisons à suivre", count: attention?.deliveriesToFollow ?? 0, icon: Truck, action: () => setTab("livraison"), visible: Boolean(planInfo?.hasDelivery) },
+              ].filter((item) => item.visible);
+              const hasAlerts = alertItems.some((item) => item.count > 0);
+              return (
+                <section className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02] sm:p-5" aria-label="Points à suivre">
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-semibold">À suivre aujourd’hui</p>
+                      <p className="mt-1 text-xs text-muted-foreground">Les éléments qui peuvent demander une action.</p>
+                    </div>
+                    {hasAlerts && <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">{alertItems.reduce((sum, item) => sum + item.count, 0)} à suivre</Badge>}
+                  </div>
+                  {!kpisPoll.data ? <Skeleton className="h-14" /> : hasAlerts ? (
+                    <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                      {alertItems.filter((item) => item.count > 0).map(({ key, label, count, icon: Icon, action }) => (
+                        <button key={key} type="button" onClick={action} className="flex items-center gap-3 rounded-lg border border-amber-200/80 bg-amber-50/50 p-3 text-left transition-colors hover:bg-amber-50 dark:border-amber-900/60 dark:bg-amber-950/20 dark:hover:bg-amber-950/40">
+                          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300"><Icon className="size-4" /></span>
+                          <span className="min-w-0 flex-1"><span className="block text-xs font-medium">{label}</span><span className="mt-0.5 block text-[11px] text-muted-foreground">Ouvrir le module concerné</span></span>
+                          <span className="text-lg font-bold tabular-nums">{count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : <p className="rounded-lg bg-emerald-500/5 px-3 py-3 text-xs text-emerald-700 dark:text-emerald-300">Rien à signaler pour le moment.</p>}
+                </section>
+              );
+            })()}
+
             {/* Revenue chart */}
             <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02] sm:p-5">
-              <div className="mb-4">
-                <p className="text-sm font-semibold">Évolution du chiffre d’affaires</p>
-                <p className="mt-1 text-xs text-muted-foreground">Sur les 7 derniers jours</p>
+              <div className="mb-2 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-semibold">Évolution du chiffre d’affaires</p>
+                  <p className="mt-1 text-xs text-muted-foreground">Ventes et nombre de commandes par jour</p>
+                </div>
+                <div className="flex w-fit rounded-lg border bg-muted/40 p-1" aria-label="Période du graphique">
+                  {([7, 30] as const).map((days) => <Button key={days} size="sm" variant={overviewPeriod === days ? "secondary" : "ghost"} className="h-7 px-3 text-xs" onClick={() => setOverviewPeriod(days)}>{days} jours</Button>)}
+                </div>
               </div>
               {kpisPoll.data ? <RevenueBars data={kpisPoll.data.revenueSeries} /> : <Skeleton className="h-40" />}
             </div>
@@ -775,7 +817,7 @@ export default function Dashboard() {
               {/* Top plats */}
               <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm shadow-black/[0.02]">
                 <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold">
-                  <Star className="size-3.5 text-muted-foreground" /> Top plats
+                  <Star className="size-3.5 text-muted-foreground" /> Plats populaires · {overviewPeriod} jours
                 </p>
                 {kpisPoll.data?.topItems ? (
                   kpisPoll.data.topItems.length > 0 ? (
@@ -892,45 +934,29 @@ export default function Dashboard() {
                 <Plus className="size-3.5" /> Ajouter un plat
               </Button>
             </div>
-            <div className="rounded-lg border border-border bg-card">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="text-xs">Plat</TableHead>
-                    <TableHead className="text-xs">Catégorie</TableHead>
-                    <TableHead className="text-right text-xs">Prix</TableHead>
-                    <TableHead className="text-right text-xs">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {menuItems.map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell>
-                        <div className="flex items-center gap-2.5">
-                          <div className="size-9 shrink-0 overflow-hidden rounded-md border border-border bg-muted flex items-center justify-center">
-                            {item.imageUrl ? <img src={item.imageUrl} alt={item.name} className="size-full object-cover" /> : <UtensilsCrossed className="size-4 text-muted-foreground/40" />}
-                          </div>
-                          <div>
-                            <p className="text-xs font-medium">{item.name}</p>
-                            {!item.isAvailable && <span className="text-[10px] text-muted-foreground">Épuisé</span>}
-                          </div>
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">{categories.find((c) => c.id === item.categoryId)?.name ?? "—"}</TableCell>
-                      <TableCell className="text-right text-xs font-semibold">{formatFcfa(item.priceFcfa)}</TableCell>
-                      <TableCell>
-                        <div className="flex justify-end gap-1">
-                          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setEditingItem(item)}><Pencil className="size-3" /></Button>
-                          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => run(() => updateItem({ itemId: item.id, isAvailable: !item.isAvailable }), item.isAvailable ? "Épuisé." : "Remis en vente.")}>{item.isAvailable ? "Épuiser" : "Remettre"}</Button>
-                          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-destructive" onClick={() => run(() => deleteItem({ itemId: item.id }), "Retiré.")}>Retirer</Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-              {menuItems.length === 0 && <div className="py-10"><EmptyState title="Menu vide" hint="Ajoutez vos premiers plats." /></div>}
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {menuItems.map((item) => (
+                <Card key={item.id} className="overflow-hidden border-border/70 transition-shadow hover:shadow-md">
+                  <div className="flex items-start gap-3 p-3.5">
+                    <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-muted">
+                      {item.imageUrl ? <img src={item.imageUrl} alt={item.name} className="size-full object-cover" /> : <UtensilsCrossed className="size-5 text-muted-foreground/50" />}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0"><h3 className="truncate text-sm font-semibold">{item.name}</h3><p className="mt-0.5 truncate text-xs text-muted-foreground">{categories.find((category) => category.id === item.categoryId)?.name ?? "Sans catégorie"}</p></div>
+                        <Badge variant={item.isAvailable ? "secondary" : "outline"} className={item.isAvailable ? "bg-emerald-500/10 text-emerald-700" : "text-muted-foreground"}>{item.isAvailable ? "Disponible" : "Épuisé"}</Badge>
+                      </div>
+                      <p className="mt-3 text-base font-bold text-primary">{formatFcfa(item.priceFcfa)}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-2">
+                    <Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setEditingItem(item)}><Pencil className="mr-1.5 size-3.5" />Modifier</Button>
+                    <div className="flex items-center gap-1"><Button size="sm" variant="outline" className="h-8 px-2.5 text-xs" onClick={() => run(() => updateItem({ itemId: item.id, isAvailable: !item.isAvailable }), item.isAvailable ? "Épuisé." : "Remis en vente.")}>{item.isAvailable ? "Épuiser" : "Remettre"}</Button><Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs text-destructive hover:text-destructive" onClick={() => run(() => deleteItem({ itemId: item.id }), "Retiré.")}>Retirer</Button></div>
+                  </div>
+                </Card>
+              ))}
             </div>
+            {menuItems.length === 0 && <div className="rounded-xl border border-dashed py-10"><EmptyState title="Menu vide" hint="Ajoutez vos premiers plats." /></div>}
           </TabsContent>
 
           {/* ── Tables ───────────────────────────────────────────────── */}
@@ -982,8 +1008,9 @@ export default function Dashboard() {
               </div>
               <Button size="sm" disabled={planInfo?.readOnly || Boolean(planInfo && planInfo.maxUsersPerRestaurant >= 0 && billableStaffCount >= planInfo.maxUsersPerRestaurant)} onClick={() => setNewStaffOpen(true)}><Plus className="size-3.5" /> Ajouter</Button>
             </div>
+            <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-3">
             {members.map((m) => (
-              <div key={m.id} className="flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3">
+              <div key={m.id} className="flex min-w-0 items-start gap-3 rounded-xl border border-border/70 bg-card p-4 shadow-sm transition-shadow hover:shadow-md">
                 <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-bold text-muted-foreground">
                   {m.avatarUrl ? <img src={m.avatarUrl} alt={m.fullName} className="size-9 rounded-full object-cover" /> : m.fullName?.split(" ").map(n => n[0]).join("").toUpperCase().slice(0, 2)}
                 </div>
@@ -1022,6 +1049,7 @@ export default function Dashboard() {
                 </div>
               </div>
             ))}
+            </div>
             {members.length === 0 && <EmptyState title="Aucun membre" hint="Ajoutez serveurs, caissiers et cuisiniers." />}
           </TabsContent>
 
@@ -1045,7 +1073,7 @@ export default function Dashboard() {
                         <DriverMap drivers={drivers} center={center} height={380} />
                         {drivers.length === 0 && <p className="mt-3 text-center text-xs text-muted-foreground">Aucun livreur actif.</p>}
                       </div>
-                      <DeliveriesView restaurantId={activeId} context={staffContext || fakeContext} embedded />
+                      <DeliveriesView restaurantId={activeId} context={staffContext || fakeContext} embedded trackLocation={false} />
                     </div>
                   );
                 })()
@@ -1091,7 +1119,7 @@ export default function Dashboard() {
           {/* ── Audit ────────────────────────────────────────────────── */}
           <TabsContent value="audit" className="mt-5 space-y-2">
             {auditLogs.map((log) => (
-              <div key={log.id} className="flex items-start justify-between gap-4 rounded-lg border border-border bg-card px-4 py-3">
+              <div key={log.id} className="flex items-start justify-between gap-4 rounded-xl border border-border/70 bg-card px-4 py-3 shadow-sm">
                 <div>
                   <p className="text-xs font-semibold">{log.action}</p>
                   <p className="text-[10px] text-muted-foreground">{log.metadata ?? ""}</p>

@@ -1,15 +1,42 @@
 import { handle } from "@hono/node-server/vercel";
+import { createRequire } from "node:module";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createApp, type Env } from "../server/index.js";
+import { createApp, type DatabaseQueryExecutor, type Env } from "../server/index.js";
 
 let app: ReturnType<typeof createApp>["app"] | undefined;
-let schemaReady: Promise<void> | undefined;
+
+type PgPool = {
+  query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
+  on: (event: "error", listener: (error: Error) => void) => void;
+};
+
+type VercelGlobals = typeof globalThis & { __chopmboaPgPool?: PgPool };
+
+function getDatabasePool(connectionString: string): PgPool {
+  const runtime = globalThis as VercelGlobals;
+  if (!runtime.__chopmboaPgPool) {
+    const { Pool } = createRequire(import.meta.url)("pg") as {
+      Pool: new (options: Record<string, unknown>) => PgPool;
+    };
+    const pool = new Pool({
+      connectionString,
+      max: 5,
+      idleTimeoutMillis: 5_000,
+      connectionTimeoutMillis: 10_000,
+      keepAlive: true,
+      allowExitOnIdle: true,
+    });
+    pool.on("error", (error) => console.error("[Vercel PostgreSQL pool] Idle connection error:", error));
+    runtime.__chopmboaPgPool = pool;
+  }
+  return runtime.__chopmboaPgPool;
+}
 
 export default async function vercelHandler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = process.env.DATABASE_URL?.replace(/^"|"$/g, "");
   const jwtSecret = process.env.JWT_SECRET;
   if (!databaseUrl || !jwtSecret) {
     const missingEnv = [
@@ -25,34 +52,25 @@ export default async function vercelHandler(
     return;
   }
 
-  try {
-    if (!app || !schemaReady) {
-      const env: Env = {
-        DATABASE_URL: databaseUrl,
-        JWT_SECRET: jwtSecret,
-        VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY,
-        VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
-        VAPID_EMAIL: process.env.VAPID_EMAIL,
-        RESEND_API_KEY: process.env.RESEND_API_KEY,
-        EMAIL_FROM: process.env.EMAIL_FROM,
-        APP_URL: process.env.APP_URL,
-        SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
-        SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
-      };
-      const instance = createApp(env);
-      app = instance.app;
-      schemaReady = instance.ensureSchema();
-    }
-
-    await schemaReady;
-  } catch (error) {
-    app = undefined;
-    schemaReady = undefined;
-    console.error("[Vercel API] Initialization failed:", error);
-    response.statusCode = 500;
-    response.setHeader("Content-Type", "application/json; charset=utf-8");
-    response.end(JSON.stringify({ error: "Initialisation de l'API impossible." }));
-    return;
+  if (!app) {
+    const env: Env = {
+      DATABASE_URL: databaseUrl,
+      JWT_SECRET: jwtSecret,
+      VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
+      VAPID_EMAIL: process.env.VAPID_EMAIL,
+      RESEND_API_KEY: process.env.RESEND_API_KEY,
+      EMAIL_FROM: process.env.EMAIL_FROM,
+      APP_URL: process.env.APP_URL,
+      SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
+      SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
+    };
+    const pool = getDatabasePool(databaseUrl);
+    const queryExecutor: DatabaseQueryExecutor = async (query, params) => {
+      const result = await pool.query(query, params);
+      return result.rows;
+    };
+    app = createApp(env, queryExecutor).app;
   }
 
   const incomingUrl = new URL(
@@ -71,12 +89,5 @@ export default async function vercelHandler(
     request.url = `${incomingUrl.pathname}${incomingUrl.search}`;
   }
 
-  const api = app;
-  if (!api) {
-    response.statusCode = 500;
-    response.end("Initialisation de l'API impossible.");
-    return;
-  }
-
-  await handle(api)(request, response);
+  await handle(app)(request, response);
 }

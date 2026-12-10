@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "npm run build && node --env-file=.env --experimental-strip-types server/node-server.ts",
     "dev:cf": "wrangler pages dev dist --compatibility-flag=nodejs_compat",
+    "db:migrate:vercel": "node --env-file=.env.vercel.local --experimental-strip-types server/migrate.ts",
     "build": "vite build",
     "lint": "eslint .",
     "format": "prettier --write .",
