@@ -2,6 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NoWorkspace, RoleShell } from "@/components/RoleShell";
+import { DeliveryTrackingMap, type LiveRoute } from "@/components/delivery/DriverMap";
 import { usePollAction } from "@/hooks/use-poll";
 import { useStaffContext, type StaffContext } from "@/hooks/use-staff-context";
 import { createRequestId, isTemporaryConnectionError, useAction, api } from "@/lib/neon-actions";
@@ -10,7 +11,8 @@ import { formatFcfa, formatTime, ORDER_TYPE_LABELS, PAYMENT_METHOD_LABELS } from
 import {
   Bike, Check, ChefHat, CircleCheck, Clock, CookingPot, Loader2,
   Minus, Plus, Receipt, Search, Trash2, Utensils,
-  Coins, Percent, CheckCircle2,
+  Coins, Percent, CheckCircle2, Phone, MapPin, FileText,
+  PackageCheck, TrendingUp, User, ChevronDown, AlertCircle, Navigation,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -20,7 +22,11 @@ interface ActiveOrder {
   id: string; order_number: string; status: string;
   order_type: "dine_in" | "delivery"; payment_method: "cash" | "mobile_money";
   payment_status: "pending" | "paid"; total_fcfa: number;
-  customer_name: string | null; delivery_address: string | null;
+  customer_name: string | null; customer_phone?: string | null;
+  delivery_address: string | null; delivery_note?: string | null;
+  dispatched_at?: string | null; delivery_driver_id?: string | null;
+  delivery_driver_name?: string | null;
+  route_distance_m?: number | null; route_duration_s?: number | null;
   table_id: string | null; created_at: string | Date;
   items: { id: string; quantity: number; item_name: string; menu_item_id: string; price_fcfa: number; notes: string | null; kitchen_status?: "pending"|"in_progress"|"ready"; station_id?:string|null; station_name?:string|null }[];
 }
@@ -167,7 +173,7 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
   const tablesPoll      = usePollAction<any[]>(api.tables.list,          { restaurantId });
   const markPaid        = useAction(api.orders.markPaid);
   const setStatus       = useAction(api.orders.setStatus);
-  const createOrder     = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; customerName?: string; paymentMethod: "cash" | "mobile_money"; items: { menuItemId: string; quantity: number }[] }, { id: string; order_number: string }>(api.orders.create);
+  const createOrder     = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; customerName?: string; customerPhone?: string; deliveryAddress?: string; deliveryNote?: string; paymentMethod: "cash" | "mobile_money"; items: { menuItemId: string; quantity: number }[] }, { id: string; order_number: string }>(api.orders.create);
 
   const [mode, setMode]   = useState<"terminal" | "tickets">("terminal");
   const [cart, setCart]   = useState<Record<string, { id: string; name: string; price_fcfa: number; quantity: number }>>({});
@@ -177,6 +183,9 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
   const [orderType, setOrderType]     = useState<"dine_in" | "delivery">("dine_in");
   const [tableId, setTableId]         = useState("");
   const [customerName, setCustomerName] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [deliveryAddress, setDeliveryAddress] = useState("");
+  const [deliveryNote, setDeliveryNote] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "mobile_money">("cash");
   const [discount, setDiscount]       = useState(0);
   const [cashReceived, setCashReceived] = useState("");
@@ -221,7 +230,7 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
     if (editingId) return;
     setCart(p => { const q = (p[id]?.quantity ?? 0) + d; if (q <= 0) { const n = { ...p }; delete n[id]; return n; } return { ...p, [id]: { ...p[id], quantity: q } }; });
   };
-  const clearCart = () => { checkoutRequest.current = null; setCart({}); setDiscount(0); setCashReceived(""); setCustomerName(""); setTableId(""); setEditingId(null); setEditingNumber(null); };
+  const clearCart = () => { checkoutRequest.current = null; setCart({}); setDiscount(0); setCashReceived(""); setCustomerName(""); setCustomerPhone(""); setDeliveryAddress(""); setDeliveryNote(""); setTableId(""); setEditingId(null); setEditingNumber(null); };
 
   const loadTicket = (o: ActiveOrder) => {
     const c: typeof cart = {};
@@ -239,13 +248,14 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
   const handleCheckout = async () => {
     if (Object.keys(cart).length === 0) { toast.error("Panier vide."); return; }
     if (orderType === "dine_in" && !tableId && !editingId) { toast.error("Sélectionnez une table."); return; }
+    if (orderType === "delivery" && !editingId && !deliveryAddress.trim()) { toast.error("Renseignez l’adresse de livraison."); return; }
     setCheckoutPending(true);
     try {
       if (editingId) {
         await markPaid({ orderId: editingId });
         setThankYou({ orderNumber: editingNumber ?? "", amount: totalToPay });
       } else {
-        const basePayload = { restaurantId, orderType, tableId: orderType === "dine_in" ? tableId : undefined, customerName: customerName.trim() || undefined, paymentMethod, items: Object.values(cart).map(l => ({ menuItemId: l.id, quantity: l.quantity })) };
+        const basePayload = { restaurantId, orderType, tableId: orderType === "dine_in" ? tableId : undefined, customerName: customerName.trim() || undefined, customerPhone: customerPhone.trim() || undefined, deliveryAddress: orderType === "delivery" ? deliveryAddress.trim() || undefined : undefined, deliveryNote: deliveryNote.trim() || undefined, paymentMethod, items: Object.values(cart).map(l => ({ menuItemId: l.id, quantity: l.quantity })) };
         const signature = JSON.stringify(basePayload);
         if (checkoutRequest.current?.signature !== signature) checkoutRequest.current = { signature, requestId: createRequestId() };
         const requestId = checkoutRequest.current.requestId;
@@ -427,7 +437,7 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
                   <button key={t} disabled={!!editingId} onClick={() => !editingId && setOrderType(t as any)}
                     className={["rounded px-2 py-1 font-medium transition-colors",
                       orderType === t ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"].join(" ")}>
-                    {t === "dine_in" ? "Sur place" : "À emporter"}
+                    {t === "dine_in" ? "Sur place" : "Livraison"}
                   </button>
                 ))}
               </div>
@@ -440,7 +450,12 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
                   {tables.map((t: any) => <option key={t.id} value={t.id}>Table {t.table_number}</option>)}
                 </select>
               ) : (
-                <Input value={customerName} disabled={!!editingId} onChange={e => !editingId && setCustomerName(e.target.value)} placeholder="Nom / Référence" className="h-8 text-xs" />
+                <div className="space-y-1.5">
+                  <Input value={customerName} disabled={!!editingId} onChange={e => !editingId && setCustomerName(e.target.value)} placeholder="Nom / Référence" className="h-8 text-xs" />
+                  <Input type="tel" value={customerPhone} disabled={!!editingId} onChange={e => !editingId && setCustomerPhone(e.target.value)} placeholder="Téléphone du client" className="h-8 text-xs" />
+                  <Input value={deliveryAddress} disabled={!!editingId} onChange={e => !editingId && setDeliveryAddress(e.target.value)} placeholder="Adresse de livraison (requise)" className="h-8 text-xs" />
+                  <Input value={deliveryNote} disabled={!!editingId} onChange={e => !editingId && setDeliveryNote(e.target.value)} placeholder="Instruction (ex: sonner au portail)" className="h-8 text-xs" />
+                </div>
               )}
 
               {/* Cart lines */}
@@ -705,15 +720,39 @@ export function DeliveriesPage() {
 
 export function DeliveriesView({ restaurantId, context, embedded, trackLocation = true }: { restaurantId: string; context: StaffContext; embedded?: boolean; trackLocation?: boolean }) {
   const poll         = usePollAction<ActiveOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
+  const deliveredPoll = usePollAction<{
+    id: string; order_number: string; customer_name: string | null; customer_phone: string | null;
+    delivery_address: string | null; delivery_note: string | null; total_fcfa: number;
+    payment_method: string; payment_status: string; delivery_driver_name: string | null;
+    dispatched_at: string | null; delivered_at: string | null; created_at: string;
+    route_distance_m?: number | null; route_duration_s?: number | null;
+    items: { item_name: string; quantity: number }[];
+  }[]>(api.delivery.listDelivered, { restaurantId }, 15_000);
+  const statsPoll    = usePollAction<{
+    to_prepare: number; in_kitchen: number; ready: number;
+    en_route: number; delivered_today: number; revenue_today: number; collected_today: number;
+  }>(api.delivery.stats, { restaurantId }, 15_000);
+  const driversPoll  = usePollAction<{ id: string; full_name: string; phone: string | null; avatar_url: string | null }[]>(
+    api.delivery.listDrivers, { restaurantId }, 60_000,
+  );
+
   const setStatus    = useAction(api.orders.setStatus);
   const updateLoc    = useAction(api.delivery.updateLocation);
+  const assignOrder  = useAction<{ orderId: string; restaurantId: string; driverUserId: string | null }, { ok: true }>(api.delivery.assignOrder);
+  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, trackLocation ? { restaurantId, driverUserId: context.userId } : null, 10_000, trackLocation);
+
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [gps, setGps] = useState<"idle" | "active" | "denied">("idle");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showDelivered, setShowDelivered] = useState(false);
   const watchRef     = useRef<number | null>(null);
+
+  const isManager = context.role === "owner" || context.role === "manager";
 
   const orders   = useMemo(() => (poll.data ?? []).filter(o => o.order_type === "delivery"), [poll.data]);
   const toPick   = orders.filter(o => o.status === "ready");
   const enRoute  = orders.filter(o => o.status === "out_for_delivery");
+  const stats    = statsPoll.data;
 
   const sendLoc = useCallback((pos: GeolocationPosition) => {
     void updateLoc({ restaurantId, lat: pos.coords.latitude, lng: pos.coords.longitude }).catch(() => {});
@@ -729,74 +768,324 @@ export function DeliveriesView({ restaurantId, context, embedded, trackLocation 
 
   const move = async (o: ActiveOrder, to: "out_for_delivery" | "delivered") => {
     setPendingId(o.id);
-    try { await setStatus({ orderId: o.id, status: to }); poll.refresh(); if (to === "delivered") toast.success(`${o.order_number} livrée !`); }
+    try {
+      await setStatus({ orderId: o.id, status: to });
+      poll.refresh(); statsPoll.refresh();
+      if (to === "delivered") { toast.success(`${o.order_number} livrée !`); deliveredPoll.refresh(); }
+    }
     catch (err) { toast.error(err instanceof Error ? err.message : "Erreur."); }
     finally { setPendingId(null); }
   };
 
-  const DelivCard = ({ o, label, to }: { o: ActiveOrder; label: string; to: "out_for_delivery" | "delivered" }) => (
-    <div className="rounded-lg border border-border/60 bg-card overflow-hidden">
-      <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 bg-muted/40">
-        <span className="text-xs font-bold">{o.order_number}</span>
-        <span className="text-xs font-bold text-primary">{formatFcfa(o.total_fcfa)}</span>
-      </div>
-      <div className="p-3 space-y-1.5 text-xs">
-        {o.customer_name  && <p className="text-muted-foreground">Client · <span className="font-semibold text-foreground">{o.customer_name}</span></p>}
-        {o.delivery_address && <p className="text-muted-foreground">Adresse · <span className="text-foreground">{o.delivery_address}</span></p>}
-        {(o.items || []).length > 0 && (
-          <div className="rounded-md border border-border/60 bg-muted px-2.5 py-2 space-y-0.5">
-            {o.items.map(it => (
-              <div key={it.id} className="flex justify-between text-[10px]">
-                <span>{it.quantity}× {it.item_name}</span>
-                <span className="text-muted-foreground">{formatFcfa(it.price_fcfa * it.quantity)}</span>
-              </div>
-            ))}
+  function ElapsedBadge({ since }: { since: string | Date | null }) {
+    if (!since) return null;
+    const mins = Math.floor((Date.now() - new Date(since).getTime()) / 60_000);
+    const cls = mins >= 30 ? "bg-red-500/10 text-red-600 dark:text-red-400" : mins >= 15 ? "bg-amber-500/10 text-amber-600 dark:text-amber-400" : "bg-muted text-muted-foreground";
+    return (
+      <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${cls}`}>
+        <Clock className="size-2.5" />{mins < 60 ? `${mins} min` : `${Math.floor(mins/60)}h${mins%60}`}
+      </span>
+    );
+  }
+
+  const DelivCard = ({ o }: { o: ActiveOrder }) => {
+    const isExpanded = expandedId === o.id;
+    const isEnRoute  = o.status === "out_for_delivery";
+    const to: "out_for_delivery" | "delivered" = isEnRoute ? "delivered" : "out_for_delivery";
+    const label = isEnRoute ? "Marquer livrée" : "Partir en livraison";
+    const drivers = driversPoll.data ?? [];
+    const lockedByOther = !isManager && Boolean(o.delivery_driver_id) && o.delivery_driver_id !== context.userId;
+
+    return (
+      <div className={["overflow-hidden rounded-xl border bg-card shadow-sm transition-shadow hover:shadow-md", isEnRoute ? "border-violet-200/80 dark:border-violet-900/60" : "border-emerald-200/80 dark:border-emerald-900/60"].join(" ")}>
+        {/* Header */}
+        <button
+          type="button"
+          className="flex w-full items-center justify-between border-b border-border/60 bg-muted/30 px-3 py-2.5 text-left"
+          onClick={() => setExpandedId(isExpanded ? null : o.id)}
+        >
+          <div className="flex items-center gap-2">
+            <ChevronDown className={["size-3.5 text-muted-foreground transition-transform", isExpanded ? "rotate-180" : ""].join(" ")} />
+            <span className="text-xs font-bold">{o.order_number}</span>
+            {isEnRoute && <ElapsedBadge since={o.dispatched_at ?? o.created_at} />}
           </div>
-        )}
-        <Button size="sm" className="w-full h-7 text-xs mt-1" disabled={pendingId === o.id} onClick={() => void move(o, to)}>
-          {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} {label}
-        </Button>
+          <div className="flex items-center gap-1.5">
+            <span className={["rounded-full px-2 py-0.5 text-[10px] font-semibold", isEnRoute ? "bg-violet-500/10 text-violet-700 dark:text-violet-300" : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"].join(" ")}>
+              {isEnRoute ? "En route" : "Prête"}
+            </span>
+            {/* Statut paiement */}
+            <span className={["rounded-full px-2 py-0.5 text-[10px] font-semibold", o.payment_status === "paid" ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-amber-500/10 text-amber-700 dark:text-amber-300"].join(" ")}>
+              {o.payment_status === "paid" ? "Payé" : "À encaisser"}
+            </span>
+          </div>
+        </button>
+
+        <div className="p-3 space-y-2 text-xs">
+          {/* Client + téléphone */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {o.customer_name && (
+              <span className="flex items-center gap-1 text-muted-foreground">
+                <User className="size-3" />
+                <span className="font-medium text-foreground">{o.customer_name}</span>
+              </span>
+            )}
+            {o.customer_phone && (
+              <a href={`tel:${o.customer_phone}`}
+                className="flex items-center gap-1 rounded-md border border-border px-2 py-0.5 font-medium text-primary hover:bg-primary/5"
+                onClick={e => e.stopPropagation()}>
+                <Phone className="size-3" />{o.customer_phone}
+              </a>
+            )}
+          </div>
+
+          {/* Adresse */}
+          {o.delivery_address && (
+            <p className="flex items-start gap-1.5 text-muted-foreground">
+              <MapPin className="mt-0.5 size-3 shrink-0" />
+              <span className="text-foreground">{o.delivery_address}</span>
+            </p>
+          )}
+
+          {/* Distance / durée estimées */}
+          {(o.route_distance_m != null || o.route_duration_s != null) && (
+            <p className="flex items-center gap-1 text-[10px] text-muted-foreground">
+              <Navigation className="size-3" />
+              {o.route_distance_m != null && `≈ ${(o.route_distance_m / 1000).toFixed(1)} km`}
+              {o.route_distance_m != null && o.route_duration_s != null && " · "}
+              {o.route_duration_s != null && `≈ ${Math.round(o.route_duration_s / 60)} min`}
+            </p>
+          )}
+
+          {/* Note livraison */}
+          {o.delivery_note && (
+            <p className="flex items-start gap-1.5 rounded-md bg-amber-50 px-2 py-1.5 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+              <FileText className="mt-0.5 size-3 shrink-0" />
+              <span>{o.delivery_note}</span>
+            </p>
+          )}
+
+          {/* Articles (expand) */}
+          {isExpanded && o.items.length > 0 && (
+            <div className="rounded-md border border-border/60 bg-muted px-2.5 py-2 space-y-0.5">
+              {o.items.map(it => (
+                <div key={it.id} className="flex justify-between text-[10px]">
+                  <span><span className="font-bold text-primary">{it.quantity}×</span> {it.item_name}</span>
+                  <span className="text-muted-foreground">{formatFcfa(it.price_fcfa * it.quantity)}</span>
+                </div>
+              ))}
+              <div className="flex justify-end border-t pt-1">
+                <span className="text-[10px] font-bold">{formatFcfa(o.total_fcfa)}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Attribution livreur (manager seulement) */}
+          {isManager && drivers.length > 0 && (
+            <div className="flex items-center gap-2">
+              <User className="size-3 shrink-0 text-muted-foreground" />
+              <select
+                className="h-7 flex-1 rounded-md border border-input bg-background px-2 text-xs focus:outline-none"
+                value={o.delivery_driver_id ?? ""}
+                onChange={async (e) => {
+                  try {
+                    await assignOrder({ orderId: o.id, restaurantId, driverUserId: e.target.value || null });
+                    toast.success("Livreur assigné.");
+                    poll.refresh();
+                  } catch (err) { toast.error(err instanceof Error ? err.message : "Erreur."); }
+                }}
+              >
+                <option value="">— Assigner un livreur —</option>
+                {drivers.map(d => (
+                  <option key={d.id} value={d.id}>{d.full_name}</option>
+                ))}
+              </select>
+              {o.delivery_driver_name && !o.delivery_driver_id && (
+                <span className="text-[10px] text-muted-foreground">{o.delivery_driver_name}</span>
+              )}
+            </div>
+          )}
+
+          {/* Attribution (livreur) */}
+          {!isManager && o.delivery_driver_id && (
+            o.delivery_driver_id === context.userId ? (
+              <p className="text-[10px]">
+                <span className="rounded-full bg-primary/10 px-2 py-0.5 font-semibold text-primary">Assignée à moi</span>
+              </p>
+            ) : (
+              <p className="text-[10px] text-muted-foreground">
+                Assignée à <span className="font-medium text-foreground">{o.delivery_driver_name ?? "un autre livreur"}</span>
+              </p>
+            )
+          )}
+          {!isManager && !o.delivery_driver_id && (
+            <p className="text-[10px] text-muted-foreground">Non assignée — tu peux la prendre.</p>
+          )}
+
+          {/* CTA */}
+          <div className="flex items-center gap-2 pt-0.5">
+            <span className="text-xs font-bold text-primary flex-1">{formatFcfa(o.total_fcfa)}</span>
+            <Button size="sm" className={["h-7 text-xs", isEnRoute ? "bg-emerald-600 hover:bg-emerald-700 text-white" : ""].join(" ")}
+              disabled={pendingId === o.id || lockedByOther}
+              title={lockedByOther ? "Cette course est assignée à un autre livreur" : undefined}
+              onClick={() => void move(o, to)}>
+              {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} {label}
+            </Button>
+          </div>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const inner = (
     <div className="space-y-5">
-      {/* GPS status */}
-      {trackLocation && <div className={["flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
-        gps === "active"  ? "border-emerald-200 bg-emerald-50/50 text-emerald-700" :
-        gps === "denied"  ? "border-red-200 bg-red-50/50 text-destructive" :
-                            "border-border bg-muted/40 text-muted-foreground"].join(" ")}>
-        <span>{gps === "active" ? "📡" : gps === "denied" ? "❌" : "⏳"}</span>
-        {gps === "active" && `Position partagée avec ${context.primaryRestaurantName ?? "le restaurant"}`}
-        {gps === "denied" && "GPS refusé — activez la localisation"}
-        {gps === "idle"   && "Demande de localisation en cours…"}
-      </div>}
+      {/* GPS status (livreur uniquement) */}
+      {trackLocation && (
+        <div className={["flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
+          gps === "active"  ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300" :
+          gps === "denied"  ? "border-red-200 bg-red-50/50 text-destructive" :
+          "border-border bg-muted/40 text-muted-foreground"].join(" ")}>
+          <span>{gps === "active" ? "📡" : gps === "denied" ? "❌" : "⏳"}</span>
+          {gps === "active" && `Position partagée avec ${context.primaryRestaurantName ?? "le restaurant"}`}
+          {gps === "denied" && "GPS refusé — activez la localisation pour partager votre position"}
+          {gps === "idle"   && "Demande de localisation en cours…"}
+        </div>
+      )}
+
+      {/* Mon itinéraire (livreur) */}
+      {trackLocation && liveRoutePoll.data?.order && (
+        <div className="rounded-lg border border-border bg-card p-3">
+          <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
+            <Navigation className="size-3.5 text-primary" />
+            Mon itinéraire · {liveRoutePoll.data.order.orderNumber}
+          </p>
+          <DeliveryTrackingMap route={liveRoutePoll.data} height={320} />
+          <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
+            <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#2563eb]" />Route restaurant → client</span>
+            <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#f97316]" />Ma route</span>
+            <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#64748b]" />Chemin parcouru</span>
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {liveRoutePoll.data.destination ? `Client : ${liveRoutePoll.data.destination.label}` : "Adresse du client non localisée."}
+            {liveRoutePoll.data.nextRoute ? ` · reste ${(liveRoutePoll.data.nextRoute.distanceM / 1000).toFixed(1)} km (${Math.round(liveRoutePoll.data.nextRoute.durationS / 60)} min)` : ""}
+          </p>
+        </div>
+      )}
+
+      {/* Compteurs synthèse */}
+      {stats && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          {[
+            { label: "À préparer",   count: (stats.to_prepare ?? 0) + (stats.in_kitchen ?? 0), color: "text-amber-700 dark:text-amber-300" },
+            { label: "Prêtes",       count: stats.ready ?? 0,           color: "text-emerald-700 dark:text-emerald-300" },
+            { label: "En route",     count: stats.en_route ?? 0,        color: "text-violet-700 dark:text-violet-300" },
+            { label: "Livrées auj.", count: stats.delivered_today ?? 0, color: "text-sky-700 dark:text-sky-300" },
+          ].map(({ label, count, color }) => (
+            <div key={label} className="flex flex-col items-start rounded-xl border border-border/70 bg-card p-3 shadow-sm">
+              <span className={`text-xl font-bold tabular-nums ${color}`}>{count}</span>
+              <span className="mt-0.5 text-[11px] text-muted-foreground">{label}</span>
+            </div>
+          ))}
+          <div className="col-span-2 flex flex-col items-start rounded-xl border border-border/70 bg-card p-3 shadow-sm sm:col-span-1 lg:col-span-2">
+            <span className="text-xl font-bold tabular-nums text-primary">{formatFcfa(stats.revenue_today ?? 0)}</span>
+            <span className="mt-0.5 text-[11px] text-muted-foreground">CA livraisons du jour</span>
+          </div>
+        </div>
+      )}
 
       {/* À récupérer */}
       <section>
         <div className="mb-2 flex items-center gap-2">
-          <Utensils className="size-3.5 text-orange-500" />
-          <span className="text-xs font-semibold uppercase tracking-wide text-orange-600">À récupérer</span>
-          <span className="rounded-full bg-orange-100 px-2 py-0.5 text-[10px] font-bold text-orange-700">{toPick.length}</span>
+          <Utensils className="size-3.5 text-emerald-500" />
+          <span className="text-xs font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">Prêtes à partir</span>
+          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">{toPick.length}</span>
         </div>
         <div className="grid gap-3 md:grid-cols-2">
-          {toPick.map(o => <DelivCard key={o.id} o={o} label="Partir en livraison" to="out_for_delivery" />)}
-          {toPick.length === 0 && <p className="text-xs text-muted-foreground">Rien à récupérer.</p>}
+          {toPick.map(o => <DelivCard key={o.id} o={o} />)}
+          {toPick.length === 0 && <p className="rounded-lg border border-dashed p-4 text-xs text-muted-foreground">Rien à récupérer pour le moment.</p>}
         </div>
       </section>
 
       {/* En route */}
       <section>
         <div className="mb-2 flex items-center gap-2">
-          <Bike className="size-3.5 text-blue-500" />
-          <span className="text-xs font-semibold uppercase tracking-wide text-blue-600">En route</span>
-          <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-700">{enRoute.length}</span>
+          <Bike className="size-3.5 text-violet-500" />
+          <span className="text-xs font-semibold uppercase tracking-wide text-violet-600 dark:text-violet-400">En route</span>
+          <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-700 dark:bg-violet-950/40 dark:text-violet-300">{enRoute.length}</span>
+          {enRoute.some(o => minutesSince(o.dispatched_at ?? o.created_at) >= 30) && (
+            <span className="flex items-center gap-1 text-[10px] text-red-600">
+              <AlertCircle className="size-3" />Retard détecté
+            </span>
+          )}
         </div>
         <div className="grid gap-3 md:grid-cols-2">
-          {enRoute.map(o => <DelivCard key={o.id} o={o} label="Marquer livrée" to="delivered" />)}
-          {enRoute.length === 0 && <p className="text-xs text-muted-foreground">Aucune course en cours.</p>}
+          {enRoute.map(o => <DelivCard key={o.id} o={o} />)}
+          {enRoute.length === 0 && <p className="rounded-lg border border-dashed p-4 text-xs text-muted-foreground">Aucune course en cours.</p>}
         </div>
+      </section>
+
+      {/* Livrées aujourd'hui */}
+      <section>
+        <button
+          type="button"
+          className="mb-2 flex w-full items-center gap-2"
+          onClick={() => setShowDelivered(v => !v)}
+        >
+          <PackageCheck className="size-3.5 text-sky-500" />
+          <span className="text-xs font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">Livrées aujourd'hui</span>
+          <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">{deliveredPoll.data?.length ?? 0}</span>
+          <span className="ml-auto mr-2 text-[10px] font-semibold text-sky-700 dark:text-sky-300">{formatFcfa(stats?.collected_today ?? 0)} encaissés</span>
+          <ChevronDown className={["size-3.5 text-muted-foreground transition-transform", showDelivered ? "rotate-180" : ""].join(" ")} />
+        </button>
+        {showDelivered && (
+          <div className="space-y-2">
+            {(deliveredPoll.data ?? []).map(o => (
+              <div key={o.id} className="overflow-hidden rounded-xl border border-border/60 bg-card">
+                <div className="flex items-center justify-between border-b border-border/60 bg-muted/30 px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold">{o.order_number}</span>
+                    {o.delivery_driver_name && (
+                      <span className="text-[10px] text-muted-foreground">· {o.delivery_driver_name}</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className={["rounded-full px-2 py-0.5 text-[10px] font-semibold", o.payment_status === "paid" ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-amber-500/10 text-amber-700 dark:text-amber-300"].join(" ")}>
+                      {o.payment_status === "paid" ? "Payé" : "À encaisser"}
+                    </span>
+                    <span className="text-xs font-bold text-primary">{formatFcfa(o.total_fcfa)}</span>
+                  </div>
+                </div>
+                <div className="p-3 text-xs space-y-1 text-muted-foreground">
+                  {o.customer_name && (
+                    <div className="flex items-center gap-1.5">
+                      <User className="size-3" />
+                      <span className="text-foreground font-medium">{o.customer_name}</span>
+                      {o.customer_phone && (
+                        <a href={`tel:${o.customer_phone}`} className="flex items-center gap-1 text-primary hover:underline">
+                          <Phone className="size-3" />{o.customer_phone}
+                        </a>
+                      )}
+                    </div>
+                  )}
+                  {o.delivery_address && (
+                    <p className="flex items-start gap-1.5">
+                      <MapPin className="mt-0.5 size-3 shrink-0" />{o.delivery_address}
+                    </p>
+                  )}
+                  {o.items.length > 0 && (
+                    <p className="text-[10px]">{o.items.map(it => `${it.quantity}× ${it.item_name}`).join(", ")}</p>
+                  )}
+                  <div className="flex items-center gap-3 text-[10px] pt-0.5">
+                    {o.dispatched_at && <span className="flex items-center gap-1"><Bike className="size-2.5" />Parti : {formatTime(new Date(o.dispatched_at).getTime())}</span>}
+                    {o.delivered_at  && <span className="flex items-center gap-1"><PackageCheck className="size-2.5" />Livré : {formatTime(new Date(o.delivered_at).getTime())}</span>}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {(deliveredPoll.data ?? []).length === 0 && (
+              <p className="rounded-lg border border-dashed p-4 text-xs text-muted-foreground">Aucune livraison terminée aujourd'hui.</p>
+            )}
+          </div>
+        )}
       </section>
     </div>
   );

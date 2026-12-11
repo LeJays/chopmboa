@@ -2,6 +2,7 @@ import { handle } from "@hono/node-server/vercel";
 import { createRequire } from "node:module";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createApp, type DatabaseQueryExecutor, type Env } from "../server/index.js";
+import { createWebPushSender } from "../server/push.js";
 
 let app: ReturnType<typeof createApp>["app"] | undefined;
 
@@ -64,13 +65,14 @@ export default async function vercelHandler(
       APP_URL: process.env.APP_URL,
       SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
       SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
+      ORS_API_KEY: process.env.ORS_API_KEY,
     };
     const pool = getDatabasePool(databaseUrl);
     const queryExecutor: DatabaseQueryExecutor = async (query, params) => {
       const result = await pool.query(query, params);
       return result.rows;
     };
-    app = createApp(env, queryExecutor).app;
+    app = createApp(env, queryExecutor, { sendPush: createWebPushSender(env) }).app;
   }
 
   const incomingUrl = new URL(

@@ -17,7 +17,8 @@ const SAFE_READ_ACTIONS = new Set([
   "superAdmin.listAccounts", "superAdmin.listRestaurants", "superAdmin.listPlans", "superAdmin.listAudit",
   "superAdmin.accountHistory", "superAdmin.supportList", "superAdmin.runtimeStatus", "superAdmin.financialOverview",
   "support.listMine", "plans.current", "kitchen.capabilities", "kitchen.listStations", "kitchen.listMenuRouting",
-  "orders.markPaid", "orders.setStatus",
+  "orders.markPaid", "orders.setStatus", "tables.activeOrders",
+  "delivery.listDelivered", "delivery.stats", "delivery.listDrivers", "delivery.liveRoute",
 ]);
 
 export function createRequestId(): string {

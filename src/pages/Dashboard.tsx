@@ -14,7 +14,7 @@ import {
   AlertTriangle, BarChart3, Check, ChefHat, ClipboardList, LayoutDashboard, Loader2, PackageSearch, Pencil, Plus, Printer,
   QrCode, ScrollText, Settings, Sparkles, Store, TrendingUp, Truck, Users, UtensilsCrossed,
   Wallet, Zap, CreditCard, ShoppingBag, Star, Mail, Phone,
-  ChevronDown, Ellipsis, LogOut,
+  ChevronDown, Ellipsis, LogOut, List, LayoutGrid, Copy, GripVertical, Eye, ArrowUpDown, Trash2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
@@ -25,10 +25,10 @@ import { mapRestaurant, mapOrder, mapItem, mapCategory, mapTable, mapAudit, type
 import { usePollAction } from "@/hooks/use-poll";
 import { useStaffContext, ROLE_HOME, type StaffContext } from "@/hooks/use-staff-context";
 import logo from "@/assets/logo.svg";
-import { CreateRestaurantDialog, CreateItemDialog, EditItemDialog, CreateTableDialog, CreateCategoryDialog, CreateOrderDialog, StaffDialog, EditStaffDialog, STAFF_ROLES, type RestaurantDraft, type StaffDraft, type EditStaffDraft } from "@/components/dashboard/dialogs";
+import { CreateRestaurantDialog, CreateItemDialog, EditItemDialog, CreateTableDialog, CreateCategoryDialog, CreateOrderDialog, StaffDialog, EditStaffDialog, EditTableDialog, STAFF_ROLES, type RestaurantDraft, type StaffDraft, type EditStaffDraft, type EditTableDraft } from "@/components/dashboard/dialogs";
 import { KpiCard, EmptyState, RevenueBars, StatusBadge } from "@/components/dashboard/widgets";
 import { KitchenView, PosView, WaiterView, DeliveriesView } from "./RoleWorkspaces";
-import { DriverMap, type DriverLocation } from "@/components/delivery/DriverMap";
+import { DriverMap, DeliveryTrackingMap, type DriverLocation, type LiveRoute } from "@/components/delivery/DriverMap";
 import { InventoryManagement } from "@/components/dashboard/InventoryManagement";
 
 const ROLE_LABELS: Record<string, string> = {
@@ -188,6 +188,29 @@ export default function Dashboard() {
   const [seedPending, setSeedPending] = useState(false);
   const [supportSubject, setSupportSubject] = useState("");
   const [supportMessage, setSupportMessage] = useState("");
+
+  /* ── Orders tab filters ─────────────────────────────────────────── */
+  const [orderSearch, setOrderSearch] = useState("");
+  const [orderStatusFilter, setOrderStatusFilter] = useState<"all" | "active" | "done" | "cancelled" | "pending">("all");
+  const [orderTypeFilter, setOrderTypeFilter] = useState<"all" | "dine_in" | "delivery">("all");
+  const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
+  const [ordersPage, setOrdersPage] = useState(0);
+  const ORDERS_PAGE_SIZE = 20;
+
+  /* ── Menu tab state ──────────────────────────────────────────────── */
+  const [menuSearch, setMenuSearch] = useState("");
+  const [menuCategoryFilter, setMenuCategoryFilter] = useState<string>("all");
+  const [menuAvailFilter, setMenuAvailFilter] = useState<"all" | "available" | "unavailable">("all");
+  const [menuSort, setMenuSort] = useState<"name" | "price_asc" | "price_desc" | "popular">("name");
+  const [menuView, setMenuView] = useState<"grid" | "list">("grid");
+  const [menuSelectedIds, setMenuSelectedIds] = useState<Set<string>>(new Set());
+  const [reorderingCategories, setReorderingCategories] = useState(false);
+  const [categoryDraftOrder, setCategoryDraftOrder] = useState<{ id: string; name: string; displayOrder: number }[]>([]);
+
+  /* ── Tables tab state ────────────────────────────────────────────── */
+  const [editingTable, setEditingTable] = useState<UITable | null>(null);
+  const [tableStatusFilter, setTableStatusFilter] = useState<"all" | "free" | "occupied" | "reserved">("all");
+  const [tableQrBulkPending, setTableQrBulkPending] = useState(false);
   const supportPoll = usePollAction<{id:string;subject:string;message:string;status:string;created_at:string}[]>(api.support.listMine, {}, 30_000, tab === "support" && isOwner);
 
   const restaurantsPoll = usePollAction<unknown[]>(
@@ -208,15 +231,18 @@ export default function Dashboard() {
   // This avoids keeping every owner dashboard query active in parallel.
   const membersPoll     = usePollAction<unknown[]>(api.restaurants.listMembers, selectedId ? { restaurantId: selectedId } : null, 30_000, tab === "overview" || tab === "staff");
   const kpisPoll        = usePollAction<UIKpis>(api.restaurants.kpis, selectedId ? { restaurantId: selectedId, period: overviewPeriod } : null, 30_000, tab === "overview");
-  const ordersPoll      = usePollAction<unknown[]>(api.orders.listRecent, selectedId ? { restaurantId: selectedId, limit: 25 } : null, 15_000, tab === "overview" || tab === "orders");
+  const ordersPoll      = usePollAction<unknown[]>(api.orders.listRecent, selectedId ? { restaurantId: selectedId, limit: 100 } : null, 15_000, tab === "overview" || tab === "orders");
   const menuPoll        = usePollAction<unknown[]>(api.menu.listItems, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "menu" || tab === "stock");
   const categoriesPoll  = usePollAction<unknown[]>(api.menu.listCategories, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "menu");
   const tablesPoll      = usePollAction<unknown[]>(api.tables.list, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "tables");
   const tableUsagePoll  = usePollAction<{ count: number; max: number; canAdd: boolean }>(api.tables.usage, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "tables");
+  const tableActiveOrdersPoll = usePollAction<{ table_id: string; order_count: number; total_fcfa: number }[]>(api.tables.activeOrders, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "tables");
   const auditPoll       = usePollAction<unknown[]>(api.audit.listByRestaurant, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "audit");
   const suggestionsPoll = usePollAction<{suggestions:{type:string;text:string}[];generatedAt:string}>(api.suggestions.owner, selectedId ? {restaurantId:selectedId}:null, 60_000, tab === "suggestions" && Boolean(planPoll.data?.hasAiSuggestions));
   const permissionsPoll = usePollAction<{user_id:string;full_name:string;role:string;permissions:Record<string,boolean>}[]>(api.permissions.list, selectedId ? {restaurantId:selectedId}:null, 30_000, tab === "permissions" && Boolean(planPoll.data?.hasCustomPermissions));
   const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
+  const [trackedDriverId, setTrackedDriverId] = useState<string | null>(null);
+  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -242,10 +268,16 @@ export default function Dashboard() {
   const createItem          = useAction(api.menu.createItem);
   const updateItem          = useAction(api.menu.updateItem);
   const deleteItem          = useAction(api.menu.deleteItem);
+  const duplicateItem       = useAction<{ itemId: string; restaurantId: string }, { id: string }>(api.menu.duplicateItem);
+  const reorderCategories   = useAction<{ restaurantId: string; order: string[] }, { ok: true }>(api.menu.reorderCategories);
+  const bulkUpdateAvail     = useAction<{ restaurantId: string; itemIds: string[]; isAvailable: boolean }, { ok: true; updated: number }>(api.menu.bulkUpdateAvailability);
   const createTable         = useAction(api.tables.create);
   const removeTable         = useAction(api.tables.remove);
+  const setTableStatus      = useAction<{ tableId: string; restaurantId: string; status: string }, { id: string; status: string }>(api.tables.setStatus);
+  const updateTable         = useAction<{ tableId: string; restaurantId: string; tableNumber?: string; capacity?: number }, unknown>(api.tables.update);
   const setOrderStatus      = useAction(api.orders.setStatus);
   const markPaid            = useAction(api.orders.markPaid);
+  const cancelOrder         = useAction<{ orderId: string; restaurantId: string }, { ok: true }>(api.orders.cancel);
   const seedDemo            = useAction(api.demoSeed.seedForCurrentUser);
   const ensurePlansAction   = useAction(api.plans.ensure);
   const syncPlan            = useAction(api.plans.sync);
@@ -282,7 +314,7 @@ export default function Dashboard() {
   const refreshAll = () => {
     restaurantsPoll.refresh(); planPoll.refresh(); ordersPoll.refresh();
     menuPoll.refresh(); categoriesPoll.refresh(); tablesPoll.refresh();
-    tableUsagePoll.refresh(); auditPoll.refresh(); kpisPoll.refresh(); membersPoll.refresh();
+    tableUsagePoll.refresh(); tableActiveOrdersPoll.refresh(); auditPoll.refresh(); kpisPoll.refresh(); membersPoll.refresh();
   };
 
   type StaffRoleValue = (typeof STAFF_ROLES)[number]["value"];
@@ -328,6 +360,24 @@ export default function Dashboard() {
     restaurants: (restaurants || []).map(r => ({ id: r.id, name: r.name, isOwner: true })),
     primaryRestaurantId: activeId, primaryRestaurantName: restaurants?.find(r => r.id === activeId)?.name || null,
   };
+
+  /* ── Filtered orders (client-side, from polled data) ─────────────── */
+  const filteredOrders = orders.filter((o) => {
+    if (orderStatusFilter !== "all") {
+      if (orderStatusFilter === "active" && !["confirmed","in_kitchen","ready","out_for_delivery"].includes(o.status)) return false;
+      if (orderStatusFilter === "done" && !["served","delivered"].includes(o.status)) return false;
+      if (orderStatusFilter === "cancelled" && o.status !== "cancelled") return false;
+      if (orderStatusFilter === "pending" && o.status !== "pending") return false;
+    }
+    if (orderTypeFilter !== "all" && o.orderType !== orderTypeFilter) return false;
+    if (orderSearch.trim()) {
+      const q = orderSearch.trim().toLowerCase();
+      const matchesNumber = o.orderNumber.toLowerCase().includes(q);
+      const matchesName = o.customerName?.toLowerCase().includes(q) ?? false;
+      if (!matchesNumber && !matchesName) return false;
+    }
+    return true;
+  });
 
   /* ── Loading skeleton ─────────────────────────────────────────────── */
   if (!restaurantsPoll.hasLoaded && restaurants.length === 0) {
@@ -447,6 +497,83 @@ export default function Dashboard() {
   }
 
   const activeRestaurant = restaurants.find((r) => r.id === activeId) ?? restaurants[0];
+
+  const exportOrdersCsv = (ordersToExport: UIOrder[]) => {
+    const header = ["Numéro", "Date", "Type", "Statut", "Client", "Serveur", "Table", "Paiement", "Statut paiement", "Total FCFA", "Articles"];
+    const rows = ordersToExport.map((o) => [
+      o.orderNumber,
+      new Date(o.createdAt).toLocaleString("fr-FR"),
+      ORDER_TYPE_LABELS[o.orderType] ?? o.orderType,
+      o.status,
+      o.customerName ?? "",
+      o.waiterName ?? "",
+      o.tableNumber ?? "",
+      PAYMENT_METHOD_LABELS[o.paymentMethod] ?? o.paymentMethod,
+      o.paymentStatus === "paid" ? "Payé" : "À encaisser",
+      String(o.totalFcfa),
+      o.items.map((i) => `${i.quantity}× ${i.itemName}`).join(" | "),
+    ]);
+    const csv = [header, ...rows]
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+      .join("\n");
+    const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `commandes-${activeRestaurant?.name ?? "restaurant"}-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadAllQrCodes = async () => {
+    if (tables.length === 0 || !activeRestaurant) return;
+    setTableQrBulkPending(true);
+    try {
+      const QRCodeLib = await import("qrcode");
+      const printWindow = window.open("", "_blank");
+      if (!printWindow) { toast.error("Autorisez les fenêtres pop-up pour imprimer."); return; }
+      printWindow.opener = null;
+      const items: { table: UITable; qrDataUrl: string }[] = [];
+      for (const t of tables) {
+        const url = `${window.location.origin}/t/${t.qrCodeToken}`;
+        const dataUrl = await QRCodeLib.default.toDataURL(url, { width: 600, margin: 2, errorCorrectionLevel: "H", color: { dark: "#17211D", light: "#FFFFFF" } });
+        items.push({ table: t, qrDataUrl: dataUrl });
+      }
+      const restaurantLogo = activeRestaurant.logoUrl ?? logo;
+      printWindow.document.open();
+      printWindow.document.write(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>QR Codes — ${activeRestaurant.name}</title><style>
+        @page{size:A5 portrait;margin:0}*{box-sizing:border-box}
+        html,body{margin:0;padding:0;background:#f4f3ee;font-family:Arial,sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+        .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:4mm;padding:5mm}
+        .card{display:flex;flex-direction:column;align-items:center;border:0.5mm solid #e4e6df;border-radius:4mm;background:#fff;padding:6mm 5mm;text-align:center;page-break-inside:avoid}
+        .logo{width:14mm;height:14mm;border-radius:4mm;object-fit:cover}
+        h2{margin:3mm 0 0;font-size:13pt;line-height:1.1}
+        .tbl{margin:3mm 0 2mm;color:#8a4b31;font-size:9pt;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+        .qr{width:56mm;height:56mm;border:0.3mm solid #e7e8e4;border-radius:3mm;padding:2mm}
+        .cta{margin:3mm 0 0;font-size:10pt;font-weight:700}
+        .hint{margin:1mm 0 0;font-size:8pt;color:#66716b}
+        .footer{margin-top:auto;padding-top:3mm;font-size:7pt;color:#8b948e;letter-spacing:.08em}
+      </style></head><body><div class="grid">${items.map(({ table, qrDataUrl }) => `
+        <div class="card">
+          <img class="logo" src="${restaurantLogo}" alt="">
+          <h2>${activeRestaurant.name}</h2>
+          <p class="tbl">Table ${table.tableNumber}</p>
+          <img class="qr" src="${qrDataUrl}" alt="QR">
+          <p class="cta">Scannez pour commander</p>
+          <p class="hint">${table.capacity} place${table.capacity !== 1 ? "s" : ""}</p>
+          <p class="footer">MERCI DE VOTRE VISITE</p>
+        </div>`).join("")}</div>
+        <script>window.addEventListener("load",()=>{const imgs=Array.from(document.images);Promise.all(imgs.map(i=>i.decode().catch(()=>{}))).then(()=>{window.focus();window.print();});});window.addEventListener("afterprint",()=>window.close());</script>
+      </body></html>`);
+      printWindow.document.close();
+    } catch (err) {
+      toast.error("Génération impossible.");
+      console.error(err);
+    } finally {
+      setTableQrBulkPending(false);
+    }
+  };
+
   const navItems = [
     { value: "overview", label: "Aperçu", icon: LayoutDashboard },
     { value: "orders", label: "Commandes", icon: ClipboardList },
@@ -890,111 +1017,815 @@ export default function Dashboard() {
           {planInfo?.hasCustomPermissions && isOwner && <TabsContent value="permissions" className="mt-5"><Card><CardHeader><CardTitle>Permissions de l’équipe</CardTitle><CardDescription>Tu peux accorder ou retirer chaque accès indépendamment du rôle. Les choix sont appliqués côté serveur.</CardDescription></CardHeader><CardContent className="space-y-4">{(permissionsPoll.data??[]).map((member)=><div key={member.user_id} className="rounded-lg border p-4"><p className="mb-1 font-medium">{member.full_name}</p><p className="mb-3 text-xs text-muted-foreground">Rôle : {ROLE_LABELS[member.role]??member.role}</p><div className="grid gap-2 sm:grid-cols-2">{[["orders.create","Créer des commandes"],["menu.manage","Gérer le menu"],["tables.manage","Gérer les tables"],["staff.manage","Gérer l’équipe"],["cashier.collect_payment","Encaisser"],["kitchen.update_order","Faire avancer les commandes"],["kitchen.manage","Gérer les postes cuisine"],["inventory.manage","Gérer le stock"]].map(([permission,label])=>{const roleDefault=member.role==="manager"||(member.role==="cashier"&&permission==="cashier.collect_payment")||(member.role==="kitchen"&&permission==="kitchen.update_order")||(member.role==="waiter"&&permission==="orders.create");return <label key={permission} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={member.permissions?.[permission]??roleDefault} onChange={(e)=>void savePermissions({restaurantId:selectedId!,userId:member.user_id,permissions:{[permission]:e.target.checked}}).then(()=>permissionsPoll.refresh()).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Mise à jour impossible."))}/>{label}</label>;})}</div></div>)}{!permissionsPoll.data?.length&&<p className="text-sm text-muted-foreground">Ajoute d’abord des membres à l’équipe.</p>}</CardContent></Card></TabsContent>}
 
           {/* ── Orders ───────────────────────────────────────────────── */}
-          <TabsContent value="orders" className="mt-5 space-y-2">
-            {orders.map((order) => (
-              <div key={order.id} className="flex flex-col gap-3 rounded-lg border border-border bg-card px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <p className="text-sm font-bold">{order.orderNumber}</p>
-                    <StatusBadge status={order.status} />
-                    <Badge variant={order.paymentStatus === "paid" ? "secondary" : "outline"} className="text-[10px]">
-                      {order.paymentStatus === "paid" ? "Payé" : "À encaisser"}
-                    </Badge>
+          <TabsContent value="orders" className="mt-5 space-y-4">
+            {/* ── Summary counters ── */}
+            {(() => {
+              const counts = {
+                pending: orders.filter((o) => o.status === "pending").length,
+                active: orders.filter((o) => ["confirmed","in_kitchen","ready","out_for_delivery"].includes(o.status)).length,
+                done: orders.filter((o) => ["served","delivered"].includes(o.status)).length,
+                cancelled: orders.filter((o) => o.status === "cancelled").length,
+              };
+              const totalEncaisse = orders.filter((o) => o.paymentStatus === "paid").reduce((s, o) => s + o.totalFcfa, 0);
+              const totalAEncaisser = orders.filter((o) => o.paymentStatus === "pending" && o.status !== "cancelled").reduce((s, o) => s + o.totalFcfa, 0);
+              return (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
+                  {[
+                    { label: "En attente", count: counts.pending, color: "text-amber-700 dark:text-amber-300", bg: "bg-amber-500/8", filter: "pending" as const },
+                    { label: "En cours", count: counts.active, color: "text-sky-700 dark:text-sky-300", bg: "bg-sky-500/8", filter: "active" as const },
+                    { label: "Terminées", count: counts.done, color: "text-emerald-700 dark:text-emerald-300", bg: "bg-emerald-500/8", filter: "done" as const },
+                    { label: "Annulées", count: counts.cancelled, color: "text-muted-foreground", bg: "bg-muted/60", filter: "cancelled" as const },
+                  ].map(({ label, count, color, bg, filter }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => { setOrderStatusFilter(orderStatusFilter === filter ? "all" : filter); setOrdersPage(0); }}
+                      className={[
+                        "flex flex-col items-start rounded-xl border p-3 text-left transition-all",
+                        orderStatusFilter === filter
+                          ? "border-primary/40 ring-1 ring-primary/20 bg-card"
+                          : "border-border/70 bg-card hover:border-border",
+                      ].join(" ")}
+                    >
+                      <span className={`text-xl font-bold tabular-nums ${color}`}>{count}</span>
+                      <span className="mt-0.5 text-[11px] text-muted-foreground">{label}</span>
+                    </button>
+                  ))}
+                  <div className="flex flex-col items-start rounded-xl border border-border/70 bg-card p-3">
+                    <span className="text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-300">{formatFcfa(totalEncaisse)}</span>
+                    <span className="mt-0.5 text-[11px] text-muted-foreground">Encaissé</span>
                   </div>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {ORDER_TYPE_LABELS[order.orderType]} · {PAYMENT_METHOD_LABELS[order.paymentMethod]} · {formatDateTime(order.createdAt)}
-                    {order.customerName ? ` · ${order.customerName}` : ""}
-                  </p>
+                  <div className="flex flex-col items-start rounded-xl border border-border/70 bg-card p-3">
+                    <span className="text-xl font-bold tabular-nums text-primary">{formatFcfa(totalAEncaisser)}</span>
+                    <span className="mt-0.5 text-[11px] text-muted-foreground">À encaisser</span>
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-bold">{formatFcfa(order.totalFcfa)}</span>
-                  {order.status === "pending"    && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "confirmed" }),   "Confirmée.")}>Confirmer</Button>}
-                  {order.status === "confirmed"  && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "in_kitchen" }), "En cuisine.")}>En cuisine</Button>}
-                  {order.status === "in_kitchen" && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "ready" }),      "Prête !")}>Prête</Button>}
-                  {order.status === "ready"      && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "served" }), "Servie.")}>Servie</Button>}
-                  {order.paymentStatus === "pending" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => markPaid({ orderId: order.id }), "Encaissé.")}>Encaisser</Button>}
-                </div>
+              );
+            })()}
+
+            {/* ── Toolbar: search + filters + actions ── */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[180px] flex-1">
+                <Input
+                  placeholder="Rechercher n° ou client…"
+                  value={orderSearch}
+                  onChange={(e) => { setOrderSearch(e.target.value); setOrdersPage(0); }}
+                  className="h-8 pl-8 text-xs"
+                  aria-label="Rechercher une commande"
+                />
+                <ScrollText className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                {orderSearch && (
+                  <button
+                    type="button"
+                    onClick={() => { setOrderSearch(""); setOrdersPage(0); }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    aria-label="Effacer la recherche"
+                  >
+                    ×
+                  </button>
+                )}
               </div>
-            ))}
-            {orders.length === 0 && <EmptyState title="Aucune commande" hint="Les commandes apparaîtront ici dès la première vente." />}
+
+              {/* Status filter pills */}
+              <div className="flex flex-wrap gap-1">
+                {(["all", "active", "done", "cancelled"] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => { setOrderStatusFilter(s); setOrdersPage(0); }}
+                    className={[
+                      "h-7 rounded-md border px-2.5 text-[11px] font-medium transition-colors",
+                      orderStatusFilter === s
+                        ? "border-primary/40 bg-primary text-primary-foreground"
+                        : "border-border bg-muted/50 text-muted-foreground hover:bg-muted",
+                    ].join(" ")}
+                  >
+                    {s === "all" ? "Toutes" : s === "active" ? "En cours" : s === "done" ? "Terminées" : "Annulées"}
+                  </button>
+                ))}
+              </div>
+
+              {/* Type filter pills */}
+              <div className="flex gap-1">
+                {(["all", "dine_in", "delivery"] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => { setOrderTypeFilter(t); setOrdersPage(0); }}
+                    className={[
+                      "h-7 rounded-md border px-2.5 text-[11px] font-medium transition-colors",
+                      orderTypeFilter === t
+                        ? "border-primary/40 bg-primary text-primary-foreground"
+                        : "border-border bg-muted/50 text-muted-foreground hover:bg-muted",
+                    ].join(" ")}
+                  >
+                    {t === "all" ? "Tous types" : t === "dine_in" ? "Sur place" : "Livraison"}
+                  </button>
+                ))}
+              </div>
+
+              <div className="ml-auto flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1.5 text-xs"
+                  onClick={() => exportOrdersCsv(filteredOrders)}
+                  disabled={filteredOrders.length === 0}
+                  title="Exporter en CSV"
+                >
+                  <TrendingUp className="size-3.5" /> Export CSV
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-7 gap-1.5 text-xs"
+                  disabled={planInfo?.readOnly}
+                  onClick={() => setNewOrderOpen(true)}
+                >
+                  <Plus className="size-3.5" /> Nouvelle commande
+                </Button>
+              </div>
+            </div>
+
+            {/* ── Orders list ── */}
+            {(() => {
+              const filteredOrders2 = filteredOrders.slice(ordersPage * ORDERS_PAGE_SIZE, (ordersPage + 1) * ORDERS_PAGE_SIZE);
+              const totalPages = Math.ceil(filteredOrders.length / ORDERS_PAGE_SIZE);
+
+              return (
+                <>
+                  <div className="space-y-2">
+                    {filteredOrders2.map((order) => {
+                      const isExpanded = expandedOrderId === order.id;
+                      return (
+                        <div key={order.id} className="overflow-hidden rounded-xl border border-border bg-card shadow-sm transition-shadow hover:shadow-md">
+                          {/* Row header */}
+                          <button
+                            type="button"
+                            className="flex w-full flex-col gap-2 px-4 py-3 text-left sm:flex-row sm:items-center sm:justify-between"
+                            onClick={() => setExpandedOrderId(isExpanded ? null : order.id)}
+                            aria-expanded={isExpanded}
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <ChevronDown className={["size-3.5 shrink-0 text-muted-foreground transition-transform", isExpanded ? "rotate-180" : ""].join(" ")} />
+                              <p className="text-sm font-bold">{order.orderNumber}</p>
+                              <StatusBadge status={order.status} />
+                              <Badge variant={order.paymentStatus === "paid" ? "secondary" : "outline"} className={["text-[10px]", order.paymentStatus === "paid" ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : ""].join(" ")}>
+                                {order.paymentStatus === "paid" ? "Payé" : "À encaisser"}
+                              </Badge>
+                              {order.orderType === "delivery" && (
+                                <Badge variant="outline" className="text-[10px] border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-300">
+                                  <Truck className="mr-1 size-2.5" />Livraison
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                              {order.tableNumber && <span>Table {order.tableNumber}</span>}
+                              {order.customerName && <span>{order.customerName}</span>}
+                              {order.waiterName && <span className="flex items-center gap-1"><Users className="size-3" />{order.waiterName}</span>}
+                              <span>{formatDateTime(order.createdAt)}</span>
+                              <span className="font-semibold text-foreground">{formatFcfa(order.totalFcfa)}</span>
+                            </div>
+                          </button>
+
+                          {/* Expanded detail */}
+                          {isExpanded && (
+                            <div className="border-t bg-muted/30 px-4 pb-3 pt-2">
+                              {/* Items list */}
+                              {order.items.length > 0 ? (
+                                <div className="mb-3 space-y-1">
+                                  <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Articles commandés</p>
+                                  {order.items.map((item) => (
+                                    <div key={item.id} className="flex items-center justify-between rounded-md bg-background px-3 py-1.5">
+                                      <div className="flex items-center gap-2">
+                                        <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-bold text-primary">{item.quantity}</span>
+                                        <span className="text-xs">{item.itemName}</span>
+                                      </div>
+                                      <div className="text-right">
+                                        <span className="text-xs font-semibold">{formatFcfa(item.subtotalFcfa)}</span>
+                                        <span className="ml-1.5 text-[10px] text-muted-foreground">({formatFcfa(item.unitPriceFcfa)}/u)</span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                  <div className="flex justify-end border-t pt-1.5">
+                                    <span className="text-xs font-bold">Total : {formatFcfa(order.totalFcfa)}</span>
+                                  </div>
+                                </div>
+                              ) : (
+                                <p className="mb-3 text-xs text-muted-foreground">Détail des articles non disponible.</p>
+                              )}
+
+                              {/* Delivery info */}
+                              {order.orderType === "delivery" && order.deliveryAddress && (
+                                <p className="mb-3 flex items-start gap-1.5 text-xs text-muted-foreground">
+                                  <Truck className="mt-0.5 size-3 shrink-0" />
+                                  <span>{order.deliveryAddress}</span>
+                                </p>
+                              )}
+
+                              {/* Action buttons */}
+                              <div className="flex flex-wrap items-center gap-2">
+                                {order.status === "pending"    && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "confirmed" }),   "Confirmée.")}>Confirmer</Button>}
+                                {order.status === "confirmed"  && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "in_kitchen" }), "En cuisine.")}>En cuisine</Button>}
+                                {order.status === "in_kitchen" && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "ready" }),      "Prête !")}>Prête</Button>}
+                                {order.status === "ready"      && order.orderType !== "delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "served" }), "Servie.")}>Servie</Button>}
+                                {order.status === "ready"      && order.orderType === "delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "out_for_delivery" }), "En livraison.")}>En livraison</Button>}
+                                {order.status === "out_for_delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "delivered" }), "Livrée.")}>Livrée</Button>}
+                                {order.paymentStatus === "pending" && !["cancelled"].includes(order.status) && (
+                                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => markPaid({ orderId: order.id }), "Encaissé.")}>Encaisser</Button>
+                                )}
+                                {!["cancelled","served","delivered"].includes(order.status) && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="ml-auto h-7 text-xs text-destructive hover:text-destructive"
+                                    onClick={() => run(() => cancelOrder({ orderId: order.id, restaurantId: activeId! }), "Commande annulée.")}
+                                  >
+                                    Annuler
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {filteredOrders2.length === 0 && (
+                      <EmptyState
+                        title={orderSearch || orderStatusFilter !== "all" || orderTypeFilter !== "all" ? "Aucun résultat" : "Aucune commande"}
+                        hint={orderSearch || orderStatusFilter !== "all" || orderTypeFilter !== "all" ? "Essayez d'autres filtres." : "Les commandes apparaîtront ici dès la première vente."}
+                      />
+                    )}
+                  </div>
+
+                  {/* Pagination */}
+                  {filteredOrders.length > ORDERS_PAGE_SIZE && (
+                    <div className="flex items-center justify-between pt-1">
+                      <p className="text-xs text-muted-foreground">
+                        {filteredOrders.length} commande{filteredOrders.length !== 1 ? "s" : ""} · page {ordersPage + 1}/{totalPages}
+                      </p>
+                      <div className="flex gap-1">
+                        <Button size="sm" variant="outline" className="h-7 px-3 text-xs" disabled={ordersPage === 0} onClick={() => setOrdersPage((p) => p - 1)}>
+                          Précédent
+                        </Button>
+                        <Button size="sm" variant="outline" className="h-7 px-3 text-xs" disabled={ordersPage + 1 >= totalPages} onClick={() => setOrdersPage((p) => p + 1)}>
+                          Suivant
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </TabsContent>
 
           {/* ── Menu ─────────────────────────────────────────────────── */}
           <TabsContent value="menu" className="mt-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap gap-1.5">
-                {categories.map((c) => (
-                  <span key={c.id} className="rounded-md border border-border bg-muted/40 px-2 py-0.5 text-xs">{c.name}</span>
-                ))}
-                <Button size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground" onClick={() => setNewCategoryOpen(true)}>
-                  <Plus className="size-3" /> Catégorie
-                </Button>
-              </div>
-              <Button size="sm" onClick={() => setNewItemOpen(true)}>
-                <Plus className="size-3.5" /> Ajouter un plat
-              </Button>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-              {menuItems.map((item) => (
-                <Card key={item.id} className="overflow-hidden border-border/70 transition-shadow hover:shadow-md">
-                  <div className="flex items-start gap-3 p-3.5">
-                    <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-muted">
-                      {item.imageUrl ? <img src={item.imageUrl} alt={item.name} className="size-full object-cover" /> : <UtensilsCrossed className="size-5 text-muted-foreground/50" />}
+            {(() => {
+              /* ── top-items sales map from KPIs ── */
+              const salesMap = new Map<string, number>(
+                (kpisPoll.data?.topItems ?? []).map((ti) => [ti.name, ti.quantity_sold])
+              );
+
+              /* ── filter + sort ── */
+              const filtered = menuItems
+                .filter((item) => {
+                  if (menuCategoryFilter !== "all" && item.categoryId !== menuCategoryFilter) return false;
+                  if (menuAvailFilter === "available" && !item.isAvailable) return false;
+                  if (menuAvailFilter === "unavailable" && item.isAvailable) return false;
+                  if (menuSearch.trim()) {
+                    const q = menuSearch.trim().toLowerCase();
+                    if (!item.name.toLowerCase().includes(q) && !(item.description ?? "").toLowerCase().includes(q)) return false;
+                  }
+                  return true;
+                })
+                .sort((a, b) => {
+                  if (menuSort === "price_asc") return a.priceFcfa - b.priceFcfa;
+                  if (menuSort === "price_desc") return b.priceFcfa - a.priceFcfa;
+                  if (menuSort === "popular") return (salesMap.get(b.name) ?? 0) - (salesMap.get(a.name) ?? 0);
+                  return a.name.localeCompare(b.name, "fr");
+                });
+
+              const totalItems = menuItems.length;
+              const availCount = menuItems.filter((i) => i.isAvailable).length;
+              const unavailCount = totalItems - availCount;
+
+              const toggleSelect = (id: string) => {
+                setMenuSelectedIds((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(id)) next.delete(id); else next.add(id);
+                  return next;
+                });
+              };
+              const selectAll = () => setMenuSelectedIds(new Set(filtered.map((i) => i.id)));
+              const clearSelection = () => setMenuSelectedIds(new Set());
+
+              return (
+                <>
+                  {/* ── Summary strip ── */}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex flex-wrap gap-2">
+                      {[
+                        { label: `${totalItems} plat${totalItems !== 1 ? "s" : ""}`, active: menuAvailFilter === "all", onClick: () => setMenuAvailFilter("all"), color: "text-foreground" },
+                        { label: `${availCount} disponible${availCount !== 1 ? "s" : ""}`, active: menuAvailFilter === "available", onClick: () => setMenuAvailFilter(menuAvailFilter === "available" ? "all" : "available"), color: "text-emerald-700 dark:text-emerald-300" },
+                        { label: `${unavailCount} épuisé${unavailCount !== 1 ? "s" : ""}`, active: menuAvailFilter === "unavailable", onClick: () => setMenuAvailFilter(menuAvailFilter === "unavailable" ? "all" : "unavailable"), color: "text-amber-700 dark:text-amber-300" },
+                      ].map(({ label, active, onClick, color }) => (
+                        <button key={label} type="button" onClick={onClick}
+                          className={["rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors", active ? "border-primary/40 bg-primary/5 ring-1 ring-primary/20" : "border-border bg-card hover:bg-muted"].join(" ")}>
+                          <span className={color}>{label}</span>
+                        </button>
+                      ))}
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0"><h3 className="truncate text-sm font-semibold">{item.name}</h3><p className="mt-0.5 truncate text-xs text-muted-foreground">{categories.find((category) => category.id === item.categoryId)?.name ?? "Sans catégorie"}</p></div>
-                        <Badge variant={item.isAvailable ? "secondary" : "outline"} className={item.isAvailable ? "bg-emerald-500/10 text-emerald-700" : "text-muted-foreground"}>{item.isAvailable ? "Disponible" : "Épuisé"}</Badge>
+                    <div className="ml-auto flex items-center gap-1.5">
+                      {/* Aperçu client */}
+                      {activeId && tables[0] && (
+                        <Button size="sm" variant="outline" className="h-7 gap-1.5 text-xs"
+                          onClick={() => window.open(`/t/${tables[0].qrCodeToken}`, "_blank", "noopener,noreferrer")}>
+                          <Eye className="size-3.5" /> Aperçu client
+                        </Button>
+                      )}
+                      {/* Vue grille / liste */}
+                      <div className="flex overflow-hidden rounded-lg border border-border">
+                        <button type="button" onClick={() => setMenuView("grid")}
+                          className={["px-2 py-1.5 transition-colors", menuView === "grid" ? "bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:bg-muted"].join(" ")}
+                          aria-label="Vue grille" title="Vue grille">
+                          <LayoutGrid className="size-3.5" />
+                        </button>
+                        <button type="button" onClick={() => setMenuView("list")}
+                          className={["px-2 py-1.5 transition-colors", menuView === "list" ? "bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:bg-muted"].join(" ")}
+                          aria-label="Vue liste" title="Vue liste">
+                          <List className="size-3.5" />
+                        </button>
                       </div>
-                      <p className="mt-3 text-base font-bold text-primary">{formatFcfa(item.priceFcfa)}</p>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-2">
-                    <Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setEditingItem(item)}><Pencil className="mr-1.5 size-3.5" />Modifier</Button>
-                    <div className="flex items-center gap-1"><Button size="sm" variant="outline" className="h-8 px-2.5 text-xs" onClick={() => run(() => updateItem({ itemId: item.id, isAvailable: !item.isAvailable }), item.isAvailable ? "Épuisé." : "Remis en vente.")}>{item.isAvailable ? "Épuiser" : "Remettre"}</Button><Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs text-destructive hover:text-destructive" onClick={() => run(() => deleteItem({ itemId: item.id }), "Retiré.")}>Retirer</Button></div>
+
+                  {/* ── Toolbar ── */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Search */}
+                    <div className="relative min-w-[180px] flex-1">
+                      <Input placeholder="Rechercher un plat…" value={menuSearch}
+                        onChange={(e) => setMenuSearch(e.target.value)}
+                        className="h-8 pl-8 text-xs" aria-label="Rechercher un plat" />
+                      <UtensilsCrossed className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                      {menuSearch && (
+                        <button type="button" onClick={() => setMenuSearch("")}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="Effacer">×</button>
+                      )}
+                    </div>
+
+                    {/* Category filter */}
+                    <select value={menuCategoryFilter} onChange={(e) => setMenuCategoryFilter(e.target.value)}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring">
+                      <option value="all">Toutes catégories</option>
+                      {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+
+                    {/* Sort */}
+                    <select value={menuSort} onChange={(e) => setMenuSort(e.target.value as typeof menuSort)}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring">
+                      <option value="name">Trier : Nom A→Z</option>
+                      <option value="price_asc">Trier : Prix ↑</option>
+                      <option value="price_desc">Trier : Prix ↓</option>
+                      <option value="popular">Trier : Popularité</option>
+                    </select>
+
+                    <div className="ml-auto flex items-center gap-1.5">
+                      {/* Bulk selection actions */}
+                      {menuSelectedIds.size > 0 && (
+                        <>
+                          <span className="text-xs text-muted-foreground">{menuSelectedIds.size} sélectionné{menuSelectedIds.size > 1 ? "s" : ""}</span>
+                          <Button size="sm" variant="outline" className="h-7 text-xs"
+                            onClick={() => run(() => bulkUpdateAvail({ restaurantId: activeId!, itemIds: Array.from(menuSelectedIds), isAvailable: true }), `${menuSelectedIds.size} plat(s) remis en vente.`).then(clearSelection)}>
+                            Remettre en vente
+                          </Button>
+                          <Button size="sm" variant="outline" className="h-7 text-xs"
+                            onClick={() => run(() => bulkUpdateAvail({ restaurantId: activeId!, itemIds: Array.from(menuSelectedIds), isAvailable: false }), `${menuSelectedIds.size} plat(s) épuisé(s).`).then(clearSelection)}>
+                            Épuiser
+                          </Button>
+                          <button type="button" onClick={clearSelection} className="text-xs text-muted-foreground hover:text-foreground">✕</button>
+                        </>
+                      )}
+                      {menuSelectedIds.size === 0 && filtered.length > 0 && (
+                        <button type="button" onClick={selectAll} className="text-xs text-muted-foreground hover:text-foreground">Tout sélectionner</button>
+                      )}
+
+                      {/* Réordonner catégories */}
+                      <Button size="sm" variant="outline" className="h-7 gap-1.5 text-xs"
+                        onClick={() => { setCategoryDraftOrder([...categories].sort((a, b) => a.displayOrder - b.displayOrder)); setReorderingCategories(true); }}>
+                        <ArrowUpDown className="size-3.5" /> Catégories
+                      </Button>
+
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground" onClick={() => setNewCategoryOpen(true)}>
+                        <Plus className="size-3" /> Catégorie
+                      </Button>
+                      <Button size="sm" onClick={() => setNewItemOpen(true)} disabled={planInfo?.readOnly}>
+                        <Plus className="size-3.5" /> Ajouter un plat
+                      </Button>
+                    </div>
                   </div>
-                </Card>
-              ))}
-            </div>
-            {menuItems.length === 0 && <div className="rounded-xl border border-dashed py-10"><EmptyState title="Menu vide" hint="Ajoutez vos premiers plats." /></div>}
+
+                  {/* ── Grid or List ── */}
+                  {filtered.length === 0 && (
+                    <div className="rounded-xl border border-dashed py-10">
+                      <EmptyState title={menuSearch || menuCategoryFilter !== "all" ? "Aucun résultat" : "Menu vide"} hint={menuSearch || menuCategoryFilter !== "all" ? "Essayez d'autres filtres." : "Ajoutez vos premiers plats."} />
+                    </div>
+                  )}
+
+                  {filtered.length > 0 && menuView === "grid" && (
+                    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                      {filtered.map((item) => {
+                        const salesCount = salesMap.get(item.name) ?? 0;
+                        const isSelected = menuSelectedIds.has(item.id);
+                        return (
+                          <Card key={item.id} className={["overflow-hidden border-border/70 transition-shadow hover:shadow-md", isSelected ? "ring-2 ring-primary/40" : ""].join(" ")}>
+                            <div className="flex items-start gap-3 p-3.5">
+                              {/* Checkbox */}
+                              <div className="mt-0.5 flex shrink-0 flex-col items-center gap-2">
+                                <input type="checkbox" checked={isSelected} onChange={() => toggleSelect(item.id)}
+                                  className="size-3.5 cursor-pointer accent-primary" aria-label={`Sélectionner ${item.name}`} />
+                              </div>
+                              <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-muted">
+                                {item.imageUrl
+                                  ? <img src={item.imageUrl} alt={item.name} className="size-full object-cover" />
+                                  : <UtensilsCrossed className="size-5 text-muted-foreground/50" />}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-start justify-between gap-1.5">
+                                  <div className="min-w-0">
+                                    <h3 className="truncate text-sm font-semibold">{item.name}</h3>
+                                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                                      {categories.find((c) => c.id === item.categoryId)?.name ?? "Sans catégorie"}
+                                    </p>
+                                  </div>
+                                  <div className="flex flex-col items-end gap-1">
+                                    <Badge variant={item.isAvailable ? "secondary" : "outline"}
+                                      className={item.isAvailable ? "bg-emerald-500/10 text-emerald-700 text-[10px]" : "text-muted-foreground text-[10px]"}>
+                                      {item.isAvailable ? "Disponible" : "Épuisé"}
+                                    </Badge>
+                                    {salesCount > 0 && (
+                                      <span className="flex items-center gap-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                                        <Star className="size-2.5 fill-current" />{salesCount}×
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <p className="mt-2 text-base font-bold text-primary">{formatFcfa(item.priceFcfa)}</p>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 border-t bg-muted/20 px-3 py-2">
+                              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setEditingItem(item)}>
+                                <Pencil className="mr-1 size-3" />Modifier
+                              </Button>
+                              <div className="flex items-center gap-1">
+                                <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground"
+                                  title="Dupliquer"
+                                  onClick={() => run(() => duplicateItem({ itemId: item.id, restaurantId: activeId! }), `"${item.name}" dupliqué.`)}>
+                                  <Copy className="size-3" />
+                                </Button>
+                                <Button size="sm" variant="outline" className="h-7 px-2 text-xs"
+                                  onClick={() => run(() => updateItem({ itemId: item.id, isAvailable: !item.isAvailable }), item.isAvailable ? "Épuisé." : "Remis en vente.")}>
+                                  {item.isAvailable ? "Épuiser" : "Remettre"}
+                                </Button>
+                                <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-destructive hover:text-destructive"
+                                  onClick={() => run(() => deleteItem({ itemId: item.id }), "Retiré.")}>Retirer</Button>
+                              </div>
+                            </div>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {filtered.length > 0 && menuView === "list" && (
+                    <div className="overflow-hidden rounded-xl border border-border">
+                      <table className="w-full text-sm">
+                        <thead className="bg-muted/40">
+                          <tr className="border-b">
+                            <th className="w-8 px-3 py-2.5 text-left">
+                              <input type="checkbox"
+                                checked={menuSelectedIds.size === filtered.length && filtered.length > 0}
+                                onChange={() => menuSelectedIds.size === filtered.length ? clearSelection() : selectAll()}
+                                className="size-3.5 cursor-pointer accent-primary" />
+                            </th>
+                            <th className="w-10 px-2 py-2.5"></th>
+                            <th className="px-3 py-2.5 text-left text-xs font-semibold text-muted-foreground">Plat</th>
+                            <th className="px-3 py-2.5 text-left text-xs font-semibold text-muted-foreground">Catégorie</th>
+                            <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Prix</th>
+                            <th className="px-3 py-2.5 text-center text-xs font-semibold text-muted-foreground">Ventes</th>
+                            <th className="px-3 py-2.5 text-center text-xs font-semibold text-muted-foreground">Statut</th>
+                            <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/60">
+                          {filtered.map((item) => {
+                            const salesCount = salesMap.get(item.name) ?? 0;
+                            const isSelected = menuSelectedIds.has(item.id);
+                            return (
+                              <tr key={item.id} className={["transition-colors hover:bg-muted/30", isSelected ? "bg-primary/5" : ""].join(" ")}>
+                                <td className="px-3 py-2.5">
+                                  <input type="checkbox" checked={isSelected} onChange={() => toggleSelect(item.id)}
+                                    className="size-3.5 cursor-pointer accent-primary" />
+                                </td>
+                                <td className="px-2 py-2.5">
+                                  <div className="flex size-8 items-center justify-center overflow-hidden rounded-lg border bg-muted">
+                                    {item.imageUrl
+                                      ? <img src={item.imageUrl} alt="" className="size-full object-cover" />
+                                      : <UtensilsCrossed className="size-3.5 text-muted-foreground/50" />}
+                                  </div>
+                                </td>
+                                <td className="max-w-[180px] px-3 py-2.5">
+                                  <p className="truncate font-medium">{item.name}</p>
+                                  {item.description && <p className="truncate text-[11px] text-muted-foreground">{item.description}</p>}
+                                </td>
+                                <td className="px-3 py-2.5 text-xs text-muted-foreground">
+                                  {categories.find((c) => c.id === item.categoryId)?.name ?? "—"}
+                                </td>
+                                <td className="px-3 py-2.5 text-right text-xs font-bold text-primary">
+                                  {formatFcfa(item.priceFcfa)}
+                                </td>
+                                <td className="px-3 py-2.5 text-center">
+                                  {salesCount > 0
+                                    ? <span className="flex items-center justify-center gap-0.5 text-xs font-medium text-amber-600 dark:text-amber-400"><Star className="size-3 fill-current" />{salesCount}</span>
+                                    : <span className="text-xs text-muted-foreground">—</span>}
+                                </td>
+                                <td className="px-3 py-2.5 text-center">
+                                  <Badge variant={item.isAvailable ? "secondary" : "outline"}
+                                    className={item.isAvailable ? "bg-emerald-500/10 text-emerald-700 text-[10px]" : "text-muted-foreground text-[10px]"}>
+                                    {item.isAvailable ? "Dispo" : "Épuisé"}
+                                  </Badge>
+                                </td>
+                                <td className="px-3 py-2.5 text-right">
+                                  <div className="flex items-center justify-end gap-1">
+                                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setEditingItem(item)}>
+                                      <Pencil className="size-3" />
+                                    </Button>
+                                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground" title="Dupliquer"
+                                      onClick={() => run(() => duplicateItem({ itemId: item.id, restaurantId: activeId! }), `"${item.name}" dupliqué.`)}>
+                                      <Copy className="size-3" />
+                                    </Button>
+                                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs"
+                                      onClick={() => run(() => updateItem({ itemId: item.id, isAvailable: !item.isAvailable }), item.isAvailable ? "Épuisé." : "Remis en vente.")}>
+                                      {item.isAvailable ? "Épuiser" : "↩"}
+                                    </Button>
+                                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-destructive hover:text-destructive"
+                                      onClick={() => run(() => deleteItem({ itemId: item.id }), "Retiré.")}>✕</Button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </TabsContent>
+
+          {/* ── Réordonnancement des catégories (Dialog) ─────────────── */}
+          <Dialog open={reorderingCategories} onOpenChange={(o) => !o && setReorderingCategories(false)}>
+            <DialogContent className="max-w-sm">
+              <DialogHeader>
+                <DialogTitle>Réordonner les catégories</DialogTitle>
+                <DialogDescription>
+                  Utilisez les flèches pour changer l'ordre d'affichage sur le menu client.
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-1.5 py-1">
+                {categoryDraftOrder.map((cat, idx) => (
+                  <div key={cat.id} className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2">
+                    <GripVertical className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="flex-1 text-sm">{cat.name}</span>
+                    <div className="flex gap-1">
+                      <button type="button" disabled={idx === 0}
+                        onClick={() => {
+                          const next = [...categoryDraftOrder];
+                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                          setCategoryDraftOrder(next);
+                        }}
+                        className="flex size-6 items-center justify-center rounded-md border text-xs text-muted-foreground hover:bg-muted disabled:opacity-30">▲</button>
+                      <button type="button" disabled={idx === categoryDraftOrder.length - 1}
+                        onClick={() => {
+                          const next = [...categoryDraftOrder];
+                          [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                          setCategoryDraftOrder(next);
+                        }}
+                        className="flex size-6 items-center justify-center rounded-md border text-xs text-muted-foreground hover:bg-muted disabled:opacity-30">▼</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <DialogFooter>
+                <Button variant="outline" size="sm" onClick={() => setReorderingCategories(false)}>Annuler</Button>
+                <Button size="sm" onClick={async () => {
+                  try {
+                    await reorderCategories({ restaurantId: activeId!, order: categoryDraftOrder.map((c) => c.id) });
+                    toast.success("Ordre des catégories sauvegardé.");
+                    categoriesPoll.refresh();
+                    setReorderingCategories(false);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : "Échec.");
+                  }
+                }}>Enregistrer</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
 
           {/* ── Tables ───────────────────────────────────────────────── */}
           <TabsContent value="tables" className="mt-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-muted-foreground">
-                {tableUsagePoll.data ? `${tableUsagePoll.data.count} table${tableUsagePoll.data.count !== 1 ? "s" : ""}` : "—"}
-              </p>
-              <Button size="sm" disabled={planInfo?.readOnly || (tableUsagePoll.data ? !tableUsagePoll.data.canAdd : false)} onClick={() => setNewTableOpen(true)}>
-                <Plus className="size-3.5" /> Ajouter
-              </Button>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {tables.map((t) => (
-                <div key={t.id} className="rounded-lg border border-border bg-card p-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex size-8 items-center justify-center rounded-md bg-muted text-muted-foreground">
-                      <QrCode className="size-4" />
+            {(() => {
+              const activeOrdersMap = new Map<string, { order_count: number; total_fcfa: number }>(
+                (tableActiveOrdersPoll.data ?? []).map((r) => [r.table_id, r])
+              );
+              const freeCount     = tables.filter((t) => t.status === "free").length;
+              const occupiedCount = tables.filter((t) => t.status === "occupied").length;
+              const reservedCount = tables.filter((t) => t.status === "reserved").length;
+              const total         = tables.length;
+              const occupancyPct  = total > 0 ? Math.round((occupiedCount / total) * 100) : 0;
+
+              const filteredTables = tableStatusFilter === "all"
+                ? tables
+                : tables.filter((t) => t.status === tableStatusFilter);
+
+              const STATUS_CYCLE: Record<UITable["status"], UITable["status"]> = {
+                free: "occupied", occupied: "reserved", reserved: "free",
+              };
+              const STATUS_COLORS: Record<UITable["status"], string> = {
+                free: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300",
+                occupied: "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300",
+                reserved: "border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-300",
+              };
+              const STATUS_NEXT_LABEL: Record<UITable["status"], string> = {
+                free: "→ Occupée", occupied: "→ Réservée", reserved: "→ Libre",
+              };
+
+              return (
+                <>
+                  {/* ── Synthèse occupation ── */}
+                  <div className="rounded-xl border border-border/80 bg-card p-4 shadow-sm">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold">Occupation des tables</p>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          {occupiedCount} occupée{occupiedCount !== 1 ? "s" : ""} sur {total} · {occupancyPct}%
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm" variant="outline" className="h-7 gap-1.5 text-xs"
+                          disabled={tableQrBulkPending || tables.length === 0}
+                          onClick={downloadAllQrCodes}
+                        >
+                          {tableQrBulkPending
+                            ? <Loader2 className="size-3.5 animate-spin" />
+                            : <Printer className="size-3.5" />}
+                          {tableQrBulkPending ? "Génération…" : "Imprimer tous les QR"}
+                        </Button>
+                        <Button
+                          size="sm" disabled={planInfo?.readOnly || (tableUsagePoll.data ? !tableUsagePoll.data.canAdd : false)}
+                          onClick={() => setNewTableOpen(true)} className="h-7 text-xs"
+                        >
+                          <Plus className="size-3.5" /> Ajouter
+                        </Button>
+                      </div>
                     </div>
-                    <Badge variant={t.status === "occupied" ? "default" : "secondary"} className="text-[10px]">
-                      {TABLE_STATUS_LABELS[t.status]}
-                    </Badge>
+
+                    {/* Barre de progression */}
+                    <div className="mb-3 h-2.5 overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full rounded-full bg-amber-500 transition-all"
+                        style={{ width: `${occupancyPct}%` }}
+                      />
+                    </div>
+
+                    {/* Compteurs cliquables */}
+                    <div className="flex flex-wrap gap-2">
+                      {([
+                        { key: "all",      label: "Toutes",    count: total,         color: "text-foreground" },
+                        { key: "free",     label: "Libres",    count: freeCount,     color: "text-emerald-700 dark:text-emerald-300" },
+                        { key: "occupied", label: "Occupées",  count: occupiedCount, color: "text-amber-700 dark:text-amber-300" },
+                        { key: "reserved", label: "Réservées", count: reservedCount, color: "text-sky-700 dark:text-sky-300" },
+                      ] as const).map(({ key, label, count, color }) => (
+                        <button key={key} type="button"
+                          onClick={() => setTableStatusFilter(tableStatusFilter === key ? "all" : key)}
+                          className={["rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors", tableStatusFilter === key ? "border-primary/40 bg-primary/5 ring-1 ring-primary/20" : "border-border bg-muted/40 hover:bg-muted"].join(" ")}>
+                          <span className={color}>{count} {label}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <p className="mt-3 text-sm font-semibold">Table {t.tableNumber}</p>
-                  <p className="text-xs text-muted-foreground">{t.capacity} places</p>
-                  <div className="mt-3 flex gap-1.5">
-                    <Button size="sm" variant="outline" className="h-7 flex-1 text-xs" onClick={() => openQr(t)}>
-                      <QrCode className="size-3" /> QR
-                    </Button>
-                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-destructive" onClick={() => run(() => removeTable({ tableId: t.id }), "Table retirée.")}>
-                      Retirer
-                    </Button>
+
+                  {/* ── Grid des tables ── */}
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {filteredTables.map((t) => {
+                      const activeInfo = activeOrdersMap.get(t.id);
+                      const menuUrl = `${window.location.origin}/t/${t.qrCodeToken}`;
+                      return (
+                        <div key={t.id} className={["rounded-xl border bg-card p-4 shadow-sm transition-shadow hover:shadow-md", t.status === "occupied" ? "border-amber-200/80 dark:border-amber-900/60" : t.status === "reserved" ? "border-sky-200/80 dark:border-sky-900/60" : "border-border/70"].join(" ")}>
+                          {/* Header */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                              <QrCode className="size-4" />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {/* Statut badge + cycle au clic */}
+                              <button
+                                type="button"
+                                title={`Changer → ${STATUS_NEXT_LABEL[t.status]}`}
+                                onClick={() => run(
+                                  () => setTableStatus({ tableId: t.id, restaurantId: activeId!, status: STATUS_CYCLE[t.status] }),
+                                  `Table ${t.tableNumber} : ${TABLE_STATUS_LABELS[STATUS_CYCLE[t.status]]}.`
+                                )}
+                                className={["rounded-full border px-2 py-0.5 text-[10px] font-medium transition-opacity hover:opacity-70", STATUS_COLORS[t.status]].join(" ")}
+                              >
+                                {TABLE_STATUS_LABELS[t.status]}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Info */}
+                          <div className="mt-3">
+                            <p className="text-sm font-bold">Table {t.tableNumber}</p>
+                            <p className="text-xs text-muted-foreground">{t.capacity} place{t.capacity !== 1 ? "s" : ""}</p>
+                          </div>
+
+                          {/* Commandes actives */}
+                          {activeInfo && (
+                            <div className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-amber-50 px-2.5 py-1.5 dark:bg-amber-950/30">
+                              <ClipboardList className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                              <span className="text-xs text-amber-700 dark:text-amber-300">
+                                {activeInfo.order_count} commande{activeInfo.order_count !== 1 ? "s" : ""} · {formatFcfa(activeInfo.total_fcfa)}
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Actions */}
+                          <div className="mt-3 flex flex-wrap gap-1.5">
+                            <Button size="sm" variant="outline" className="h-7 flex-1 text-xs" onClick={() => openQr(t)}>
+                              <QrCode className="size-3" /> QR
+                            </Button>
+                            <Button
+                              size="sm" variant="outline" className="h-7 px-2 text-xs"
+                              title="Copier le lien du menu"
+                              onClick={() => { navigator.clipboard.writeText(menuUrl).then(() => toast.success("Lien copié !")).catch(() => toast.error("Impossible de copier.")); }}
+                            >
+                              <Copy className="size-3" />
+                            </Button>
+                            <Button
+                              size="sm" variant="outline" className="h-7 px-2 text-xs"
+                              title="Voir le menu client"
+                              onClick={() => window.open(menuUrl, "_blank", "noopener,noreferrer")}
+                            >
+                              <Eye className="size-3" />
+                            </Button>
+                            <Button
+                              size="sm" variant="ghost" className="h-7 px-2 text-xs"
+                              title="Modifier"
+                              onClick={() => setEditingTable(t)}
+                            >
+                              <Pencil className="size-3" />
+                            </Button>
+                            <Button
+                              size="sm" variant="ghost" className="h-7 px-2 text-xs text-destructive hover:text-destructive"
+                              title="Retirer"
+                              onClick={() => run(() => removeTable({ tableId: t.id }), "Table retirée.")}
+                            >
+                              <Trash2 className="size-3" />
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                </div>
-              ))}
-            </div>
-            {tables.length === 0 && <EmptyState title="Aucune table" hint="Chaque table génère un QR Code unique." />}
+
+                  {filteredTables.length === 0 && (
+                    <EmptyState
+                      title={tableStatusFilter !== "all" ? "Aucune table avec ce statut" : "Aucune table"}
+                      hint={tableStatusFilter !== "all" ? "Essayez un autre filtre." : "Chaque table génère un QR Code unique."}
+                    />
+                  )}
+                </>
+              );
+            })()}
           </TabsContent>
+
+          {/* ── EditTable Dialog ─────────────────────────────────────── */}
+          <EditTableDialog
+            open={!!editingTable}
+            onOpenChange={(o) => { if (!o) setEditingTable(null); }}
+            table={editingTable}
+            onSave={async (data: EditTableDraft) => {
+              try {
+                await updateTable({ tableId: data.tableId, restaurantId: activeId!, tableNumber: data.tableNumber, capacity: data.capacity });
+                toast.success("Table mise à jour.");
+                setEditingTable(null);
+                tablesPoll.refresh();
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "Échec.");
+              }
+            }}
+          />
 
           {/* ── Staff ────────────────────────────────────────────────── */}
           <TabsContent value="staff" className="mt-5 space-y-3">
@@ -1070,7 +1901,41 @@ export default function Dashboard() {
                     <div className="space-y-4">
                       <div className="rounded-lg border border-border bg-card p-4">
                         <p className="mb-3 text-sm font-semibold">Livreurs en temps réel · <span className="text-muted-foreground font-normal">{drivers.length} actif{drivers.length !== 1 ? "s" : ""}</span></p>
-                        <DriverMap drivers={drivers} center={center} height={380} />
+                        {drivers.length > 0 && (
+                          <div className="mb-3 flex flex-wrap gap-2">
+                            {drivers.map((d) => (
+                              <button
+                                key={d.userId}
+                                type="button"
+                                onClick={() => setTrackedDriverId((id) => (id === d.userId ? null : d.userId))}
+                                className={["rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                                  trackedDriverId === d.userId
+                                    ? "border-primary/40 bg-primary/10 text-primary"
+                                    : "border-border bg-background text-muted-foreground hover:text-foreground"].join(" ")}
+                              >
+                                {trackedDriverId === d.userId ? "✕ Fermer · " : "🧭 Itinéraire · "}{d.fullName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {trackedDriverId
+                          ? <DeliveryTrackingMap route={liveRoutePoll.data} center={center} height={380} />
+                          : <DriverMap drivers={drivers} center={center} height={380} />}
+                        {trackedDriverId && (
+                          <div className="mt-2 space-y-1">
+                            <div className="flex flex-wrap gap-3 text-[11px] text-muted-foreground">
+                              <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#2563eb]" />Route restaurant → client</span>
+                              <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#f97316]" />Route livreur → prochain point</span>
+                              <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#64748b]" />Chemin déjà parcouru</span>
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                              {liveRoutePoll.data?.order
+                                ? `${liveRoutePoll.data.order.orderNumber} · ${liveRoutePoll.data.order.deliveryAddress ?? "adresse inconnue"}`
+                                : "Aucune course active pour ce livreur."}
+                              {liveRoutePoll.data?.nextRoute ? ` · reste ${(liveRoutePoll.data.nextRoute.distanceM / 1000).toFixed(1)} km (${Math.round(liveRoutePoll.data.nextRoute.durationS / 60)} min)` : ""}
+                            </p>
+                          </div>
+                        )}
                         {drivers.length === 0 && <p className="mt-3 text-center text-xs text-muted-foreground">Aucun livreur actif.</p>}
                       </div>
                       <DeliveriesView restaurantId={activeId} context={staffContext || fakeContext} embedded trackLocation={false} />
@@ -1258,7 +2123,7 @@ export default function Dashboard() {
       />
       <CreateOrderDialog open={newOrderOpen} onOpenChange={setNewOrderOpen} tables={tables.map((t) => ({ id: t.id, tableNumber: t.tableNumber }))} menuItems={menuItems}
         onCreate={async (data) => {
-          const basePayload = { restaurantId: activeId!, orderType: "dine_in" as const, tableId: data.tableId, paymentMethod: data.paymentMethod, notes: data.notes, items: data.items };
+          const basePayload = { restaurantId: activeId!, orderType: "dine_in" as const, tableId: data.tableId, paymentMethod: data.paymentMethod, notes: data.notes, items: data.items, customerPhone: data.customerPhone, deliveryNote: data.deliveryNote };
           const signature = JSON.stringify(basePayload);
           if (orderAttempt.current?.signature !== signature) orderAttempt.current = { signature, requestId: createRequestId() };
           const requestId = orderAttempt.current.requestId;

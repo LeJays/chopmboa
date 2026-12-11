@@ -48,7 +48,7 @@ export interface OrderRow {
   id: string;
   order_number?: string | null;
   order_type: "dine_in" | "delivery";
-  status: "pending" | "confirmed" | "in_kitchen" | "ready" | "served" | "delivered" | "cancelled";
+  status: "pending" | "confirmed" | "in_kitchen" | "ready" | "served" | "delivered" | "cancelled" | "out_for_delivery";
   total_fcfa: number | string;
   payment_method: "cash" | "mobile_money";
   payment_status: "pending" | "paid";
@@ -116,6 +116,15 @@ export interface UITable {
   status: "free" | "occupied" | "reserved";
 }
 
+export interface UIOrderItem {
+  id: string;
+  menuItemId: string | null;
+  itemName: string;
+  quantity: number;
+  unitPriceFcfa: number;
+  subtotalFcfa: number;
+}
+
 export interface UIOrder {
   id: string;
   orderNumber: string;
@@ -132,7 +141,12 @@ export interface UIOrder {
   paymentMethod: "cash" | "mobile_money";
   paymentStatus: "pending" | "paid";
   customerName: string | null;
+  deliveryAddress: string | null;
+  tableNumber: string | null;
+  waiterName: string | null;
+  waiterAvatar: string | null;
   createdAt: number;
+  items: UIOrderItem[];
 }
 
 export interface UIAuditLog {
@@ -249,7 +263,21 @@ export function mapTable(t: TableRow): UITable {
 }
 
 export function mapOrder(
-  o: OrderRow & { order_number?: string | null },
+  o: OrderRow & {
+    order_number?: string | null;
+    delivery_address?: string | null;
+    table_number?: string | null;
+    waiter_name?: string | null;
+    waiter_avatar?: string | null;
+    items?: {
+      id: string;
+      menu_item_id: string | null;
+      item_name: string;
+      quantity: number;
+      unit_price_fcfa: number | string;
+      subtotal_fcfa: number | string;
+    }[];
+  },
 ): UIOrder {
   return {
     id: o.id,
@@ -260,7 +288,19 @@ export function mapOrder(
     paymentMethod: o.payment_method,
     paymentStatus: o.payment_status,
     customerName: o.customer_name,
+    deliveryAddress: o.delivery_address ?? null,
+    tableNumber: o.table_number ?? null,
+    waiterName: o.waiter_name ?? null,
+    waiterAvatar: o.waiter_avatar ?? null,
     createdAt: new Date(o.created_at).getTime(),
+    items: (o.items ?? []).map((item) => ({
+      id: item.id,
+      menuItemId: item.menu_item_id,
+      itemName: item.item_name,
+      quantity: Number(item.quantity),
+      unitPriceFcfa: Number(item.unit_price_fcfa),
+      subtotalFcfa: Number(item.subtotal_fcfa),
+    })),
   };
 }
 

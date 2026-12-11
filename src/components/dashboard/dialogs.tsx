@@ -869,6 +869,73 @@ export function CreateTableDialog({
   );
 }
 
+export interface EditTableDraft {
+  tableId: string;
+  tableNumber: string;
+  capacity: number;
+}
+
+export function EditTableDialog({
+  open,
+  onOpenChange,
+  table,
+  onSave,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  table: { id: string; tableNumber: string; capacity: number } | null;
+  onSave: (data: EditTableDraft) => Promise<void>;
+}) {
+  const [tableNumber, setTableNumber] = useState("");
+  const [capacity, setCapacity] = useState("4");
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    if (table) {
+      setTableNumber(table.tableNumber);
+      setCapacity(String(table.capacity));
+    }
+  }, [table]);
+
+  const submit = async () => {
+    if (!table || !tableNumber.trim() || pending) return;
+    setPending(true);
+    try {
+      await onSave({ tableId: table.id, tableNumber: tableNumber.trim(), capacity: Number(capacity) || 4 });
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>Modifier la table</DialogTitle>
+          <DialogDescription>Modifiez le numéro ou la capacité de cette table.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="et-num">Numéro / Nom *</Label>
+            <Input id="et-num" value={tableNumber} onChange={(e) => setTableNumber(e.target.value)} placeholder="T5" />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="et-cap">Places</Label>
+            <Input id="et-cap" value={capacity} onChange={(e) => setCapacity(e.target.value)} inputMode="numeric" placeholder="4" />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>Annuler</Button>
+          <Button onClick={submit} disabled={pending || !tableNumber.trim()}>
+            {pending && <Loader2 className="mr-2 size-4 animate-spin" />}
+            Enregistrer
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function CreateCategoryDialog({
   open,
   onOpenChange,
@@ -953,11 +1020,15 @@ export function CreateOrderDialog({
     paymentMethod: "cash" | "mobile_money";
     items: OrderLineDraft[];
     notes?: string;
+    customerPhone?: string | null;
+    deliveryNote?: string | null;
   }) => Promise<void>;
 }) {
   const [tableId, setTableId] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "mobile_money">("cash");
   const [notes, setNotes] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [deliveryNote, setDeliveryNote] = useState("");
   const [cart, setCart] = useState<Record<string, number>>({});
   const [pending, setPending] = useState(false);
 
@@ -982,6 +1053,8 @@ export function CreateOrderDialog({
     setTableId("");
     setPaymentMethod("cash");
     setNotes("");
+    setCustomerPhone("");
+    setDeliveryNote("");
     setCart({});
   };
 
@@ -997,6 +1070,8 @@ export function CreateOrderDialog({
           quantity,
         })),
         notes: notes || undefined,
+        customerPhone: customerPhone.trim() || null,
+        deliveryNote: deliveryNote.trim() || null,
       });
       reset();
     } finally {
@@ -1109,6 +1184,28 @@ export function CreateOrderDialog({
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Ex: sans piment, à servir rapidement"
             />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-2">
+              <Label htmlFor="o-phone">Téléphone client</Label>
+              <Input
+                id="o-phone"
+                type="tel"
+                value={customerPhone}
+                onChange={(e) => setCustomerPhone(e.target.value)}
+                placeholder="+237 6…"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="o-delivery-note">Note de livraison</Label>
+              <Input
+                id="o-delivery-note"
+                value={deliveryNote}
+                onChange={(e) => setDeliveryNote(e.target.value)}
+                placeholder="Ex: sonner au portail, appeler avant d'arriver"
+              />
+            </div>
           </div>
 
           <div className="flex items-center justify-between rounded-lg bg-muted px-3 py-2.5">

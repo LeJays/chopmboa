@@ -11,6 +11,7 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import webPush from "web-push";
 import { createApp, type Env } from "./index.ts";
+import { createWebPushSender } from "./push.ts";
 
 const databaseUrl = process.env.DATABASE_URL;
 const jwtSecret = process.env.JWT_SECRET;
@@ -31,6 +32,7 @@ const env: Env = {
   APP_URL: process.env.APP_URL,
   SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
   SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
+  ORS_API_KEY: process.env.ORS_API_KEY,
 };
 
 // Configure web-push VAPID
@@ -55,7 +57,9 @@ if (vapidPublicKey && vapidPrivateKey) {
   );
 }
 
-const { app, ensureSchema } = createApp(env);
+const { app, ensureSchema } = createApp(env, undefined, {
+  sendPush: createWebPushSender(env),
+});
 void ensureSchema().catch((error) => {
   console.error("Database schema initialization failed. The interface remains available; database actions will report connection errors.", error);
 });
