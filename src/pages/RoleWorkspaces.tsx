@@ -742,7 +742,9 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
 
   const setStatus    = useAction(api.orders.setStatus);
   const assignOrder  = useAction<{ orderId: string; restaurantId: string; driverUserId: string | null }, { ok: true }>(api.delivery.assignOrder);
+  const markFailed   = useAction<{ orderId: string; restaurantId?: string; reason?: string }, { id: string; status: string }>(api.delivery.markFailed);
   const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, tracking ? { restaurantId, driverUserId: context.userId } : null, 10_000, tracking);
+  const myDeliveredPoll = usePollAction<any[]>(api.delivery.myDelivered, tracking ? { restaurantId } : null, 15_000, tracking);
 
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -757,16 +759,82 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
   const enRoute  = orders.filter(o => o.status === "out_for_delivery");
   const stats    = statsPoll.data;
 
+  // Notification sonore + toast quand une nouvelle course arrive pour ce livreur.
+  const knownIdsRef = useRef<Set<string>>(new Set());
+  const hasInitializedRef = useRef(false);
+  useEffect(() => {
+    if (!tracking) return;
+    const mine = [...toPick, ...enRoute].filter(o => !o.delivery_driver_id || o.delivery_driver_id === context.userId);
+    const currentIds = new Set(mine.map(o => o.id));
+    if (hasInitializedRef.current) {
+      const newOnes = mine.filter(o => !knownIdsRef.current.has(o.id));
+      if (newOnes.length) {
+        try { const a = new AudioContext(), osc = a.createOscillator(), g = a.createGain(); osc.connect(g); g.connect(a.destination); osc.frequency.value = 880; g.gain.setValueAtTime(0.2, a.currentTime); g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.8); osc.start(); osc.stop(a.currentTime + 0.8); } catch { /**/ }
+        newOnes.forEach(o => toast(`📦 Nouvelle course : ${o.order_number}`, { description: o.delivery_address ?? o.customer_name ?? "", duration: 8000 }));
+      }
+    } else {
+      hasInitializedRef.current = true;
+    }
+    knownIdsRef.current = currentIds;
+  }, [toPick, enRoute, tracking, context.userId]);
+
   const move = async (o: ActiveOrder, to: "out_for_delivery" | "delivered") => {
     setPendingId(o.id);
     try {
+      if (!navigator.onLine) throw Object.assign(new Error("Hors connexion"), { name: "NetworkError" });
       await setStatus({ orderId: o.id, status: to });
       poll.refresh(); statsPoll.refresh();
-      if (to === "delivered") { toast.success(`${o.order_number} livrée !`); deliveredPoll.refresh(); }
+      if (to === "delivered") { toast.success(`${o.order_number} livrée !`); deliveredPoll.refresh(); myDeliveredPoll.refresh(); }
     }
-    catch (err) { toast.error(err instanceof Error ? err.message : "Erreur."); }
+    catch (err) {
+      if (isTemporaryConnectionError(err)) {
+        // File hors ligne : on réessaiera au retour de la connexion.
+        try { await enqueueOfflineOrder({ requestId: createRequestId(), action: "orders.setStatus", payload: { orderId: o.id, status: to }, restaurantId, queuedAt: Date.now(), status: "queued" }); } catch { /**/ }
+        toast.info(`${o.order_number} sera mise à jour dès le retour de la connexion.`);
+      } else {
+        toast.error(err instanceof Error ? err.message : "Erreur.");
+      }
+    }
     finally { setPendingId(null); }
   };
+
+  const failOrder = async (o: ActiveOrder, reason: string) => {
+    setPendingId(o.id);
+    try {
+      if (!navigator.onLine) throw Object.assign(new Error("Hors connexion"), { name: "NetworkError" });
+      await markFailed({ orderId: o.id, restaurantId, reason });
+      toast.success(`${o.order_number} marquée échouée.`);
+      poll.refresh(); statsPoll.refresh();
+    } catch (err) {
+      if (isTemporaryConnectionError(err)) {
+        try { await enqueueOfflineOrder({ requestId: createRequestId(), action: "delivery.markFailed", payload: { orderId: o.id, restaurantId, reason }, restaurantId, queuedAt: Date.now(), status: "queued" }); } catch { /**/ }
+        toast.info(`${o.order_number} sera marquée échouée dès le retour de la connexion.`);
+      } else {
+        toast.error(err instanceof Error ? err.message : "Erreur.");
+      }
+    } finally { setPendingId(null); }
+  };
+
+  // Flush de la file hors ligne au retour de la connexion.
+  useEffect(() => {
+    const flush = async () => {
+      try {
+        const entries = await listOfflineOrders();
+        const mine = entries.filter(e => e.restaurantId === restaurantId);
+        if (!mine.length) return;
+        for (const entry of mine) {
+          try {
+            if (entry.action === "orders.setStatus") await setStatus(entry.payload as any);
+            else if (entry.action === "delivery.markFailed") await markFailed(entry.payload as any);
+          } catch { /**/ }
+        }
+        poll.refresh();
+      } catch { /**/ }
+    };
+    window.addEventListener("online", flush);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void flush(); });
+    return () => { window.removeEventListener("online", flush); };
+  }, [restaurantId]);
 
   function ElapsedBadge({ since }: { since: string | Date | null }) {
     if (!since) return null;
@@ -912,9 +980,36 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
             <p className="text-[10px] text-muted-foreground">Non assignée — tu peux la prendre.</p>
           )}
 
-          {/* CTA */}
-          <div className="flex items-center gap-2 pt-0.5">
+          {/* Navigation + CTA */}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
             <span className="text-xs font-bold text-primary flex-1">{formatFcfa(o.total_fcfa)}</span>
+            {o.delivery_address && (
+              <a
+                href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(o.delivery_address)}`}
+                target="_blank" rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[10px] font-medium text-primary hover:bg-primary/5"
+                onClick={e => e.stopPropagation()}
+              >
+                <Navigation className="size-3" /> Client
+              </a>
+            )}
+            {tracking && liveRoutePoll.data?.restaurant && (
+              <a
+                href={`https://www.google.com/maps/dir/?api=1&destination=${liveRoutePoll.data.restaurant.lat},${liveRoutePoll.data.restaurant.lng}`}
+                target="_blank" rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[10px] font-medium text-muted-foreground hover:bg-muted"
+                onClick={e => e.stopPropagation()}
+              >
+                <Navigation className="size-3" /> Restaurant
+              </a>
+            )}
+            {isEnRoute && !lockedByOther && (
+              <Button size="sm" variant="outline" className="h-7 text-xs text-destructive hover:bg-destructive/10"
+                disabled={pendingId === o.id}
+                onClick={() => { const reason = window.prompt("Motif de l’échec (optionnel)") ?? ""; if (reason !== null) void failOrder(o, reason); }}>
+                {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} Échec
+              </Button>
+            )}
             <Button size="sm" className={["h-7 text-xs", isEnRoute ? "bg-emerald-600 hover:bg-emerald-700 text-white" : ""].join(" ")}
               disabled={pendingId === o.id || lockedByOther}
               title={lockedByOther ? "Cette course est assignée à un autre livreur" : undefined}
@@ -1029,13 +1124,13 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
         >
           <PackageCheck className="size-3.5 text-sky-500" />
           <span className="text-xs font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">Livrées aujourd'hui</span>
-          <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">{deliveredPoll.data?.length ?? 0}</span>
+          <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">{tracking ? (myDeliveredPoll.data?.length ?? 0) : (deliveredPoll.data?.length ?? 0)}</span>
           <span className="ml-auto mr-2 text-[10px] font-semibold text-sky-700 dark:text-sky-300">{formatFcfa(stats?.collected_today ?? 0)} encaissés</span>
           <ChevronDown className={["size-3.5 text-muted-foreground transition-transform", showDelivered ? "rotate-180" : ""].join(" ")} />
         </button>
         {showDelivered && (
           <div className="space-y-2">
-            {(deliveredPoll.data ?? []).map(o => (
+            {((tracking ? (myDeliveredPoll.data ?? []) : (deliveredPoll.data ?? [])) as any[]).map(o => (
               <div key={o.id} className="overflow-hidden rounded-xl border border-border/60 bg-card">
                 <div className="flex items-center justify-between border-b border-border/60 bg-muted/30 px-3 py-2">
                   <div className="flex items-center gap-2">
@@ -1078,7 +1173,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
                 </div>
               </div>
             ))}
-            {(deliveredPoll.data ?? []).length === 0 && (
+            {(tracking ? (myDeliveredPoll.data ?? []) : (deliveredPoll.data ?? [])).length === 0 && (
               <p className="rounded-lg border border-dashed p-4 text-xs text-muted-foreground">Aucune livraison terminée aujourd'hui.</p>
             )}
           </div>

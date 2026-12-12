@@ -1,10 +1,10 @@
 export interface OfflineOrder {
   requestId: string;
-  action: "orders.create" | "orders.createByQr";
+  action: "orders.create" | "orders.createByQr" | "orders.setStatus" | "delivery.markFailed";
   payload: Record<string, unknown>;
   restaurantId?: string;
   queuedAt: number;
-  paymentAfterSync: boolean;
+  paymentAfterSync?: boolean;
   serverOrderId?: string;
   serverOrder?: unknown;
   status: "queued" | "failed";

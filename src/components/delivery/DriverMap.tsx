@@ -17,6 +17,7 @@ export interface DriverLocation {
   lat: number;
   lng: number;
   updatedAt: string;
+  online?: boolean;
   activeOrders: {
     id: string;
     orderNumber: string;

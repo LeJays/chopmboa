@@ -247,6 +247,8 @@ export default function Dashboard() {
   const drivers = useMemo<DriverLocation[]>(() => driverLocationsPoll.data ?? [], [driverLocationsPoll.data]);
   const [trackedDriverId, setTrackedDriverId] = useState<string | null>(null);
   const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
+  const driverStatsPoll = usePollAction<any[]>(api.delivery.driverStats, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
+  const autoAssignAction = useAction<{ restaurantId: string }, { assigned: number }>(api.delivery.assignAuto);
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -1947,6 +1949,74 @@ export default function Dashboard() {
                         </div>
                       </div>
                       <div className="space-y-4 pt-5">
+                        {/* Tableau des livreurs (phase B) */}
+                        <div className="rounded-lg border border-border bg-card p-4">
+                          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h3 className="text-sm font-semibold">Livreurs du restaurant</h3>
+                              <p className="text-[11px] text-muted-foreground">Statut, courses actives et performances du jour.</p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={async () => {
+                                try {
+                                  const res = await autoAssignAction({ restaurantId: activeId });
+                                  toast.success(`${res.assigned} course(s) assignée(s) automatiquement.`);
+                                  driverStatsPoll.refresh();
+                                } catch (err) { toast.error(err instanceof Error ? err.message : "Erreur."); }
+                              }}>
+                                Assignation auto
+                              </Button>
+                              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => driverStatsPoll.refresh()}>Rafraîchir</Button>
+                            </div>
+                          </div>
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-xs">
+                              <thead>
+                                <tr className="border-b text-left text-muted-foreground">
+                                  <th className="py-2 pr-3">Livreur</th>
+                                  <th className="py-2 pr-3">Statut</th>
+                                  <th className="py-2 pr-3">Dernière pos.</th>
+                                  <th className="py-2 pr-3">En cours</th>
+                                  <th className="py-2 pr-3">Livrées auj.</th>
+                                  <th className="py-2 pr-3">CA auj.</th>
+                                  <th className="py-2 pr-3">Appel</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {(driverStatsPoll.data ?? []).map((d: any) => {
+                                  const stale = d.lastSeen ? (Date.now() - new Date(d.lastSeen).getTime()) / 60_000 >= 5 : true;
+                                  return (
+                                    <tr key={d.userId} className="border-b last:border-0">
+                                      <td className="py-2 pr-3 font-medium">{d.fullName}</td>
+                                      <td className="py-2 pr-3">
+                                        <span className={["rounded-full px-2 py-0.5 text-[10px] font-semibold", d.online ? "bg-emerald-500/10 text-emerald-700" : "bg-muted text-muted-foreground"].join(" ")}>
+                                          {d.online ? "En ligne" : "Hors ligne"}
+                                        </span>
+                                      </td>
+                                      <td className="py-2 pr-3 text-muted-foreground">
+                                        {d.lastSeen ? (stale ? <span className="text-amber-600">{Math.floor((Date.now()-new Date(d.lastSeen).getTime())/60000)} min</span> : "récente") : "—"}
+                                      </td>
+                                      <td className="py-2 pr-3">{d.activeOrders}</td>
+                                      <td className="py-2 pr-3">{d.deliveredToday}</td>
+                                      <td className="py-2 pr-3">{Number(d.revenueToday).toLocaleString("fr-FR")} FCFA</td>
+                                      <td className="py-2 pr-3">
+                                        {d.phone ? (
+                                          <a href={`tel:${d.phone}`} className="inline-flex items-center gap-1 text-primary hover:underline">
+                                            <Phone className="size-3" /> Appeler
+                                          </a>
+                                        ) : <span className="text-muted-foreground">—</span>}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                                {(driverStatsPoll.data ?? []).length === 0 && (
+                                  <tr><td colSpan={7} className="py-4 text-center text-muted-foreground">Aucun livreur pour ce restaurant.</td></tr>
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                          {driverStatsPoll.error && <p className="mt-2 text-xs text-destructive">Erreur : {driverStatsPoll.error.message}</p>}
+                        </div>
                         <DeliveriesView restaurantId={activeId} context={staffContext || fakeContext} embedded />
                       </div>
                     </div>
