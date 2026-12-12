@@ -21,11 +21,14 @@ export function RoleShell({
   icon,
   actions,
   children,
+  bleed = false,
 }: {
   context: StaffContext;
   title: string;
   icon: ReactNode;
   actions?: ReactNode;
+  /** Retire les marges du contenu : utile pour une carte plein écran. */
+  bleed?: boolean;
   children: ReactNode;
 }) {
   const { signOut } = useAuth();
@@ -114,7 +117,11 @@ export function RoleShell({
           </Button>
         </div>
       </header>
-      <main className="mx-auto max-w-7xl px-4 py-5">{children}</main>
+      {bleed ? (
+        <main className="w-full">{children}</main>
+      ) : (
+        <main className="mx-auto max-w-7xl px-4 py-5">{children}</main>
+      )}
     </div>
   );
 }

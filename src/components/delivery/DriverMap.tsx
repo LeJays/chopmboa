@@ -48,7 +48,8 @@ interface DriverMapProps {
   drivers: DriverLocation[];
   /** Centre par défaut si aucun livreur (coordonnées du restaurant ou Yaoundé) */
   center?: [number, number];
-  height?: number;
+  /** Hauteur en pixels, ou "100%" pour remplir le conteneur parent. */
+  height?: number | string;
   /** Routes à dessiner (route du livreur, route vers le client…) */
   paths?: MapPath[];
   /** Chemin déjà parcouru */
@@ -306,7 +307,7 @@ export function DriverMap({
  * Carte de suivi d'un livreur : sa position, le restaurant, le client,
  * la route prévue et le chemin déjà parcouru.
  */
-export function DeliveryTrackingMap({ route, center, height = 380 }: { route?: LiveRoute; center?: [number, number]; height?: number }) {
+export function DeliveryTrackingMap({ route, center, height = 380 }: { route?: LiveRoute; center?: [number, number]; height?: number | string }) {
   const driver = route?.driver;
   const driverLat = driver?.lat ?? null;
   const driverLng = driver?.lng ?? null;

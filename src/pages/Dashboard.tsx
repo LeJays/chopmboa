@@ -243,9 +243,9 @@ export default function Dashboard() {
   const auditPoll       = usePollAction<unknown[]>(api.audit.listByRestaurant, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "audit");
   const suggestionsPoll = usePollAction<{suggestions:{type:string;text:string}[];generatedAt:string}>(api.suggestions.owner, selectedId ? {restaurantId:selectedId}:null, 60_000, tab === "suggestions" && Boolean(planPoll.data?.hasAiSuggestions));
   const permissionsPoll = usePollAction<{user_id:string;full_name:string;role:string;permissions:Record<string,boolean>}[]>(api.permissions.list, selectedId ? {restaurantId:selectedId}:null, 30_000, tab === "permissions" && Boolean(planPoll.data?.hasCustomPermissions));
-  const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
+  const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
   const [trackedDriverId, setTrackedDriverId] = useState<string | null>(null);
-  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 20_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
+  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -1886,48 +1886,66 @@ export default function Dashboard() {
                   const drivers: DriverLocation[] = driverLocationsPoll.data ?? [];
                   const ar = restaurants.find(r => r.id === activeId);
                   const center: [number, number] = ar?.latitude && ar?.longitude ? [ar.latitude, ar.longitude] : [3.848, 11.502];
+                  const ageMinutes = (iso: string) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60_000));
+                  const freshness = (iso: string) => {
+                    const minutes = ageMinutes(iso);
+                    return minutes < 1 ? "à l’instant" : `il y a ${minutes} min`;
+                  };
                   return (
-                    <div className="space-y-4">
-                      <div className="rounded-lg border border-border bg-card p-4">
-                        <p className="mb-3 text-sm font-semibold">Livreurs en temps réel · <span className="text-muted-foreground font-normal">{drivers.length} actif{drivers.length !== 1 ? "s" : ""}</span></p>
-                        {drivers.length > 0 && (
-                          <div className="mb-3 flex flex-wrap gap-2">
-                            {drivers.map((d) => (
-                              <button
-                                key={d.userId}
-                                type="button"
-                                onClick={() => setTrackedDriverId((id) => (id === d.userId ? null : d.userId))}
-                                className={["rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                                  trackedDriverId === d.userId
-                                    ? "border-primary/40 bg-primary/10 text-primary"
-                                    : "border-border bg-background text-muted-foreground hover:text-foreground"].join(" ")}
-                              >
-                                {trackedDriverId === d.userId ? "✕ Fermer · " : "🧭 Itinéraire · "}{d.fullName}
-                              </button>
-                            ))}
-                          </div>
-                        )}
+                    <div>
+                      {/* Carte plein écran : toute la page à l’arrivée, le reste au scroll. */}
+                      <div className="relative -mx-4 -mt-5 h-[calc(100dvh-5.5rem)] overflow-hidden border-b bg-muted sm:-mx-6 lg:-mx-8">
                         {trackedDriverId
-                          ? <DeliveryTrackingMap route={liveRoutePoll.data} center={center} height={380} />
-                          : <DriverMap drivers={drivers} center={center} height={380} />}
-                        {trackedDriverId && (
-                          <div className="mt-2 space-y-1">
-                            <div className="flex flex-wrap gap-3 text-[11px] text-muted-foreground">
-                              <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#2563eb]" />Route restaurant → client</span>
-                              <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#f97316]" />Route livreur → prochain point</span>
-                              <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#64748b]" />Chemin déjà parcouru</span>
-                            </div>
-                            <p className="text-xs text-muted-foreground">
-                              {liveRoutePoll.data?.order
-                                ? `${liveRoutePoll.data.order.orderNumber} · ${liveRoutePoll.data.order.deliveryAddress ?? "adresse inconnue"}`
-                                : "Aucune course active pour ce livreur."}
-                              {liveRoutePoll.data?.nextRoute ? ` · reste ${(liveRoutePoll.data.nextRoute.distanceM / 1000).toFixed(1)} km (${Math.round(liveRoutePoll.data.nextRoute.durationS / 60)} min)` : ""}
-                            </p>
+                          ? <DeliveryTrackingMap route={liveRoutePoll.data} center={center} height="100%" />
+                          : <DriverMap drivers={drivers} center={center} height="100%" />}
+                        <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-start gap-2">
+                          <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-lg border bg-card/95 px-3 py-2 text-xs shadow-sm backdrop-blur">
+                            <span className="font-semibold">Livreurs en temps réel</span>
+                            <span className="text-muted-foreground">{drivers.length} position{drivers.length !== 1 ? "s" : ""} reçue{drivers.length !== 1 ? "s" : ""}</span>
+                            {drivers.map((d) => {
+                              const stale = ageMinutes(d.updatedAt) >= 2;
+                              return (
+                                <button
+                                  key={d.userId}
+                                  type="button"
+                                  onClick={() => setTrackedDriverId((id) => (id === d.userId ? null : d.userId))}
+                                  title={stale ? "Ce livreur n’envoie plus sa position" : undefined}
+                                  className={["rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                                    trackedDriverId === d.userId
+                                      ? "border-primary/40 bg-primary/10 text-primary"
+                                      : stale
+                                        ? "border-border bg-muted text-muted-foreground"
+                                        : "border-emerald-300/60 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300"].join(" ")}
+                                >
+                                  {trackedDriverId === d.userId ? "✕ Fermer · " : "🧭 Itinéraire · "}{d.fullName}
+                                  <span className="ml-1 opacity-70">· {freshness(d.updatedAt)}</span>
+                                </button>
+                              );
+                            })}
+                            {drivers.length === 0 && (
+                              <span className="text-muted-foreground">Aucun livreur n’a encore envoyé sa position.</span>
+                            )}
                           </div>
-                        )}
-                        {drivers.length === 0 && <p className="mt-3 text-center text-xs text-muted-foreground">Aucun livreur actif.</p>}
+                          {trackedDriverId && (
+                            <div className="pointer-events-auto max-w-full rounded-lg border bg-card/95 px-3 py-2 text-[11px] text-muted-foreground shadow-sm backdrop-blur">
+                              <div className="flex flex-wrap gap-3">
+                                <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#2563eb]" />Route restaurant → client</span>
+                                <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#f97316]" />Route livreur → prochain point</span>
+                                <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#64748b]" />Chemin déjà parcouru</span>
+                              </div>
+                              <p className="mt-1">
+                                {liveRoutePoll.data?.order
+                                  ? `${liveRoutePoll.data.order.orderNumber} · ${liveRoutePoll.data.order.deliveryAddress ?? "adresse inconnue"}`
+                                  : "Aucune course active pour ce livreur."}
+                                {liveRoutePoll.data?.nextRoute ? ` · reste ${(liveRoutePoll.data.nextRoute.distanceM / 1000).toFixed(1)} km (${Math.round(liveRoutePoll.data.nextRoute.durationS / 60)} min)` : ""}
+                              </p>
+                            </div>
+                          )}
+                        </div>
                       </div>
-                      <DeliveriesView restaurantId={activeId} context={staffContext || fakeContext} embedded trackLocation={false} />
+                      <div className="space-y-4 pt-5">
+                        <DeliveriesView restaurantId={activeId} context={staffContext || fakeContext} embedded />
+                      </div>
                     </div>
                   );
                 })()

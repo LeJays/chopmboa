@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NoWorkspace, RoleShell } from "@/components/RoleShell";
 import { DeliveryTrackingMap, type LiveRoute } from "@/components/delivery/DriverMap";
+import { useDriverLocationShare, type LocationShare } from "@/hooks/use-driver-location";
 import { usePollAction } from "@/hooks/use-poll";
 import { useStaffContext, type StaffContext } from "@/hooks/use-staff-context";
 import { createRequestId, isTemporaryConnectionError, useAction, api } from "@/lib/neon-actions";
@@ -714,11 +715,14 @@ export function WaiterView({ restaurantId, context, embedded }: { restaurantId: 
    ═══════════════════════════════════════════════════════════════════════ */
 export function DeliveriesPage() {
   const g = useRoleGuard();
+  // Le partage GPS vit ici : il reste actif sur tout l'espace du livreur.
+  const locationShare = useDriverLocationShare(g.context?.primaryRestaurantId ?? null, Boolean(g.context?.primaryRestaurantId));
   if (g.node) return g.node;
-  return <DeliveriesView restaurantId={g.context!.primaryRestaurantId!} context={g.context!} />;
+  return <DeliveriesView restaurantId={g.context!.primaryRestaurantId!} context={g.context!} locationShare={locationShare} />;
 }
 
-export function DeliveriesView({ restaurantId, context, embedded, trackLocation = true }: { restaurantId: string; context: StaffContext; embedded?: boolean; trackLocation?: boolean }) {
+export function DeliveriesView({ restaurantId, context, embedded, locationShare }: { restaurantId: string; context: StaffContext; embedded?: boolean; locationShare?: LocationShare }) {
+  const tracking = Boolean(locationShare);
   const poll         = usePollAction<ActiveOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
   const deliveredPoll = usePollAction<{
     id: string; order_number: string; customer_name: string | null; customer_phone: string | null;
@@ -737,15 +741,14 @@ export function DeliveriesView({ restaurantId, context, embedded, trackLocation 
   );
 
   const setStatus    = useAction(api.orders.setStatus);
-  const updateLoc    = useAction(api.delivery.updateLocation);
   const assignOrder  = useAction<{ orderId: string; restaurantId: string; driverUserId: string | null }, { ok: true }>(api.delivery.assignOrder);
-  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, trackLocation ? { restaurantId, driverUserId: context.userId } : null, 20_000, trackLocation);
+  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, tracking ? { restaurantId, driverUserId: context.userId } : null, 10_000, tracking);
 
   const [pendingId, setPendingId] = useState<string | null>(null);
-  const [gps, setGps] = useState<"idle" | "active" | "denied">("idle");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showDelivered, setShowDelivered] = useState(false);
-  const watchRef     = useRef<number | null>(null);
+  const gps = locationShare?.status ?? "idle";
+  const gpsMessage = locationShare?.message ?? null;
 
   const isManager = context.role === "owner" || context.role === "manager";
 
@@ -753,18 +756,6 @@ export function DeliveriesView({ restaurantId, context, embedded, trackLocation 
   const toPick   = orders.filter(o => o.status === "ready");
   const enRoute  = orders.filter(o => o.status === "out_for_delivery");
   const stats    = statsPoll.data;
-
-  const sendLoc = useCallback((pos: GeolocationPosition) => {
-    void updateLoc({ restaurantId, lat: pos.coords.latitude, lng: pos.coords.longitude }).catch(() => {});
-  }, [restaurantId, updateLoc]);
-
-  useEffect(() => {
-    if (!trackLocation) return;
-    if (!navigator.geolocation) { setGps("denied"); return; }
-    navigator.geolocation.getCurrentPosition(p => { setGps("active"); sendLoc(p); }, () => setGps("denied"));
-    watchRef.current = navigator.geolocation.watchPosition(p => { setGps("active"); sendLoc(p); }, () => setGps("denied"), { maximumAge: 30_000, timeout: 10_000 });
-    return () => { if (watchRef.current != null) navigator.geolocation.clearWatch(watchRef.current); };
-  }, [sendLoc, trackLocation]);
 
   const move = async (o: ActiveOrder, to: "out_for_delivery" | "delivered") => {
     setPendingId(o.id);
@@ -936,29 +927,35 @@ export function DeliveriesView({ restaurantId, context, embedded, trackLocation 
     );
   };
 
-  const inner = (
+  const content = (
     <div className="space-y-5">
-      {/* GPS status (livreur uniquement) */}
-      {trackLocation && (
+      {/* État du partage GPS (livreur uniquement) */}
+      {tracking && (
         <div className={["flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
           gps === "active"  ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300" :
-          gps === "denied"  ? "border-red-200 bg-red-50/50 text-destructive" :
+          gps === "denied" || gps === "error" || gps === "unsupported" ? "border-red-200 bg-red-50/50 text-destructive" :
           "border-border bg-muted/40 text-muted-foreground"].join(" ")}>
-          <span>{gps === "active" ? "📡" : gps === "denied" ? "❌" : "⏳"}</span>
-          {gps === "active" && `Position partagée avec ${context.primaryRestaurantName ?? "le restaurant"}`}
-          {gps === "denied" && "GPS refusé — activez la localisation pour partager votre position"}
-          {gps === "idle"   && "Demande de localisation en cours…"}
+          <span>{gps === "active" ? "📡" : gps === "idle" ? "⏳" : "❌"}</span>
+          <span className="flex-1">
+            {gps === "active" && `Position partagée avec ${context.primaryRestaurantName ?? "le restaurant"} et son manager`}
+            {gps === "denied" && (gpsMessage ?? "GPS refusé — activez la localisation pour partager votre position")}
+            {gps === "error" && (gpsMessage ?? "L’envoi de la position a échoué. Réessayez.")}
+            {gps === "unsupported" && (gpsMessage ?? "Ce navigateur ne donne pas accès au GPS.")}
+            {gps === "idle"   && "Demande de localisation en cours…"}
+          </span>
+          {(gps === "denied" || gps === "error" || gps === "unsupported") && locationShare && (
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[10px]" onClick={locationShare.retry}>Réessayer</Button>
+          )}
         </div>
       )}
 
-      {/* Mon itinéraire (livreur) */}
-      {trackLocation && liveRoutePoll.data?.order && (
+      {/* Détails de la course en cours (livreur) */}
+      {tracking && liveRoutePoll.data?.driver && (
         <div className="rounded-lg border border-border bg-card p-3">
           <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
             <Navigation className="size-3.5 text-primary" />
-            Mon itinéraire · {liveRoutePoll.data.order.orderNumber}
+            {liveRoutePoll.data.order ? `Mon itinéraire · ${liveRoutePoll.data.order.orderNumber}` : "Ma position — aucune course en cours"}
           </p>
-          <DeliveryTrackingMap route={liveRoutePoll.data} height={320} />
           <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
             <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#2563eb]" />Route restaurant → client</span>
             <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#f97316]" />Ma route</span>
@@ -1090,6 +1087,41 @@ export function DeliveriesView({ restaurantId, context, embedded, trackLocation 
     </div>
   );
 
-  if (embedded) return inner;
-  return <RoleShell context={context} title="Livraison" icon={<Bike className="size-3.5" />}>{inner}</RoleShell>;
+  if (embedded) return content;
+
+  const liveRoute = liveRoutePoll.data;
+  const mapCenter: [number, number] | undefined = liveRoute?.restaurant
+    ? [liveRoute.restaurant.lat, liveRoute.restaurant.lng]
+    : undefined;
+
+  return (
+    <RoleShell bleed context={context} title="Livraison" icon={<Bike className="size-3.5" />}>
+      {/* La carte occupe toute la page ; les courses se trouvent au scroll. */}
+      <div className="relative h-[calc(100dvh-3.5rem)] w-full bg-muted">
+        <DeliveryTrackingMap route={liveRoute} center={mapCenter} height="100%" />
+        <div className="pointer-events-none absolute inset-x-3 top-3 flex items-start justify-between gap-2">
+          <div className="pointer-events-auto max-w-[70%] rounded-lg border bg-card/95 px-3 py-2 shadow-sm backdrop-blur">
+            <p className="flex items-center gap-1.5 text-xs font-semibold">
+              <Navigation className="size-3.5 text-primary" />
+              {gps === "active" ? "Ma position partagée" : "Ma position"}
+            </p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
+              {gps === "active"
+                ? `Visible par ${context.primaryRestaurantName ?? "le restaurant"} et son manager.`
+                : gpsMessage ?? "En attente du signal GPS…"}
+            </p>
+          </div>
+          <a
+            href="#courses"
+            className="pointer-events-auto rounded-lg border bg-card/95 px-3 py-2 text-[11px] font-medium shadow-sm backdrop-blur"
+          >
+            Mes courses ↓
+          </a>
+        </div>
+      </div>
+      <div id="courses" className="mx-auto max-w-7xl px-4 py-5">
+        {content}
+      </div>
+    </RoleShell>
+  );
 }

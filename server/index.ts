@@ -3877,7 +3877,8 @@ export function createApp(
       const locRes = await sql(`SELECT dl.user_id::text, u.full_name, u.avatar_url, dl.lat, dl.lng, dl.updated_at FROM driver_locations dl
         JOIN users u ON u.id = dl.user_id
         JOIN restaurant_staff rs ON rs.restaurant_id=dl.restaurant_id AND rs.user_id=dl.user_id AND rs.role='delivery' AND rs.deleted_at IS NULL
-        WHERE dl.restaurant_id = $1::uuid AND dl.updated_at > NOW() - INTERVAL '5 minutes'`, [body.restaurantId]);
+        WHERE dl.restaurant_id = $1::uuid AND dl.updated_at > NOW() - INTERVAL '12 hours'
+        ORDER BY dl.updated_at DESC`, [body.restaurantId]);
       const result = await Promise.all(locRes.map(async (driver: { user_id: string; full_name: string; avatar_url: string | null; lat: number; lng: number; updated_at: string }) => {
         const ordRes = await sql(`SELECT id::text, order_number, status, customer_name, delivery_address, total_fcfa FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status IN ('ready', 'out_for_delivery') AND delivery_driver_id = $2::uuid`, [body.restaurantId, driver.user_id]);
         return { userId: driver.user_id, fullName: driver.full_name, avatarUrl: driver.avatar_url, lat: Number(driver.lat), lng: Number(driver.lng), updatedAt: driver.updated_at, activeOrders: ordRes.map((o: { id: string; order_number: string; status: string; customer_name: string; delivery_address: string; total_fcfa: number }) => ({ id: o.id, orderNumber: o.order_number, status: o.status, customerName: o.customer_name, deliveryAddress: o.delivery_address, totalFcfa: Number(o.total_fcfa) })) };
