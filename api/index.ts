@@ -16,7 +16,12 @@ type VercelGlobals = typeof globalThis & { __chopmboaPgPool?: PgPool };
 function getDatabasePool(connectionString: string): PgPool {
   const runtime = globalThis as VercelGlobals;
   if (!runtime.__chopmboaPgPool) {
-    const { Pool } = createRequire(import.meta.url)("pg") as {
+    // Vercel peut compiler cette fonction en CommonJS : `import.meta.url` est
+    // alors vide et `createRequire(undefined)` lève une erreur. On retombe donc
+    // sur le dossier courant (/var/task), où se trouve node_modules.
+    const moduleUrl = (import.meta as { url?: string }).url;
+    const requireBase = moduleUrl && moduleUrl.startsWith("file:") ? moduleUrl : `${process.cwd()}/`;
+    const { Pool } = createRequire(requireBase)("pg") as {
       Pool: new (options: Record<string, unknown>) => PgPool;
     };
     const pool = new Pool({
@@ -67,11 +72,17 @@ export default async function vercelHandler(
       SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
       ORS_API_KEY: process.env.ORS_API_KEY,
     };
-    const pool = getDatabasePool(databaseUrl);
-    const queryExecutor: DatabaseQueryExecutor = async (query, params) => {
-      const result = await pool.query(query, params);
-      return result.rows;
-    };
+    let queryExecutor: DatabaseQueryExecutor | undefined;
+    try {
+      const pool = getDatabasePool(databaseUrl);
+      queryExecutor = async (query, params) => {
+        const result = await pool.query(query, params);
+        return result.rows;
+      };
+    } catch (error) {
+      // Le client `pg` n'a pas pu être chargé : on utilise le driver HTTP Neon.
+      console.error("PostgreSQL pool unavailable, falling back to the Neon HTTP driver:", error);
+    }
     app = createApp(env, queryExecutor, { sendPush: createWebPushSender(env) }).app;
   }
 
