@@ -16,7 +16,7 @@ import {
   Wallet, Zap, CreditCard, ShoppingBag, Star, Mail, Phone,
   ChevronDown, Ellipsis, LogOut, List, LayoutGrid, Copy, GripVertical, Eye, ArrowUpDown, Trash2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
@@ -244,6 +244,7 @@ export default function Dashboard() {
   const suggestionsPoll = usePollAction<{suggestions:{type:string;text:string}[];generatedAt:string}>(api.suggestions.owner, selectedId ? {restaurantId:selectedId}:null, 60_000, tab === "suggestions" && Boolean(planPoll.data?.hasAiSuggestions));
   const permissionsPoll = usePollAction<{user_id:string;full_name:string;role:string;permissions:Record<string,boolean>}[]>(api.permissions.list, selectedId ? {restaurantId:selectedId}:null, 30_000, tab === "permissions" && Boolean(planPoll.data?.hasCustomPermissions));
   const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
+  const drivers = useMemo<DriverLocation[]>(() => driverLocationsPoll.data ?? [], [driverLocationsPoll.data]);
   const [trackedDriverId, setTrackedDriverId] = useState<string | null>(null);
   const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
 
@@ -1883,7 +1884,6 @@ export default function Dashboard() {
                 ws === "cuisine"   ? <KitchenView    restaurantId={activeId} context={staffContext || fakeContext} embedded advanced={Boolean(planInfo?.hasAdvancedKds)} /> :
                 ws === "serveur"   ? <WaiterView     restaurantId={activeId} context={staffContext || fakeContext} embedded /> :
                 (() => {
-                  const drivers: DriverLocation[] = driverLocationsPoll.data ?? [];
                   const ar = restaurants.find(r => r.id === activeId);
                   const center: [number, number] = ar?.latitude && ar?.longitude ? [ar.latitude, ar.longitude] : [3.848, 11.502];
                   const ageMinutes = (iso: string) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60_000));
@@ -1924,6 +1924,9 @@ export default function Dashboard() {
                             })}
                             {drivers.length === 0 && (
                               <span className="text-muted-foreground">Aucun livreur n’a encore envoyé sa position.</span>
+                            )}
+                            {driverLocationsPoll.error && (
+                              <span className="text-destructive">Erreur : {driverLocationsPoll.error.message}</span>
                             )}
                           </div>
                           {trackedDriverId && (

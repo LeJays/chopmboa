@@ -210,12 +210,21 @@ export function DriverMap({
       attributionControl: { compact: true, customAttribution: MAP_ATTRIBUTION },
     });
     map.addControl(new NavigationControl({ showCompass: false }), "top-right");
-    const onLoad = () => setReady(true);
+    const onLoad = () => {
+      map.resize();
+      setReady(true);
+    };
     map.on("load", onLoad);
     mapRef.current = map;
 
+    const resizeObserver = new ResizeObserver(() => {
+      try { map.resize(); } catch { /* carte détruite */ }
+    });
+    if (containerRef.current) resizeObserver.observe(containerRef.current);
+
     return () => {
       map.off("load", onLoad);
+      resizeObserver.disconnect();
       markersRef.current.forEach((marker) => marker.remove());
       markersRef.current = [];
       map.remove();
@@ -228,6 +237,10 @@ export function DriverMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !ready) return;
+
+    // La carte peut avoir changé de taille (onglet devenu visible) :
+    // on recalcule avant de dessiner les marqueurs.
+    try { map.resize(); } catch { /* ignore */ }
 
     setLine(map, "trail", trail, { color: "#64748b", width: 4, opacity: 0.75, dashed: true });
     paths.forEach((path, index) => {
@@ -287,11 +300,16 @@ export function DriverMap({
       fitKey ?? drivers.map((driver) => `${driver.userId}:${driver.lat.toFixed(4)},${driver.lng.toFixed(4)}`).join("|");
 
     if (fitPoints.length > 0 && lastFitRef.current !== autoKey) {
-      lastFitRef.current = autoKey;
-      if (fitPoints.length === 1) {
-        map.easeTo({ center: [fitPoints[0][1], fitPoints[0][0]], zoom: 15, duration: 0 });
-      } else {
-        map.fitBounds(boundsOf(fitPoints), { padding: 48, maxZoom: 16, duration: 0 });
+      // Ne recadre que si la carte a une taille réelle : sinon fitBounds
+      // produit des coordonnées invalides (carte masquée dans un onglet).
+      const canvas = map.getCanvas();
+      if (canvas && canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+        lastFitRef.current = autoKey;
+        if (fitPoints.length === 1) {
+          map.easeTo({ center: [fitPoints[0][1], fitPoints[0][0]], zoom: 15, duration: 0 });
+        } else {
+          try { map.fitBounds(boundsOf(fitPoints), { padding: 48, maxZoom: 16, duration: 0 }); } catch { /* ignore */ }
+        }
       }
     }
   }, [ready, drivers, paths, trail, restaurant, destination, fitKey]);

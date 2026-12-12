@@ -3880,7 +3880,7 @@ export function createApp(
         WHERE dl.restaurant_id = $1::uuid AND dl.updated_at > NOW() - INTERVAL '12 hours'
         ORDER BY dl.updated_at DESC`, [body.restaurantId]);
       const result = await Promise.all(locRes.map(async (driver: { user_id: string; full_name: string; avatar_url: string | null; lat: number; lng: number; updated_at: string }) => {
-        const ordRes = await sql(`SELECT id::text, order_number, status, customer_name, delivery_address, total_fcfa FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status IN ('ready', 'out_for_delivery') AND delivery_driver_id = $2::uuid`, [body.restaurantId, driver.user_id]);
+        const ordRes = await sql(`SELECT id::text, 'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number, status, customer_name, delivery_address, total_fcfa FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status IN ('ready', 'out_for_delivery') AND delivery_driver_id = $2::uuid`, [body.restaurantId, driver.user_id]);
         return { userId: driver.user_id, fullName: driver.full_name, avatarUrl: driver.avatar_url, lat: Number(driver.lat), lng: Number(driver.lng), updatedAt: driver.updated_at, activeOrders: ordRes.map((o: { id: string; order_number: string; status: string; customer_name: string; delivery_address: string; total_fcfa: number }) => ({ id: o.id, orderNumber: o.order_number, status: o.status, customerName: o.customer_name, deliveryAddress: o.delivery_address, totalFcfa: Number(o.total_fcfa) })) };
       }));
       return c.json(result);
@@ -3916,7 +3916,7 @@ export function createApp(
         ? { name: rest.name, lat: Number(rest.lat), lng: Number(rest.lng) }
         : null;
       const orderRows = await sql<{ id: string; order_number: string; status: string; customer_name: string | null; delivery_address: string | null }[]>(
-        `SELECT id::text, order_number, status, customer_name, delivery_address FROM orders
+        `SELECT id::text, 'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number, status, customer_name, delivery_address FROM orders
          WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND delivery_driver_id = $2::uuid
            AND status IN ('ready', 'out_for_delivery')
          ORDER BY (status = 'out_for_delivery') DESC, created_at DESC LIMIT 1`,
