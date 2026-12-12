@@ -12,7 +12,7 @@ const DEFAULT_INTERVAL_MS = 15_000;
 const OFFLINE_READ_SNAPSHOTS = new Set([
   "staff.whoAmI", "plans.current", "restaurants.listMine", "restaurants.kpis",
   "orders.listRecent", "orders.activeWithItems", "menu.listItems", "menu.listCategories",
-  "tables.list", "tables.resolveByToken", "inventory.list",
+  "tables.list", "tables.resolveByToken", "inventory.list", "dashboard.ownerBootstrap",
 ]);
 
 export function usePollAction<T>(
@@ -39,6 +39,8 @@ export function usePollAction<T>(
 
   const run = useCallback(async () => {
     if (inFlight.current || Date.now() < retryAfter.current) return;
+    // Onglet caché : on ne consomme pas la connexion pour rien.
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     if (argsRef.current === "null") {
       if (mounted.current) {
         setData(undefined);
@@ -103,11 +105,21 @@ export function usePollAction<T>(
         }
       }).catch(() => undefined);
     }
-    void run();
+    // Les sondes ne partent pas toutes à la même milliseconde : le serveur
+    // et la base reçoivent moins de requêtes à la fois.
+    const startDelayMs = Math.floor(Math.random() * 400);
+    const startId = window.setTimeout(() => void run(), startDelayMs);
     const id = window.setInterval(() => void run(), intervalMs);
+    // Retour sur l'onglet : on redemande tout de suite.
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void run();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       mounted.current = false;
+      window.clearTimeout(startId);
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [run, argsKey, tick, intervalMs, enabled]);
 

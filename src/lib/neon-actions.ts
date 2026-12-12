@@ -16,7 +16,7 @@ const SAFE_READ_ACTIONS = new Set([
   "reports.ownerComparison", "reports.owner", "superAdmin.overview", "superAdmin.dashboardOverview",
   "superAdmin.listAccounts", "superAdmin.listRestaurants", "superAdmin.listPlans", "superAdmin.listAudit",
   "superAdmin.accountHistory", "superAdmin.supportList", "superAdmin.runtimeStatus", "superAdmin.financialOverview",
-  "support.listMine", "plans.current", "kitchen.capabilities", "kitchen.listStations", "kitchen.listMenuRouting",
+  "support.listMine", "plans.current", "dashboard.ownerBootstrap", "kitchen.capabilities", "kitchen.listStations", "kitchen.listMenuRouting",
   "orders.markPaid", "orders.setStatus", "tables.activeOrders",
   "delivery.listDelivered", "delivery.stats", "delivery.listDrivers", "delivery.liveRoute",
 ]);
@@ -60,7 +60,7 @@ export async function requestAction<T = unknown>(actionRef: ActionRef, args?: ob
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyArgs),
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(40_000),
       });
       const text = await response.text();
       let result: any;
@@ -73,6 +73,8 @@ export async function requestAction<T = unknown>(actionRef: ActionRef, args?: ob
       if (!response.ok) throw Object.assign(new Error(result?.error || "La requête a échoué."), { status: response.status });
       return result as T;
     } catch (error) {
+      // Le serveur a déjà eu 40 s : inutile de recommencer et de faire attendre.
+      if ((error as { name?: string })?.name === "TimeoutError") throw error;
       if (attempt >= attempts || !isTemporaryConnectionError(error)) throw error;
       await wait(350 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150));
     }

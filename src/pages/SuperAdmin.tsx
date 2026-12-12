@@ -26,8 +26,7 @@ import {
   Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip as RechartsTooltip,
   XAxis, YAxis,
 } from "recharts";
-import { CircleMarker, MapContainer, Popup, TileLayer, useMap } from "react-leaflet";
-import "leaflet/dist/leaflet.css";
+import { CoverageMap } from "@/components/delivery/CoverageMap";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
@@ -245,26 +244,6 @@ function paymentMethodLabel(method: AdminSubscriptionPayment["payment_method"]) 
 function localDateInputValue(date = new Date()) {
   const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
   return local.toISOString().slice(0, 10);
-}
-
-function FitRestaurantMarkers({ restaurants }: { restaurants: AdminRestaurant[] }) {
-  const map = useMap();
-  useEffect(() => {
-    const located = restaurants.filter(
-      (restaurant) =>
-        Number.isFinite(Number(restaurant.latitude)) &&
-        Number.isFinite(Number(restaurant.longitude)),
-    );
-    if (!located.length) return;
-    map.fitBounds(
-      located.map((restaurant) => [
-        Number(restaurant.latitude),
-        Number(restaurant.longitude),
-      ]),
-      { padding: [36, 36], maxZoom: 12 },
-    );
-  }, [map, restaurants]);
-  return null;
 }
 
 function formatDate(value: string | null | undefined) {
@@ -1772,31 +1751,16 @@ function SuperAdminDashboard({
               <CardContent>
                 {locatedRestaurants.length ? (
                   <div className="h-[65vh] min-h-96 overflow-hidden rounded-xl border">
-                    <MapContainer center={[3.848, 11.502]} zoom={6} className="h-full w-full">
-                      <TileLayer
-                        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-                        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                      />
-                      <FitRestaurantMarkers restaurants={locatedRestaurants} />
-                      {locatedRestaurants.map((restaurant) => (
-                        <CircleMarker
-                          key={restaurant.id}
-                          center={[Number(restaurant.latitude), Number(restaurant.longitude)]}
-                          radius={8}
-                          pathOptions={{
-                            color: restaurant.is_active ? "#166534" : "#b91c1c",
-                            fillColor: restaurant.is_active ? "#22c55e" : "#ef4444",
-                            fillOpacity: 0.85,
-                          }}
-                        >
-                          <Popup>
-                            <strong>{restaurant.name}</strong><br />
-                            {restaurant.owner_name}<br />
-                            {restaurant.address ?? "Zone non renseignée"}
-                          </Popup>
-                        </CircleMarker>
-                      ))}
-                    </MapContainer>
+                    <CoverageMap
+                      points={locatedRestaurants.map((restaurant) => ({
+                        id: restaurant.id,
+                        lat: Number(restaurant.latitude),
+                        lng: Number(restaurant.longitude),
+                        title: restaurant.name,
+                        lines: [restaurant.owner_name ?? "", restaurant.address ?? "Zone non renseignée"],
+                        active: restaurant.is_active,
+                      }))}
+                    />
                   </div>
                 ) : (
                   <div className="flex min-h-60 flex-col items-center justify-center rounded-xl border border-dashed text-center">

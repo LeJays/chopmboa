@@ -93,8 +93,25 @@ export function createApp(
     return false;
   };
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /* Cache mémoire court : évite de redemander deux fois la même donnée sur un
+     réseau lent. Vidé dès qu'une écriture a lieu, donc jamais périmé longtemps. */
+  const shortCache = new Map<string, { at: number; value: unknown }>();
+  const SHORT_CACHE_TTL_MS = 30_000;
+  const SHORT_CACHE_MAX = 200;
+  const clearShortCache = () => { if (shortCache.size > 0) shortCache.clear(); };
+  const readThroughCache = async <T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> => {
+    const hit = shortCache.get(key);
+    if (hit && Date.now() - hit.at <= ttlMs) return hit.value as T;
+    const value = await load();
+    if (shortCache.size >= SHORT_CACHE_MAX) shortCache.clear();
+    shortCache.set(key, { at: Date.now(), value });
+    return value;
+  };
+
   const sql = async <T = any>(query: string, params?: unknown[]): Promise<T> => {
     const isReadOnlySelect = /^\s*SELECT\b/i.test(query);
+    if (!isReadOnlySelect) clearShortCache();
     const maxAttempts = isReadOnlySelect ? 3 : 1;
     for (let attempt = 1; ; attempt++) {
       try {
@@ -744,7 +761,7 @@ export function createApp(
     current_period_end: string | null;
   };
 
-  const getOwnerPlan = async (ownerId: string): Promise<OwnerPlan | null> => {
+  const loadOwnerPlan = async (ownerId: string): Promise<OwnerPlan | null> => {
     const plans = await sql<OwnerPlan[]>(
       `SELECT p.code, p.name,
         CASE WHEN o.owner_id IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > NOW())
@@ -771,6 +788,93 @@ export function createApp(
       [ownerId],
     );
     return plans[0] ?? null;
+  };
+
+  // Le plan d'un propriétaire change rarement : on le garde 30 s.
+  const getOwnerPlan = (ownerId: string): Promise<OwnerPlan | null> =>
+    readThroughCache(`plan:${ownerId}`, SHORT_CACHE_TTL_MS, () => loadOwnerPlan(ownerId));
+
+  // Le propriétaire d'un restaurant ne change jamais : on le garde 30 s.
+  const getRestaurantOwnerId = (restaurantId: string): Promise<string | null> =>
+    readThroughCache(`owner:${restaurantId}`, SHORT_CACHE_TTL_MS, async () => {
+      const owners = await sql<{ owner_id: string }[]>(
+        `SELECT owner_id FROM restaurants WHERE id = $1::uuid AND deleted_at IS NULL LIMIT 1`,
+        [restaurantId],
+      );
+      return owners[0]?.owner_id ?? null;
+    });
+
+  /* ── Lectures réutilisées par l'écran propriétaire ─────────────────── */
+  // Elles servent aux actions unitaires et à l'appel groupé
+  // `dashboard.ownerBootstrap`, pour ne pas écrire deux fois le même SQL.
+  const listMyRestaurants = (userId: string) =>
+    sql(`
+        SELECT r.id, r.name, r.description, r.address, r.phone, r.is_active, r.created_at,
+                -- Un logo en base64 peut peser des centaines de Ko. On ne l'envoie
+                -- pas dans les listes (rechargées souvent) : la page Réglages
+                -- demande le logo complet avec restaurants.getSettings.
+                CASE WHEN length(r.logo_url) <= 4000 THEN r.logo_url ELSE NULL END AS logo_url,
+                r.latitude, r.longitude, r.landmark,
+                r.momo_active, r.momo_number, r.momo_name,
+                r.om_active, r.om_number, r.om_name,
+                r.cash_active, r.payment_instructions,
+                (r.owner_id = $1::uuid) as is_owner
+         FROM restaurants r
+         WHERE (r.owner_id = $1::uuid OR r.id IN (
+           SELECT restaurant_id FROM restaurant_staff WHERE user_id = $1::uuid AND deleted_at IS NULL
+         )) AND r.deleted_at IS NULL AND r.is_active = true
+         ORDER BY r.created_at DESC`,
+      [userId]
+    );
+
+  const listRestaurantMembers = (restaurantId: string) =>
+    sql(
+        `SELECT 'owner-' || r.owner_id as id, 'owner' as role, u.full_name, u.email, u.phone, u.avatar_url, u.id::text as user_id, true as is_owner
+         FROM restaurants r JOIN users u ON r.owner_id = u.id WHERE r.id = $1::uuid
+         UNION ALL
+         SELECT rs.id::text, rs.role::text, u.full_name, u.email, u.phone, u.avatar_url, u.id::text, false
+         FROM restaurant_staff rs JOIN users u ON rs.user_id = u.id JOIN restaurants r ON rs.restaurant_id = r.id
+         WHERE rs.restaurant_id = $1::uuid AND rs.deleted_at IS NULL AND rs.user_id != r.owner_id`,
+        [restaurantId]
+    );
+
+  // Le plan d'un propriétaire, mis en forme pour l'écran.
+  const buildEffectivePlan = async (planOwnerId: string) => {
+    const plan = await getOwnerPlan(planOwnerId);
+    if (!plan) {
+      return {
+        planCode: "discovery", planName: "Découverte",
+        maxRestaurants: 2, maxTablesPerRestaurant: 6, maxUsersPerRestaurant: 6,
+        status: "expired", inTrial: false, trialDaysLeft: 0, readOnly: true,
+        hasDelivery: false, hasFullReports: false, hasInventory:false, hasAiSuggestions:false, hasAdvancedKds:false, hasCustomPermissions:false,
+      };
+    }
+    const now = Date.now();
+    const trialEndsAt = plan.trial_ends_at ? new Date(plan.trial_ends_at) : null;
+    const inTrial = plan.status === "trial" && trialEndsAt != null && trialEndsAt.getTime() > now;
+    const active = isPlanActive(plan);
+    const status = active ? plan.status : plan.status === "cancelled" ? "cancelled" : "expired";
+    const trialDaysLeft = inTrial && trialEndsAt
+      ? Math.ceil((trialEndsAt.getTime() - now) / (1000 * 60 * 60 * 24))
+      : 0;
+    return {
+      planCode: plan.code,
+      planName: plan.name,
+      priceFcfa: plan.price_fcfa ?? 0,
+      maxRestaurants: plan.max_restaurants ?? -1,
+      maxTablesPerRestaurant: plan.max_tables_per_restaurant ?? -1,
+      maxUsersPerRestaurant: plan.max_users_per_restaurant ?? -1,
+      status, inTrial, trialEndsAt: trialEndsAt?.getTime(), trialDaysLeft,
+      readOnly: !active,
+      features: planFeatures(plan),
+      hasDelivery: hasPlanFeature(plan, "delivery"),
+      hasFullReports: hasPlanFeature(plan, "full_reports"),
+      hasInventory: hasPlanFeature(plan, "inventory"),
+      hasAiSuggestions: hasPlanFeature(plan, "ai_suggestions"),
+      hasAdvancedKds: hasPlanFeature(plan, "advanced_kds"),
+      hasCustomPermissions: hasPlanFeature(plan, "custom_permissions"),
+      currentPeriodEnd: plan.current_period_end ? new Date(plan.current_period_end).getTime() : undefined,
+    };
   };
 
   const planFeatures = (plan: OwnerPlan | null): string[] => {
@@ -1311,11 +1415,7 @@ export function createApp(
         : null;
       let ownerId: string | null = null;
       if (restaurantId) {
-        const owners = await sql<{ owner_id: string }[]>(
-          `SELECT owner_id FROM restaurants WHERE id = $1::uuid AND deleted_at IS NULL LIMIT 1`,
-          [restaurantId],
-        );
-        ownerId = owners[0]?.owner_id ?? null;
+        ownerId = await getRestaurantOwnerId(restaurantId);
       } else if (actionRef === "orders.createByQr" && typeof actionBody.tableToken === "string") {
         const owners = await sql<{ owner_id: string }[]>(
           `SELECT r.owner_id FROM restaurant_tables t
@@ -1407,11 +1507,8 @@ export function createApp(
         return c.json({ error: "Corps de requête JSON invalide." }, 400);
       }
       if (body.restaurantId) {
-        const owners = await sql<{ owner_id: string }[]>(
-          `SELECT owner_id FROM restaurants WHERE id = $1::uuid AND deleted_at IS NULL LIMIT 1`,
-          [body.restaurantId],
-        );
-        const plan = owners[0] ? await getOwnerPlan(owners[0].owner_id) : null;
+        const planOwnerId = await getRestaurantOwnerId(body.restaurantId);
+        const plan = planOwnerId ? await getOwnerPlan(planOwnerId) : null;
         if (!hasPlanFeature(plan, "delivery")) {
           return c.json({ error: "Le module de livraison n’est pas inclus dans les options actives de cet abonnement." }, 403);
         }
@@ -2457,21 +2554,7 @@ export function createApp(
     if (actionRef === "restaurants.listMine") {
       const payload = await getAuth();
       if (!payload) return c.json([]);
-      const rows = await sql(
-        `SELECT r.id, r.name, r.description, r.address, r.phone, r.is_active, r.created_at,
-                r.logo_url, r.latitude, r.longitude, r.landmark,
-                r.momo_active, r.momo_number, r.momo_name,
-                r.om_active, r.om_number, r.om_name,
-                r.cash_active, r.payment_instructions,
-                (r.owner_id = $1::uuid) as is_owner
-         FROM restaurants r
-         WHERE (r.owner_id = $1::uuid OR r.id IN (
-           SELECT restaurant_id FROM restaurant_staff WHERE user_id = $1::uuid AND deleted_at IS NULL
-         )) AND r.deleted_at IS NULL AND r.is_active = true
-         ORDER BY r.created_at DESC`,
-        [payload.sub]
-      );
-      return c.json(rows);
+      return c.json(await listMyRestaurants(payload.sub));
     }
 
     /* ── restaurants.get / restaurants.getSettings ── */
@@ -2660,16 +2743,7 @@ export function createApp(
     if (actionRef === "restaurants.listMembers") {
       const body = await c.req.json<{ restaurantId?: string }>();
       if (!body.restaurantId) return c.json([]);
-      const rows = await sql(
-        `SELECT 'owner-' || r.owner_id as id, 'owner' as role, u.full_name, u.email, u.phone, u.avatar_url, u.id::text as user_id, true as is_owner
-         FROM restaurants r JOIN users u ON r.owner_id = u.id WHERE r.id = $1::uuid
-         UNION ALL
-         SELECT rs.id::text, rs.role::text, u.full_name, u.email, u.phone, u.avatar_url, u.id::text, false
-         FROM restaurant_staff rs JOIN users u ON rs.user_id = u.id JOIN restaurants r ON rs.restaurant_id = r.id
-         WHERE rs.restaurant_id = $1::uuid AND rs.deleted_at IS NULL AND rs.user_id != r.owner_id`,
-        [body.restaurantId]
-      );
-      return c.json(rows);
+      return c.json(await listRestaurantMembers(body.restaurantId));
     }
 
     /* ── restaurants.kpis ── */
@@ -3147,7 +3221,9 @@ export function createApp(
                 t.id as "tableId", t.table_number as "tableNumber",
                 r.id as "restaurantId", r.name as "restaurantName",
                 r.description as "restaurantDescription", r.address as "restaurantAddress",
-                r.phone as "restaurantPhone", r.logo_url as "logoUrl", r.logo_url,
+                r.phone as "restaurantPhone",
+                CASE WHEN length(r.logo_url) <= 4000 THEN r.logo_url ELSE NULL END as "logoUrl",
+                CASE WHEN length(r.logo_url) <= 4000 THEN r.logo_url ELSE NULL END as logo_url,
                 r.latitude, r.longitude, r.landmark,
                 r.momo_active as "momoActive", r.momo_number as "momoNumber", r.momo_name as "momoName",
                 r.om_active as "omActive", r.om_number as "omNumber", r.om_name as "omName",
@@ -3202,7 +3278,7 @@ export function createApp(
           COALESCE(json_agg(json_build_object(
             'id', oi.id,
             'menu_item_id', oi.menu_item_id,
-            'item_name', COALESCE(mi.name, oi.item_name),
+            'item_name', mi.name,
             'quantity', oi.quantity,
             'unit_price_fcfa', oi.unit_price_fcfa,
             'subtotal_fcfa', oi.subtotal_fcfa
@@ -3900,41 +3976,36 @@ export function createApp(
         if (!access[0] || (access[0].owner_id!==payload.sub && access[0].role!=="manager")) return c.json({error:"Accès aux informations de l’abonnement refusé."},403);
         planOwnerId = access[0].owner_id;
       }
-      const plan = await getOwnerPlan(planOwnerId);
-      if (!plan) {
-        return c.json({
-          planCode: "discovery", planName: "Découverte",
-          maxRestaurants: 2, maxTablesPerRestaurant: 6, maxUsersPerRestaurant: 6,
-          status: "expired", inTrial: false, trialDaysLeft: 0, readOnly: true,
-          hasDelivery: false, hasFullReports: false, hasInventory:false, hasAiSuggestions:false, hasAdvancedKds:false, hasCustomPermissions:false,
-        });
+      return c.json(await buildEffectivePlan(planOwnerId));
+    }
+
+    /* ── dashboard.ownerBootstrap ── */
+    // Un seul appel pour les blocs légers du premier écran : restaurants,
+    // plan et équipe. Les blocs lourds (indicateurs, commandes) gardent leur
+    // propre appel, pour qu'un bloc lent ne bloque pas les autres.
+    if (actionRef === "dashboard.ownerBootstrap") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string }>();
+      const restaurants = await listMyRestaurants(payload.sub) as { id: string }[];
+      const wantedId = body.restaurantId && restaurants.some((restaurant) => restaurant.id === body.restaurantId)
+        ? body.restaurantId
+        : restaurants[0]?.id ?? null;
+      if (!wantedId) {
+        return c.json({ restaurantId: null, restaurants, plan: await buildEffectivePlan(payload.sub), members: [] });
       }
-      const now = Date.now();
-      const trialEndsAt = plan.trial_ends_at ? new Date(plan.trial_ends_at) : null;
-      const inTrial = plan.status === "trial" && trialEndsAt != null && trialEndsAt.getTime() > now;
-      const active = isPlanActive(plan);
-      const status = active ? plan.status : plan.status === "cancelled" ? "cancelled" : "expired";
-      const trialDaysLeft = inTrial && trialEndsAt
-        ? Math.ceil((trialEndsAt.getTime() - now) / (1000 * 60 * 60 * 24))
-        : 0;
-      return c.json({
-        planCode: plan.code,
-        planName: plan.name,
-        priceFcfa: plan.price_fcfa ?? 0,
-        maxRestaurants: plan.max_restaurants ?? -1,
-        maxTablesPerRestaurant: plan.max_tables_per_restaurant ?? -1,
-        maxUsersPerRestaurant: plan.max_users_per_restaurant ?? -1,
-        status, inTrial, trialEndsAt: trialEndsAt?.getTime(), trialDaysLeft,
-        readOnly: !active,
-        features: planFeatures(plan),
-        hasDelivery: hasPlanFeature(plan, "delivery"),
-        hasFullReports: hasPlanFeature(plan, "full_reports"),
-        hasInventory: hasPlanFeature(plan, "inventory"),
-        hasAiSuggestions: hasPlanFeature(plan, "ai_suggestions"),
-        hasAdvancedKds: hasPlanFeature(plan, "advanced_kds"),
-        hasCustomPermissions: hasPlanFeature(plan, "custom_permissions"),
-        currentPeriodEnd: plan.current_period_end ? new Date(plan.current_period_end).getTime() : undefined,
-      });
+      const access = (await sql<{ owner_id: string; role: string | null }[]>(
+        `SELECT r.owner_id, rs.role::text AS role FROM restaurants r
+         LEFT JOIN restaurant_staff rs ON rs.restaurant_id = r.id AND rs.user_id = $2::uuid AND rs.deleted_at IS NULL
+         WHERE r.id = $1::uuid AND r.deleted_at IS NULL AND r.is_active = true LIMIT 1`,
+        [wantedId, payload.sub],
+      ))[0];
+      const allowed = Boolean(access && (access.owner_id === payload.sub || access.role === "manager"));
+      const [plan, members] = await Promise.all([
+        buildEffectivePlan(allowed && access ? access.owner_id : payload.sub),
+        allowed ? listRestaurantMembers(wantedId) : Promise.resolve([]),
+      ]);
+      return c.json({ restaurantId: wantedId, restaurants, plan, members });
     }
 
     /* ── demoSeed ── */

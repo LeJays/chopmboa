@@ -213,23 +213,26 @@ export default function Dashboard() {
   const [tableQrBulkPending, setTableQrBulkPending] = useState(false);
   const supportPoll = usePollAction<{id:string;subject:string;message:string;status:string;created_at:string}[]>(api.support.listMine, {}, 30_000, tab === "support" && isOwner);
 
-  const restaurantsPoll = usePollAction<unknown[]>(
-    api.restaurants.listMine,
-    {},
-    60_000,
-    !newRestaurantOpen,
-  );
+  // Un seul appel pour les blocs légers du premier écran : restaurants, plan
+  // et équipe. Les blocs lourds (indicateurs, commandes) gardent leur appel.
+  const bootstrapPoll = usePollAction<{
+    restaurantId: string | null;
+    restaurants: unknown[];
+    plan: PlanInfo | null;
+    members: unknown[];
+  }>(api.dashboard.ownerBootstrap, selectedId ? { restaurantId: selectedId } : {}, 30_000, !newRestaurantOpen);
   const canViewRestaurantPlan = isOwner || staffContext?.role === "manager";
-  const planScope = selectedId ? { restaurantId: selectedId } : isOwner ? {} : null;
-  const planPoll        = usePollAction<PlanInfo>(
-    api.plans.effective,
-    planScope,
-    60_000,
-    !newRestaurantOpen && canViewRestaurantPlan,
-  );
+  // Mêmes noms qu'avant : le reste de l'écran les utilise déjà.
+  const restaurantsPoll = {
+    data: bootstrapPoll.data?.restaurants,
+    hasLoaded: bootstrapPoll.hasLoaded,
+    error: bootstrapPoll.error,
+    refresh: bootstrapPoll.refresh,
+  };
+  const planPoll = { data: bootstrapPoll.data?.plan, refresh: bootstrapPoll.refresh };
   // Keep the overview live, but only poll detailed data while its section is open.
   // This avoids keeping every owner dashboard query active in parallel.
-  const membersPoll     = usePollAction<unknown[]>(api.restaurants.listMembers, selectedId ? { restaurantId: selectedId } : null, 30_000, tab === "overview" || tab === "staff");
+  const membersPoll = { data: bootstrapPoll.data?.members, refresh: bootstrapPoll.refresh };
   const kpisPoll        = usePollAction<UIKpis>(api.restaurants.kpis, selectedId ? { restaurantId: selectedId, period: overviewPeriod } : null, 30_000, tab === "overview");
   const ordersPoll      = usePollAction<unknown[]>(api.orders.listRecent, selectedId ? { restaurantId: selectedId, limit: 100 } : null, 15_000, tab === "overview" || tab === "orders");
   const menuPoll        = usePollAction<unknown[]>(api.menu.listItems, selectedId ? { restaurantId: selectedId } : null, 60_000, tab === "menu" || tab === "stock");
@@ -242,7 +245,7 @@ export default function Dashboard() {
   const permissionsPoll = usePollAction<{user_id:string;full_name:string;role:string;permissions:Record<string,boolean>}[]>(api.permissions.list, selectedId ? {restaurantId:selectedId}:null, 30_000, tab === "permissions" && Boolean(planPoll.data?.hasCustomPermissions));
   const driverLocationsPoll = usePollAction<DriverLocation[]>(api.delivery.listDriverLocations, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
   const [trackedDriverId, setTrackedDriverId] = useState<string | null>(null);
-  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
+  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 20_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -279,8 +282,6 @@ export default function Dashboard() {
   const markPaid            = useAction(api.orders.markPaid);
   const cancelOrder         = useAction<{ orderId: string; restaurantId: string }, { ok: true }>(api.orders.cancel);
   const seedDemo            = useAction(api.demoSeed.seedForCurrentUser);
-  const ensurePlansAction   = useAction(api.plans.ensure);
-  const syncPlan            = useAction(api.plans.sync);
 
   const firstRestaurantId = restaurants?.[0]?.id ?? null;
   const activeId = selectedId ?? firstRestaurantId;
@@ -298,18 +299,6 @@ export default function Dashboard() {
     if (paramRestaurantId && restaurants.some((r) => r.id === paramRestaurantId)) setSelectedId(paramRestaurantId);
     else if (restaurants.length > 0 && !selectedId) setSelectedId(restaurants[0].id);
   }, [restaurants, selectedId, paramRestaurantId]);
-
-  useEffect(() => {
-    if (!isOwner) return;
-    void (async () => {
-      try {
-        await ensurePlansAction();
-        await syncPlan();
-        planPoll.refresh();
-      }
-      catch (err) { console.warn("Plan bootstrap:", err); }
-    })();
-  }, [isOwner, user?.id, ensurePlansAction, syncPlan, planPoll.refresh]);
 
   const refreshAll = () => {
     restaurantsPoll.refresh(); planPoll.refresh(); ordersPoll.refresh();

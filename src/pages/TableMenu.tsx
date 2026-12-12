@@ -76,7 +76,7 @@ export default function TableMenu() {
   useEffect(() => {
     if (!placed?.id || placed.queued) return;
     void fetchTracking();
-    const id = setInterval(() => void fetchTracking(), 6_000);
+    const id = setInterval(() => void fetchTracking(), 10_000);
     return () => clearInterval(id);
   }, [placed?.id]);
 

@@ -739,7 +739,7 @@ export function DeliveriesView({ restaurantId, context, embedded, trackLocation 
   const setStatus    = useAction(api.orders.setStatus);
   const updateLoc    = useAction(api.delivery.updateLocation);
   const assignOrder  = useAction<{ orderId: string; restaurantId: string; driverUserId: string | null }, { ok: true }>(api.delivery.assignOrder);
-  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, trackLocation ? { restaurantId, driverUserId: context.userId } : null, 10_000, trackLocation);
+  const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, trackLocation ? { restaurantId, driverUserId: context.userId } : null, 20_000, trackLocation);
 
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [gps, setGps] = useState<"idle" | "active" | "denied">("idle");
