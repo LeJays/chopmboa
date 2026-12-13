@@ -1220,7 +1220,7 @@ export default function Dashboard() {
                                 {order.status === "confirmed"  && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "in_kitchen" }), "En cuisine.")}>En cuisine</Button>}
                                 {order.status === "in_kitchen" && <Button size="sm" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "ready" }),      "Prête !")}>Prête</Button>}
                                 {order.status === "ready"      && order.orderType !== "delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "served" }), "Servie.")}>Servie</Button>}
-                                {order.status === "ready"      && order.orderType === "delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "out_for_delivery" }), "En livraison.")}>En livraison</Button>}
+                                {order.status === "ready"      && order.orderType === "delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setTab("livraison")}>Gérer la course</Button>}
                                 {order.status === "out_for_delivery" && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => setOrderStatus({ orderId: order.id, status: "delivered" }), "Livrée.")}>Livrée</Button>}
                                 {order.paymentStatus === "pending" && !["cancelled"].includes(order.status) && (
                                   <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => run(() => markPaid({ orderId: order.id }), "Encaissé.")}>Encaisser</Button>
@@ -1940,7 +1940,7 @@ export default function Dashboard() {
                               </div>
                               <p className="mt-1">
                                 {liveRoutePoll.data?.order
-                                  ? `${liveRoutePoll.data.order.orderNumber} · ${liveRoutePoll.data.order.deliveryAddress ?? "adresse inconnue"}`
+                                  ? `${liveRoutePoll.data.order.orderNumber} · ${liveRoutePoll.data.order.status === "ready" ? "Livreur en route vers le restaurant" : "Livreur en route vers le client"} · ${liveRoutePoll.data.order.deliveryAddress ?? "adresse inconnue"}`
                                   : "Aucune course active pour ce livreur."}
                                 {liveRoutePoll.data?.nextRoute ? ` · reste ${(liveRoutePoll.data.nextRoute.distanceM / 1000).toFixed(1)} km (${Math.round(liveRoutePoll.data.nextRoute.durationS / 60)} min)` : ""}
                               </p>

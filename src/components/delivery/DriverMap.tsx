@@ -22,6 +22,7 @@ export interface DriverLocation {
     id: string;
     orderNumber: string;
     status: string;
+    pickupStartedAt?: string | null;
     customerName: string | null;
     deliveryAddress: string | null;
     totalFcfa?: number;
@@ -32,7 +33,7 @@ export interface DriverLocation {
 export interface LiveRoute {
   driver: { userId: string; fullName: string; lat: number | null; lng: number | null; updatedAt: string | null } | null;
   restaurant: { name: string; lat: number; lng: number } | null;
-  order: { id: string; orderNumber: string; status: string; customerName: string | null; deliveryAddress: string | null } | null;
+  order: { id: string; orderNumber: string; status: string; pickupStartedAt?: string | null; customerName: string | null; deliveryAddress: string | null } | null;
   destination: { lat: number; lng: number; label: string } | null;
   nextRoute: { distanceM: number; durationS: number; points: LatLng[] } | null;
   deliveryRoute: { distanceM: number; durationS: number; points: LatLng[] } | null;
@@ -168,6 +169,7 @@ function driverPopupHtml(driver: DriverLocation) {
             order.totalFcfa ? ` — ${escapeHtml(formatFcfa(order.totalFcfa))}` : ""
           }</p>
           ${order.customerName ? `<p style="margin:2px 0 0;color:#555">👤 ${escapeHtml(order.customerName)}</p>` : ""}
+          <p style="margin:2px 0 0;color:#555">${order.status === "out_for_delivery" ? "📦 En route vers le client" : order.pickupStartedAt ? "🏍️ En route vers le restaurant" : "⏳ À récupérer"}</p>
           ${order.deliveryAddress ? `<p style="margin:2px 0 0;color:#555">📍 ${escapeHtml(order.deliveryAddress)}</p>` : ""}
         </div>`,
         )
@@ -345,6 +347,7 @@ export function DeliveryTrackingMap({ route, center, height = 380 }: { route?: L
                     id: route.order.id,
                     orderNumber: route.order.orderNumber,
                     status: route.order.status,
+                    pickupStartedAt: route.order.pickupStartedAt,
                     customerName: route.order.customerName,
                     deliveryAddress: route.order.deliveryAddress,
                   },

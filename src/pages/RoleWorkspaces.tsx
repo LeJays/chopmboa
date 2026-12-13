@@ -26,6 +26,7 @@ interface ActiveOrder {
   customer_name: string | null; customer_phone?: string | null;
   delivery_address: string | null; delivery_note?: string | null;
   dispatched_at?: string | null; delivery_driver_id?: string | null;
+  pickup_started_at?: string | null;
   delivery_driver_name?: string | null;
   route_distance_m?: number | null; route_duration_s?: number | null;
   table_id: string | null; created_at: string | Date;
@@ -764,6 +765,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
 
   const setStatus    = useAction(api.orders.setStatus);
   const assignOrder  = useAction<{ orderId: string; restaurantId: string; driverUserId: string | null }, { ok: true }>(api.delivery.assignOrder);
+  const claimOrder = useAction<{ orderId: string; restaurantId: string }, { id: string; pickupStartedAt: string }>(api.delivery.claimOrder);
   const markFailed   = useAction<{ orderId: string; restaurantId?: string; reason?: string }, { id: string; status: string }>(api.delivery.markFailed);
   const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, tracking ? { restaurantId, driverUserId: context.userId } : null, 10_000, tracking);
   const myDeliveredPoll = usePollAction<any[]>(api.delivery.myDelivered, tracking ? { restaurantId } : null, 15_000, tracking);
@@ -820,6 +822,21 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
     finally { setPendingId(null); }
   };
 
+  const takeOrder = async (o: ActiveOrder) => {
+    setPendingId(o.id);
+    try {
+      if (!navigator.onLine) throw Object.assign(new Error("Hors connexion"), { name: "NetworkError" });
+      await claimOrder({ orderId: o.id, restaurantId });
+      toast.success(`${o.order_number} prise en charge. Votre position est suivie jusqu’au restaurant.`);
+      poll.refresh();
+      liveRoutePoll.refresh();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Impossible de prendre cette livraison.");
+    } finally {
+      setPendingId(null);
+    }
+  };
+
   const failOrder = async (o: ActiveOrder, reason: string) => {
     setPendingId(o.id);
     try {
@@ -872,8 +889,9 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
   const DelivCard = ({ o }: { o: ActiveOrder }) => {
     const isExpanded = expandedId === o.id;
     const isEnRoute  = o.status === "out_for_delivery";
-    const to: "out_for_delivery" | "delivered" = isEnRoute ? "delivered" : "out_for_delivery";
-    const label = isEnRoute ? "Marquer livrée" : "Partir en livraison";
+    const pickupStarted = Boolean(o.pickup_started_at);
+    const label = isEnRoute ? "Marquer livrée" : tracking ? pickupStarted ? "Récupérer" : o.delivery_driver_id === context.userId ? "Aller au restaurant" : "Prendre la livraison" : null;
+    const needsGps = tracking && !isEnRoute && gps !== "active";
     const drivers = driversPoll.data ?? [];
     const lockedByOther = !isManager && Boolean(o.delivery_driver_id) && o.delivery_driver_id !== context.userId;
 
@@ -888,11 +906,11 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
           <div className="flex items-center gap-2">
             <ChevronDown className={["size-3.5 text-muted-foreground transition-transform", isExpanded ? "rotate-180" : ""].join(" ")} />
             <span className="text-xs font-bold">{o.order_number}</span>
-            {isEnRoute && <ElapsedBadge since={o.dispatched_at ?? o.created_at} />}
+            {(isEnRoute || pickupStarted) && <ElapsedBadge since={isEnRoute ? o.dispatched_at ?? o.created_at : o.pickup_started_at ?? o.created_at} />}
           </div>
           <div className="flex items-center gap-1.5">
             <span className={["rounded-full px-2 py-0.5 text-[10px] font-semibold", isEnRoute ? "bg-violet-500/10 text-violet-700 dark:text-violet-300" : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"].join(" ")}>
-              {isEnRoute ? "En route" : "Prête"}
+              {isEnRoute ? "Vers le client" : pickupStarted ? "Vers le restaurant" : "Prête"}
             </span>
             {/* Statut paiement */}
             <span className={["rounded-full px-2 py-0.5 text-[10px] font-semibold", o.payment_status === "paid" ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-amber-500/10 text-amber-700 dark:text-amber-300"].join(" ")}>
@@ -967,6 +985,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
               <select
                 className="h-7 flex-1 rounded-md border border-input bg-background px-2 text-xs focus:outline-none"
                 value={o.delivery_driver_id ?? ""}
+                  disabled={o.status !== "ready" || pickupStarted}
                 onChange={async (e) => {
                   try {
                     await assignOrder({ orderId: o.id, restaurantId, driverUserId: e.target.value || null });
@@ -999,7 +1018,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
             )
           )}
           {!isManager && !o.delivery_driver_id && (
-            <p className="text-[10px] text-muted-foreground">Non assignée — tu peux la prendre.</p>
+            <p className="text-[10px] text-muted-foreground">Non assignée — tu peux la prendre et te diriger vers le restaurant.</p>
           )}
 
           {/* Navigation + CTA */}
@@ -1025,19 +1044,25 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
                 <Navigation className="size-3" /> Restaurant
               </a>
             )}
-            {isEnRoute && !lockedByOther && (
+            {(isEnRoute || pickupStarted) && !lockedByOther && (
               <Button size="sm" variant="outline" className="h-7 text-xs text-destructive hover:bg-destructive/10"
                 disabled={pendingId === o.id}
                 onClick={() => { const reason = window.prompt("Motif de l’échec (optionnel)") ?? ""; if (reason !== null) void failOrder(o, reason); }}>
                 {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} Échec
               </Button>
             )}
-            <Button size="sm" className={["h-7 text-xs", isEnRoute ? "bg-emerald-600 hover:bg-emerald-700 text-white" : ""].join(" ")}
-              disabled={pendingId === o.id || lockedByOther || (tracking && !isEnRoute && !availabilityOnline)}
-              title={lockedByOther ? "Cette course est assignée à un autre livreur" : tracking && !isEnRoute && !availabilityOnline ? "Mettez-vous en ligne pour démarrer une course" : undefined}
-              onClick={() => void move(o, to)}>
-              {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} {label}
-            </Button>
+            {label && (
+              <Button size="sm" className={["h-7 text-xs", isEnRoute ? "bg-emerald-600 hover:bg-emerald-700 text-white" : ""].join(" ")}
+                disabled={pendingId === o.id || lockedByOther || (tracking && !availabilityOnline) || needsGps}
+                title={lockedByOther ? "Cette course est assignée à un autre livreur" : tracking && !availabilityOnline ? "Mettez-vous en ligne pour prendre ou récupérer une course" : needsGps ? "Attendez que le GPS partage votre position avec le restaurant" : undefined}
+                onClick={() => {
+                  if (isEnRoute) void move(o, "delivered");
+                  else if (pickupStarted) void move(o, "out_for_delivery");
+                  else void takeOrder(o);
+                }}>
+                {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} {label}
+              </Button>
+            )}
           </div>
         </div>
       </div>
@@ -1088,7 +1113,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
         <div className="rounded-lg border border-border bg-card p-3">
           <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
             <Navigation className="size-3.5 text-primary" />
-            {liveRoutePoll.data.order ? `Mon itinéraire · ${liveRoutePoll.data.order.orderNumber}` : "Ma position — aucune course en cours"}
+            {liveRoutePoll.data.order ? `Vers ${liveRoutePoll.data.order.status === "ready" ? "le restaurant" : "le client"} · ${liveRoutePoll.data.order.orderNumber}` : "Ma position — aucune course en cours"}
           </p>
           <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
             <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#2563eb]" />Route restaurant → client</span>
@@ -1096,7 +1121,9 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
             <span className="flex items-center gap-1"><span className="inline-block h-1 w-4 rounded bg-[#64748b]" />Chemin parcouru</span>
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            {liveRoutePoll.data.destination ? `Client : ${liveRoutePoll.data.destination.label}` : "Adresse du client non localisée."}
+            {liveRoutePoll.data.order?.status === "ready"
+              ? `Restaurant : ${liveRoutePoll.data.restaurant?.name ?? "adresse non renseignée"}`
+              : liveRoutePoll.data.destination ? `Client : ${liveRoutePoll.data.destination.label}` : "Adresse du client non localisée."}
             {liveRoutePoll.data.nextRoute ? ` · reste ${(liveRoutePoll.data.nextRoute.distanceM / 1000).toFixed(1)} km (${Math.round(liveRoutePoll.data.nextRoute.durationS / 60)} min)` : ""}
           </p>
         </div>
