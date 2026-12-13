@@ -134,6 +134,7 @@ export interface UIOrder {
     | "confirmed"
     | "in_kitchen"
     | "ready"
+    | "out_for_delivery"
     | "served"
     | "delivered"
     | "cancelled";

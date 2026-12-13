@@ -21,7 +21,7 @@ type StockTab = "overview"|"service"|"reports"|"history"|"recipes";
 const MOVEMENT_LABELS:Record<string,string>={opening_count:"Comptage d’ouverture",purchase:"Entrée / achat",withdrawal:"Retrait cuisine",waste:"Perte",adjustment:"Ajustement manuel",correction:"Correction de quantité",recipe_consumption:"Consommation recette",daily_consumption:"Consommation groupée",usage_reconciliation:"Rapprochement consommation",closing_reconciliation:"Écart de clôture"};
 const MODE_LABELS:Record<string,string>={live:"Suivi en temps réel",summary:"Saisie groupée",mixed:"Suivi mixte"};
 const dateToday=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;};
-const csvCell=(value:unknown)=>`"${String(value??"").replaceAll('"','""')}"`;
+const csvCell=(value:unknown)=>`"${String(value??"").replace(/"/g,'""')}"`;
 
 export function InventoryManagement({restaurantId,menuItems,enabled=true}:{restaurantId:string;menuItems:{id:string;name:string}[];enabled?:boolean}) {
   const [tab,setTab]=useState<StockTab>("overview");

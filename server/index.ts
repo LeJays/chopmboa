@@ -626,6 +626,15 @@ export function createApp(
       )`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("driver_locations:", err); }
     try {
+      await sql(`CREATE TABLE IF NOT EXISTS driver_availability (
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+        is_online BOOLEAN NOT NULL DEFAULT false,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, restaurant_id)
+      )`);
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("driver_availability:", err); }
+    try {
       await sql(`CREATE TABLE IF NOT EXISTS driver_location_points (
         id BIGSERIAL PRIMARY KEY,
         driver_id UUID NOT NULL REFERENCES users(id),
@@ -1387,6 +1396,7 @@ export function createApp(
       "staff.createAndAssign", "staff.update", "staff.changeRole", "staff.remove",
       "tables.create", "tables.remove",
       "delivery.updateLocation",
+      "delivery.setAvailability",
       "demoSeed.seedForCurrentUser",
     ]);
 
@@ -3443,18 +3453,22 @@ export function createApp(
       const body = await c.req.json<{ orderId?: string; status?: string }>();
       if (!body.orderId || !body.status) return c.json({ error: "Paramètres manquants" }, 400);
       if (body.status === "out_for_delivery" || body.status === "delivered") {
-        const guard = await sql<{ order_type: string; delivery_driver_id: string | null; owner_id: string; staff_role: string | null }[]>(
-          `SELECT o.order_type, o.delivery_driver_id, r.owner_id, rs.role::text AS staff_role
+        const guard = await sql<{ order_type: string; delivery_driver_id: string | null; restaurant_id: string; owner_id: string; staff_role: string | null }[]>(
+          `SELECT o.order_type, o.delivery_driver_id, o.restaurant_id::text AS restaurant_id, r.owner_id, rs.role::text AS staff_role
            FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
            LEFT JOIN restaurant_staff rs ON rs.restaurant_id = r.id AND rs.user_id = $2::uuid AND rs.deleted_at IS NULL
            WHERE o.id = $1::uuid LIMIT 1`,
           [body.orderId, payload.sub],
         );
         const current = guard[0];
-        if (current && current.order_type === "delivery" && current.delivery_driver_id) {
+        if (current && current.order_type === "delivery") {
           const isManager = current.owner_id === payload.sub || current.staff_role === "manager";
-          if (!isManager && current.delivery_driver_id !== payload.sub) {
+          if (!isManager && current.delivery_driver_id && current.delivery_driver_id !== payload.sub) {
             return c.json({ error: "Cette livraison est assignée à un autre livreur." }, 403);
+          }
+          if (!isManager && current.staff_role === "delivery" && body.status === "out_for_delivery") {
+            const availability = await sql<{ is_online: boolean }[]>(`SELECT is_online FROM driver_availability WHERE restaurant_id=$1::uuid AND user_id=$2::uuid LIMIT 1`, [current.restaurant_id, payload.sub]);
+            if (!availability[0]?.is_online) return c.json({ error: "Mettez-vous en ligne avant de démarrer une course." }, 403);
           }
         }
       }
@@ -3842,6 +3856,30 @@ export function createApp(
       );
       return c.json(rows);
     }
+    if (actionRef === "delivery.myAvailability") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      const assignment = await sql<{ id: string }[]>(`SELECT id FROM restaurant_staff WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND role='delivery' AND deleted_at IS NULL LIMIT 1`, [body.restaurantId, payload.sub]);
+      if (!assignment.length) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const rows = await sql<{ is_online: boolean }[]>(`SELECT is_online FROM driver_availability WHERE restaurant_id=$1::uuid AND user_id=$2::uuid LIMIT 1`, [body.restaurantId, payload.sub]);
+      return c.json({ online: rows[0]?.is_online ?? false });
+    }
+    if (actionRef === "delivery.setAvailability") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; online?: boolean }>();
+      if (!body.restaurantId || typeof body.online !== "boolean") return c.json({ error: "Restaurant et disponibilité requis." }, 400);
+      const assignment = await sql<{ id: string }[]>(`SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id=rs.restaurant_id
+        WHERE rs.restaurant_id=$1::uuid AND rs.user_id=$2::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`, [body.restaurantId, payload.sub]);
+      if (!assignment.length) return c.json({ error: "Seul un livreur affecté à ce restaurant peut modifier sa disponibilité." }, 403);
+      const rows = await sql<{ is_online: boolean }[]>(`INSERT INTO driver_availability (user_id, restaurant_id, is_online, updated_at)
+        VALUES ($1::uuid, $2::uuid, $3, NOW())
+        ON CONFLICT (user_id, restaurant_id) DO UPDATE SET is_online=EXCLUDED.is_online, updated_at=NOW()
+        RETURNING is_online`, [payload.sub, body.restaurantId, body.online]);
+      return c.json({ online: rows[0]?.is_online ?? body.online });
+    }
     if (actionRef === "delivery.updateLocation") {
       const payload = await getAuth();
       if (!payload) return c.json({ error: "Unauthorized" }, 401);
@@ -3850,6 +3888,8 @@ export function createApp(
       const assignment = await sql<{id:string}[]>(`SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id=rs.restaurant_id
         WHERE rs.restaurant_id=$1::uuid AND rs.user_id=$2::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`,[body.restaurantId,payload.sub]);
       if (!assignment.length) return c.json({error:"La position doit être envoyée depuis le compte d’un livreur affecté à ce restaurant."},403);
+      const availability = await sql<{ is_online: boolean }[]>(`SELECT is_online FROM driver_availability WHERE user_id=$1::uuid AND restaurant_id=$2::uuid LIMIT 1`, [payload.sub, body.restaurantId]);
+      if (!availability[0]?.is_online) return c.json({ error: "Mettez-vous en ligne pour partager votre position." }, 409);
       await sql(`INSERT INTO driver_locations (user_id, restaurant_id, lat, lng, updated_at) VALUES ($1::uuid, $2::uuid, $3, $4, NOW()) ON CONFLICT (user_id) DO UPDATE SET restaurant_id = EXCLUDED.restaurant_id, lat = EXCLUDED.lat, lng = EXCLUDED.lng, updated_at = NOW()`, [payload.sub, body.restaurantId, body.lat, body.lng]);
       // Trace du chemin parcouru : un point seulement pendant une course active.
       await sql(
@@ -3872,14 +3912,15 @@ export function createApp(
         LEFT JOIN restaurant_staff rs ON rs.restaurant_id=r.id AND rs.user_id=$2::uuid AND rs.deleted_at IS NULL
         WHERE r.id=$1::uuid AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`,[body.restaurantId,payload.sub]);
       if (!access[0] || (access[0].owner_id!==payload.sub && access[0].role!=="manager")) return c.json({error:"La supervision des livreurs est réservée au propriétaire et au manager du restaurant."},403);
-      const locRes = await sql(`SELECT dl.user_id::text, u.full_name, u.avatar_url, dl.lat, dl.lng, dl.updated_at FROM driver_locations dl
+      const locRes = await sql(`SELECT dl.user_id::text, u.full_name, u.avatar_url, dl.lat, dl.lng, dl.updated_at, COALESCE(da.is_online, false) AS is_online FROM driver_locations dl
         JOIN users u ON u.id = dl.user_id
+        LEFT JOIN driver_availability da ON da.user_id=dl.user_id AND da.restaurant_id=dl.restaurant_id
         JOIN restaurant_staff rs ON rs.restaurant_id=dl.restaurant_id AND rs.user_id=dl.user_id AND rs.role='delivery' AND rs.deleted_at IS NULL
         WHERE dl.restaurant_id = $1::uuid AND dl.updated_at > NOW() - INTERVAL '12 hours'
         ORDER BY dl.updated_at DESC`, [body.restaurantId]);
-      const result = await Promise.all(locRes.map(async (driver: { user_id: string; full_name: string; avatar_url: string | null; lat: number; lng: number; updated_at: string }) => {
+      const result = await Promise.all(locRes.map(async (driver: { user_id: string; full_name: string; avatar_url: string | null; lat: number; lng: number; updated_at: string; is_online: boolean }) => {
         const ordRes = await sql(`SELECT id::text, 'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number, status, customer_name, delivery_address, total_fcfa FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status IN ('ready', 'out_for_delivery') AND delivery_driver_id = $2::uuid`, [body.restaurantId, driver.user_id]);
-        const online = new Date(driver.updated_at).getTime() > Date.now() - 5 * 60_000;
+        const online = driver.is_online && new Date(driver.updated_at).getTime() > Date.now() - 5 * 60_000;
         return { userId: driver.user_id, fullName: driver.full_name, avatarUrl: driver.avatar_url, lat: Number(driver.lat), lng: Number(driver.lng), updatedAt: driver.updated_at, online, activeOrders: ordRes.map((o: { id: string; order_number: string; status: string; customer_name: string; delivery_address: string; total_fcfa: number }) => ({ id: o.id, orderNumber: o.order_number, status: o.status, customerName: o.customer_name, deliveryAddress: o.delivery_address, totalFcfa: Number(o.total_fcfa) })) };
       }));
       return c.json(result);
@@ -3998,11 +4039,13 @@ export function createApp(
       if (!body.restaurantId) return c.json({ error: "restaurantId requis" }, 400);
       const access = await sql<{ owner_id: string; role: string | null }[]>(`SELECT r.owner_id, rs.role::text AS role FROM restaurants r LEFT JOIN restaurant_staff rs ON rs.restaurant_id = r.id AND rs.user_id = $2::uuid AND rs.deleted_at IS NULL WHERE r.id = $1::uuid AND r.deleted_at IS NULL AND r.is_active = true LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!access[0] || (access[0].owner_id !== payload.sub && access[0].role !== "manager")) return c.json({ error: "Réservé au propriétaire et au manager." }, 403);
-      // Livreurs en ligne (position < 5 min) ; sinon tous les livreurs.
-      const onlineDrivers = await sql<{ user_id: string }[]>(`SELECT rs.user_id FROM restaurant_staff rs WHERE rs.restaurant_id = $1::uuid AND rs.role = 'delivery' AND rs.deleted_at IS NULL AND EXISTS (SELECT 1 FROM driver_locations dl WHERE dl.user_id = rs.user_id AND dl.updated_at > NOW() - INTERVAL '5 minutes')`, [body.restaurantId]);
-      const allDrivers = await sql<{ user_id: string }[]>(`SELECT rs.user_id FROM restaurant_staff rs WHERE rs.restaurant_id = $1::uuid AND rs.role = 'delivery' AND rs.deleted_at IS NULL`, [body.restaurantId]);
-      const driverPool = onlineDrivers.length ? onlineDrivers : allDrivers;
-      if (!driverPool.length) return c.json({ assigned: 0, reason: "Aucun livreur disponible." });
+      // L’assignation automatique ne choisit que les livreurs ayant activé
+      // leur disponibilité et partageant encore une position récente.
+      const driverPool = await sql<{ user_id: string }[]>(`SELECT rs.user_id FROM restaurant_staff rs
+        JOIN driver_availability da ON da.user_id=rs.user_id AND da.restaurant_id=rs.restaurant_id AND da.is_online=true
+        JOIN driver_locations dl ON dl.user_id=rs.user_id AND dl.restaurant_id=rs.restaurant_id AND dl.updated_at > NOW() - INTERVAL '5 minutes'
+        WHERE rs.restaurant_id=$1::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL`, [body.restaurantId]);
+      if (!driverPool.length) return c.json({ assigned: 0, reason: "Aucun livreur en ligne avec une position récente." });
       const unassigned = await sql<{ id: string }[]>(`SELECT id FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status = 'ready' AND delivery_driver_id IS NULL ORDER BY created_at ASC`, [body.restaurantId]);
       let assigned = 0;
       // Charge actuelle par livreur.
@@ -4030,11 +4073,14 @@ export function createApp(
       if (!body.restaurantId) return c.json([]);
       const access = await sql<{ owner_id: string; role: string | null }[]>(`SELECT r.owner_id, rs.role::text AS role FROM restaurants r LEFT JOIN restaurant_staff rs ON rs.restaurant_id = r.id AND rs.user_id = $2::uuid AND rs.deleted_at IS NULL WHERE r.id = $1::uuid AND r.deleted_at IS NULL AND r.is_active = true LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!access[0] || (access[0].owner_id !== payload.sub && access[0].role !== "manager")) return c.json({ error: "Réservé au propriétaire et au manager." }, 403);
-      const drivers = await sql<{ user_id: string; full_name: string; avatar_url: string | null; phone: string | null }[]>(`SELECT rs.user_id::text AS user_id, u.full_name, u.avatar_url, u.phone FROM restaurant_staff rs JOIN users u ON u.id = rs.user_id WHERE rs.restaurant_id = $1::uuid AND rs.role = 'delivery' AND rs.deleted_at IS NULL ORDER BY u.full_name`, [body.restaurantId]);
+      const drivers = await sql<{ user_id: string; full_name: string; avatar_url: string | null; phone: string | null; is_online: boolean }[]>(`SELECT rs.user_id::text AS user_id, u.full_name, u.avatar_url, u.phone, COALESCE(da.is_online,false) AS is_online
+        FROM restaurant_staff rs JOIN users u ON u.id=rs.user_id
+        LEFT JOIN driver_availability da ON da.user_id=rs.user_id AND da.restaurant_id=rs.restaurant_id
+        WHERE rs.restaurant_id=$1::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL ORDER BY u.full_name`, [body.restaurantId]);
       const result = await Promise.all(drivers.map(async (d) => {
-        const loc = await sql<{ lat: number; lng: number; updated_at: string }[]>(`SELECT lat, lng, updated_at FROM driver_locations WHERE user_id = $1::uuid AND restaurant_id = $2::uuid LIMIT 1`, [d.user_id, body.restaurantId]);
+        const loc = await sql<{ lat: number; lng: number; updated_at: string }[]>(`SELECT lat, lng, updated_at FROM driver_locations WHERE user_id=$1::uuid AND restaurant_id=$2::uuid LIMIT 1`, [d.user_id, body.restaurantId]);
         const l = loc[0];
-        const online = !!l && new Date(l.updated_at).getTime() > Date.now() - 5 * 60_000;
+        const online = d.is_online && !!l && new Date(l.updated_at).getTime() > Date.now() - 5 * 60_000;
         const delivered = await sql<{ n: number; revenue: number }[]>(`SELECT COUNT(*)::int AS n, COALESCE(SUM(total_fcfa),0)::bigint AS revenue FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND delivery_driver_id = $2::uuid AND status = 'delivered' AND COALESCE(delivered_at, created_at) >= CURRENT_DATE`, [body.restaurantId, d.user_id]);
         const active = await sql<{ n: number }[]>(`SELECT COUNT(*)::int AS n FROM orders WHERE restaurant_id = $1::uuid AND delivery_driver_id = $2::uuid AND status IN ('ready','out_for_delivery')`, [body.restaurantId, d.user_id]);
         return {

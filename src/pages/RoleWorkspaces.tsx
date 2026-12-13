@@ -13,7 +13,7 @@ import {
   Bike, Check, ChefHat, CircleCheck, Clock, CookingPot, Loader2,
   Minus, Plus, Receipt, Search, Trash2, Utensils,
   Coins, Percent, CheckCircle2, Phone, MapPin, FileText,
-  PackageCheck, TrendingUp, User, ChevronDown, AlertCircle, Navigation,
+  PackageCheck, TrendingUp, User, ChevronDown, AlertCircle, Navigation, Power,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -715,13 +715,35 @@ export function WaiterView({ restaurantId, context, embedded }: { restaurantId: 
    ═══════════════════════════════════════════════════════════════════════ */
 export function DeliveriesPage() {
   const g = useRoleGuard();
-  // Le partage GPS vit ici : il reste actif sur tout l'espace du livreur.
-  const locationShare = useDriverLocationShare(g.context?.primaryRestaurantId ?? null, Boolean(g.context?.primaryRestaurantId));
+  const restaurantId = g.context?.primaryRestaurantId ?? null;
+  const availability = usePollAction<{ online: boolean }>(api.delivery.myAvailability, restaurantId ? { restaurantId } : null, 15_000, g.context?.role === "delivery" && Boolean(restaurantId));
+  const setAvailability = useAction<{ restaurantId: string; online: boolean }, { online: boolean }>(api.delivery.setAvailability);
+  const [availabilityOnline, setAvailabilityOnline] = useState(false);
+  const [availabilitySaving, setAvailabilitySaving] = useState(false);
+  useEffect(() => {
+    if (availability.data) setAvailabilityOnline(availability.data.online);
+  }, [availability.data]);
+  const toggleAvailability = async () => {
+    if (!restaurantId || availabilitySaving) return;
+    setAvailabilitySaving(true);
+    try {
+      const result = await setAvailability({ restaurantId, online: !availabilityOnline });
+      setAvailabilityOnline(result.online);
+      availability.refresh();
+      toast.success(result.online ? "Vous êtes en ligne et disponible pour les courses." : "Vous êtes hors ligne.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Impossible de modifier votre disponibilité.");
+    } finally {
+      setAvailabilitySaving(false);
+    }
+  };
+  // Le GPS est partagé uniquement pendant les périodes où le livreur se déclare en ligne.
+  const locationShare = useDriverLocationShare(restaurantId, Boolean(restaurantId) && availabilityOnline);
   if (g.node) return g.node;
-  return <DeliveriesView restaurantId={g.context!.primaryRestaurantId!} context={g.context!} locationShare={locationShare} />;
+  return <DeliveriesView restaurantId={restaurantId!} context={g.context!} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} />;
 }
 
-export function DeliveriesView({ restaurantId, context, embedded, locationShare }: { restaurantId: string; context: StaffContext; embedded?: boolean; locationShare?: LocationShare }) {
+export function DeliveriesView({ restaurantId, context, embedded, locationShare, availabilityOnline = false, availabilitySaving = false, onToggleAvailability }: { restaurantId: string; context: StaffContext; embedded?: boolean; locationShare?: LocationShare; availabilityOnline?: boolean; availabilitySaving?: boolean; onToggleAvailability?: () => void }) {
   const tracking = Boolean(locationShare);
   const poll         = usePollAction<ActiveOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
   const deliveredPoll = usePollAction<{
@@ -1011,8 +1033,8 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
               </Button>
             )}
             <Button size="sm" className={["h-7 text-xs", isEnRoute ? "bg-emerald-600 hover:bg-emerald-700 text-white" : ""].join(" ")}
-              disabled={pendingId === o.id || lockedByOther}
-              title={lockedByOther ? "Cette course est assignée à un autre livreur" : undefined}
+              disabled={pendingId === o.id || lockedByOther || (tracking && !isEnRoute && !availabilityOnline)}
+              title={lockedByOther ? "Cette course est assignée à un autre livreur" : tracking && !isEnRoute && !availabilityOnline ? "Mettez-vous en ligne pour démarrer une course" : undefined}
               onClick={() => void move(o, to)}>
               {pendingId === o.id && <Loader2 className="mr-1 size-3 animate-spin" />} {label}
             </Button>
@@ -1024,8 +1046,25 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
 
   const content = (
     <div className="space-y-5">
-      {/* État du partage GPS (livreur uniquement) */}
       {tracking && (
+        <div className={[
+          "flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4",
+          availabilityOnline ? "border-emerald-300 bg-emerald-50/70 dark:border-emerald-900 dark:bg-emerald-950/20" : "border-border bg-card",
+        ].join(" ")}>
+          <div>
+            <p className="text-sm font-semibold">{availabilityOnline ? "Vous êtes en ligne" : "Vous êtes hors ligne"}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {availabilityOnline ? "Le restaurant peut vous assigner des courses. Votre position GPS est partagée." : "Vous ne recevrez pas de nouvelles courses et votre position n’est pas partagée."}
+            </p>
+          </div>
+          <Button type="button" variant={availabilityOnline ? "outline" : "default"} disabled={availabilitySaving} onClick={onToggleAvailability}>
+            {availabilitySaving ? <Loader2 className="mr-2 size-4 animate-spin" /> : <Power className="mr-2 size-4" />}
+            {availabilityOnline ? "Passer hors ligne" : "Me mettre en ligne"}
+          </Button>
+        </div>
+      )}
+      {/* État du partage GPS (livreur uniquement) */}
+      {tracking && availabilityOnline && (
         <div className={["flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium",
           gps === "active"  ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300" :
           gps === "denied" || gps === "error" || gps === "unsupported" ? "border-red-200 bg-red-50/50 text-destructive" :
@@ -1164,7 +1203,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare 
                     </p>
                   )}
                   {o.items.length > 0 && (
-                    <p className="text-[10px]">{o.items.map(it => `${it.quantity}× ${it.item_name}`).join(", ")}</p>
+                    <p className="text-[10px]">{o.items.map((it: { quantity: number | string; item_name: string }) => `${it.quantity}× ${it.item_name}`).join(", ")}</p>
                   )}
                   <div className="flex items-center gap-3 text-[10px] pt-0.5">
                     {o.dispatched_at && <span className="flex items-center gap-1"><Bike className="size-2.5" />Parti : {formatTime(new Date(o.dispatched_at).getTime())}</span>}

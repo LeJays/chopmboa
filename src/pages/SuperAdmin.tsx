@@ -906,7 +906,7 @@ function SuperAdminDashboard({
   const exportPaymentsCsv = () => {
     const rows = financialOverview?.payments ?? [];
     const csv = [["Date","Client","Email","Plan","Montant FCFA","Moyen","Référence","Note","Saisi par"], ...rows.map((p)=>[p.paid_at,p.owner_name,p.owner_email,p.plan_name,p.amount_fcfa,p.payment_method,p.reference??"",p.note??"",p.recorded_by_name])]
-      .map((row)=>row.map((cell)=>`"${String(cell).replaceAll('"','""')}"`).join(",")).join("\r\n");
+      .map((row)=>row.map((cell)=>`"${String(cell).replace(/"/g,'""')}"`).join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob(["\uFEFF",csv],{type:"text/csv;charset=utf-8"}));
     const link=document.createElement("a"); link.href=url; link.download="paiements-saas.csv"; link.click(); URL.revokeObjectURL(url);
   };

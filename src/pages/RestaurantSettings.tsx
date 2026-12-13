@@ -30,7 +30,7 @@ import {
   Wallet,
   Coins,
 } from "lucide-react";
-import { mapRestaurant, type UIRestaurant } from "@/lib/neonMappers";
+import { mapRestaurant, type RestaurantRow, type UIRestaurant } from "@/lib/neonMappers";
 import { fileToDataUrl, RESTAURANT_LOGO_PRESETS } from "@/lib/imageUtils";
 
 const CITY_PRESETS = [
@@ -47,8 +47,8 @@ export default function RestaurantSettings() {
   const [searchParams] = useSearchParams();
   const requestedRestaurantId = searchParams.get("restaurantId");
 
-  const listMine = useAction(api.restaurants.listMine);
-  const updateSettings = useAction(api.restaurants.updateSettings);
+  const listMine = useAction<Record<string, never>, RestaurantRow[]>(api.restaurants.listMine);
+  const updateSettings = useAction<{ restaurantId: string; [key: string]: unknown }, RestaurantRow>(api.restaurants.updateSettings);
 
   const [restaurants, setRestaurants] = useState<UIRestaurant[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");

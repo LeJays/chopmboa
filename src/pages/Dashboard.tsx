@@ -248,7 +248,7 @@ export default function Dashboard() {
   const [trackedDriverId, setTrackedDriverId] = useState<string | null>(null);
   const liveRoutePoll = usePollAction<LiveRoute>(api.delivery.liveRoute, selectedId && trackedDriverId ? { restaurantId: selectedId, driverUserId: trackedDriverId } : null, 10_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery) && Boolean(trackedDriverId));
   const driverStatsPoll = usePollAction<any[]>(api.delivery.driverStats, selectedId ? { restaurantId: selectedId } : null, 15_000, tab === "livraison" && Boolean(planPoll.data?.hasDelivery));
-  const autoAssignAction = useAction<{ restaurantId: string }, { assigned: number }>(api.delivery.assignAuto);
+  const autoAssignAction = useAction<{ restaurantId: string }, { assigned: number; reason?: string }>(api.delivery.assignAuto);
 
   const restaurants: UIRestaurant[]  = (restaurantsPoll.data ?? []).map((r) => mapRestaurant(r as never));
   const planInfo                     = planPoll.data;
@@ -1960,7 +1960,8 @@ export default function Dashboard() {
                               <Button size="sm" variant="outline" className="h-8 text-xs" onClick={async () => {
                                 try {
                                   const res = await autoAssignAction({ restaurantId: activeId });
-                                  toast.success(`${res.assigned} course(s) assignée(s) automatiquement.`);
+                                  if (res.reason && res.assigned === 0) toast.info(res.reason);
+                                  else toast.success(`${res.assigned} course(s) assignée(s) automatiquement.`);
                                   driverStatsPoll.refresh();
                                 } catch (err) { toast.error(err instanceof Error ? err.message : "Erreur."); }
                               }}>

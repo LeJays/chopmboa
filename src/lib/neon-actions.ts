@@ -12,7 +12,7 @@ const SAFE_READ_ACTIONS = new Set([
   "auth.me", "staff.whoAmI", "restaurants.listMine", "restaurants.listMembers", "restaurants.kpis",
   "restaurants.usage", "orders.listRecent", "orders.activeWithItems", "orders.get", "menu.listItems",
   "menu.listCategories", "tables.list", "tables.usage", "tables.resolveByToken", "audit.listByRestaurant",
-  "inventory.list", "inventory.report", "inventory.history", "inventory.recipes", "inventory.serviceDay", "suggestions.owner", "permissions.list", "delivery.listDriverLocations",
+  "inventory.list", "inventory.report", "inventory.history", "inventory.recipes", "inventory.serviceDay", "suggestions.owner", "permissions.list", "delivery.listDriverLocations", "delivery.myAvailability",
   "reports.ownerComparison", "reports.owner", "superAdmin.overview", "superAdmin.dashboardOverview",
   "superAdmin.listAccounts", "superAdmin.listRestaurants", "superAdmin.listPlans", "superAdmin.listAudit",
   "superAdmin.accountHistory", "superAdmin.supportList", "superAdmin.runtimeStatus", "superAdmin.financialOverview",
