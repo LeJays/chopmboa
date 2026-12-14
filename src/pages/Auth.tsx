@@ -25,7 +25,7 @@ function resolveRedirectAfterAuth(returnTo: string | null, fallback = "/dashboar
   return fallback;
 }
 
-type AuthMode = "signup" | "signin" | "forgot" | "reset";
+type AuthMode = "signup" | "signin" | "forgot" | "reset" | "verify";
 
 function passwordErrorMessage(message: string, mode: AuthMode) {
   const m = message.toLowerCase();
@@ -48,14 +48,14 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
   const resetToken = searchParams.get("token") ?? "";
   const initialMode = searchParams.get("mode");
   const [mode, setMode] = useState<AuthMode>(
-    initialMode === "signup" || initialMode === "forgot" || initialMode === "reset"
+    initialMode === "signup" || initialMode === "forgot" || initialMode === "reset" || initialMode === "verify"
       ? initialMode
       : "signin",
   );
 
   useEffect(() => {
     const p = searchParams.get("mode");
-    if (p === "signup" || p === "signin" || p === "forgot" || p === "reset") setMode(p);
+    if (p === "signup" || p === "signin" || p === "forgot" || p === "reset" || p === "verify") setMode(p);
   }, [searchParams]);
 
   const [email, setEmail]                     = useState("");
@@ -66,6 +66,18 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
   const [isLoading, setIsLoading]             = useState(false);
   const [error, setError]                     = useState<string | null>(null);
   const [success, setSuccess]                 = useState<string | null>(null);
+  const [verificationStatus, setVerificationStatus] = useState<"idle" | "checking" | "verified" | "invalid" | "sent" | "delivery_failed">("idle");
+  const verificationToken = mode === "verify" ? resetToken : "";
+
+  useEffect(() => {
+    if (!verificationToken) return;
+    let active = true;
+    setVerificationStatus("checking");
+    void apiClient.verifyEmail(verificationToken)
+      .then(() => { if (active) setVerificationStatus("verified"); })
+      .catch(() => { if (active) setVerificationStatus("invalid"); });
+    return () => { active = false; };
+  }, [verificationToken]);
 
   const goToRoleHome = useCallback(
     async (explicitReturnTo: string | null) => {
@@ -114,11 +126,33 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
         }, { replace: true });
         return;
       }
+      if (mode === "verify") {
+        await apiClient.requestEmailVerification(email.trim());
+        setVerificationStatus("sent");
+        setSuccess("Si cette adresse correspond à un compte en attente, un nouveau lien de confirmation vient d’être envoyé.");
+        return;
+      }
+      if (mode === "signup") {
+        const result = await apiClient.signUp(fullName.trim(), email.trim(), password);
+        setPassword("");
+        setConfirmPassword("");
+        setVerificationStatus(result.emailSent ? "sent" : "delivery_failed");
+        setSuccess(result.emailSent
+          ? "Un lien de confirmation vient d’être envoyé. Consultez votre boîte de réception et vos courriers indésirables."
+          : "Votre compte est en attente, mais l’email n’a pas pu être envoyé. Vérifiez la configuration email puis demandez un nouveau lien.");
+        setMode("verify");
+        setSearchParams((prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("mode", "verify");
+          next.delete("token");
+          return next;
+        }, { replace: true });
+        return;
+      }
       await signIn("password", {
         email: email.trim(),
         password,
-        ...(mode === "signup" ? { name: fullName.trim() } : {}),
-        flow: mode === "signup" ? "signUp" : "signIn",
+        flow: "signIn",
       });
       setPassword(""); setConfirmPassword("");
       const { user: signedInUser } = await apiClient.me();
@@ -136,7 +170,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
   };
 
   const switchMode = (value: "signup" | "signin") => {
-    setMode(value); setError(null); setSuccess(null); setPassword(""); setConfirmPassword("");
+    setMode(value); setError(null); setSuccess(null); setPassword(""); setConfirmPassword(""); setVerificationStatus("idle");
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.set("mode", value);
@@ -151,6 +185,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
     setSuccess(null);
     setPassword("");
     setConfirmPassword("");
+    setVerificationStatus("idle");
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.set("mode", value);
@@ -231,6 +266,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                 {mode === "signup" ? "Créer un compte"
                   : mode === "forgot" ? "Mot de passe oublié ?"
                   : mode === "reset" ? "Choisir un nouveau mot de passe"
+                  : mode === "verify" ? "Confirmez votre adresse email"
                   : "Bon retour"}
               </h1>
               <p className="mt-1 text-sm text-muted-foreground">
@@ -240,6 +276,11 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                     ? "Indiquez votre adresse email pour recevoir un lien de réinitialisation."
                     : mode === "reset"
                       ? "Le lien est valable 30 minutes."
+                    : mode === "verify"
+                      ? verificationStatus === "checking" ? "Vérification de votre adresse en cours…"
+                        : verificationStatus === "verified" ? "Votre adresse est confirmée. Vous pouvez vous connecter."
+                        : verificationStatus === "invalid" ? "Le lien est invalide ou a expiré. Vous pouvez en demander un nouveau."
+                        : "Consultez votre boîte email pour confirmer votre compte."
                   : "Connectez-vous pour accéder à vos restaurants."}
               </p>
             </div>
@@ -280,7 +321,20 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
             )}
 
             {/* Form */}
-            {mode === "reset" && !resetToken ? (
+            {mode === "verify" && verificationToken && verificationStatus !== "invalid" ? (
+              <div className="space-y-4">
+                <p className="rounded-md border border-border bg-muted/40 px-3 py-3 text-sm text-muted-foreground">
+                  {verificationStatus === "checking"
+                    ? "Nous confirmons votre adresse email…"
+                    : "Votre adresse email est confirmée. Votre compte est activé."}
+                </p>
+                {verificationStatus === "verified" && (
+                  <Button type="button" className="w-full" onClick={() => switchMode("signin")}>
+                    Aller à la connexion
+                  </Button>
+                )}
+              </div>
+            ) : mode === "reset" && !resetToken ? (
               <div className="space-y-4">
                 <p className="rounded-md bg-destructive/8 px-3 py-2 text-xs text-destructive">
                   Ce lien de réinitialisation est incomplet ou invalide. Demandez-en un nouveau.
@@ -383,6 +437,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                     {mode === "signup" ? "Créer mon compte"
                       : mode === "signin" ? "Se connecter"
                       : mode === "forgot" ? "Envoyer le lien"
+                      : mode === "verify" ? "Renvoyer le lien de confirmation"
                       : "Modifier le mot de passe"}
                     <ArrowRight className="ml-2 size-4" />
                   </>
@@ -392,18 +447,34 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
 
             {/* Switch link */}
             {mode === "signin" && (
-              <button
-                type="button"
-                className="mt-4 w-full text-center text-xs font-medium text-muted-foreground hover:text-foreground"
-                onClick={() => openRecoveryMode("forgot")}
-              >
-                Mot de passe oublié ?
-              </button>
+              <div className="mt-4 space-y-2 text-center text-xs font-medium text-muted-foreground">
+                <button type="button" className="block w-full hover:text-foreground" onClick={() => openRecoveryMode("forgot")}>
+                  Mot de passe oublié ?
+                </button>
+                <button
+                  type="button"
+                  className="block w-full hover:text-foreground"
+                  onClick={() => {
+                    setMode("verify");
+                    setError(null);
+                    setSuccess(null);
+                    setVerificationStatus("idle");
+                    setSearchParams((prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.set("mode", "verify");
+                      next.delete("token");
+                      return next;
+                    }, { replace: true });
+                  }}
+                >
+                  Renvoyer un lien de confirmation
+                </button>
+              </div>
             )}
-            {(mode === "forgot" || mode === "reset") ? (
+            {(mode === "forgot" || mode === "reset" || mode === "verify") ? (
               <p className="mt-5 text-center text-xs text-muted-foreground">
                 <button type="button" className="inline-flex items-center gap-1 font-semibold text-foreground hover:underline" onClick={() => switchMode("signin")}>
-                  <ArrowLeft className="size-3" /> Retour à la connexion
+                  <ArrowLeft className="size-3" /> {mode === "verify" ? "Retour à la connexion" : "Retour à la connexion"}
                 </button>
               </p>
             ) : <p className="mt-5 text-center text-xs text-muted-foreground">

@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/use-auth";
 import type { StaffContext } from "@/hooks/use-staff-context";
 import { STAFF_ROLE_LABELS } from "@/lib/chopmboa";
-import { getNotificationPermission, subscribeToPush } from "@/lib/push-notifications";
+import { getNotificationPermission, hasPushSubscription, subscribeToPush } from "@/lib/push-notifications";
 import { Bell, BellOff, LogOut } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useNavigate } from "react-router";
@@ -34,21 +34,34 @@ export function RoleShell({
   const { signOut } = useAuth();
   const navigate = useNavigate();
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">("default");
+  const [pushActive, setPushActive] = useState(false);
 
   useEffect(() => {
-    setNotifPermission(getNotificationPermission());
-  }, []);
+    const permission = getNotificationPermission();
+    setNotifPermission(permission);
+    if (permission === "granted") {
+      void subscribeToPush(context.primaryRestaurantId ?? undefined).then(setPushActive);
+    } else if (permission !== "denied") {
+      void hasPushSubscription().then(setPushActive).catch(() => setPushActive(false));
+    } else {
+      setPushActive(false);
+    }
+  }, [context.primaryRestaurantId]);
 
   const handleEnableNotifications = async () => {
     const ok = await subscribeToPush(context.primaryRestaurantId ?? undefined);
     if (ok) {
       setNotifPermission("granted");
+      setPushActive(true);
       toast.success("Notifications activées — vous serez alerté même en arrière-plan !");
     } else {
       const perm = getNotificationPermission();
       setNotifPermission(perm);
+      setPushActive(false);
       if (perm === "denied") {
         toast.error("Notifications bloquées. Autorisez-les dans les paramètres de votre navigateur.");
+      } else if (perm === "granted") {
+        toast.error("Impossible d’activer les notifications. Vérifiez votre connexion puis réessayez.");
       }
     }
   };
@@ -81,25 +94,26 @@ export function RoleShell({
           {actions}
 
           {/* Bouton notifications push */}
-          {notifPermission !== "unsupported" && notifPermission !== "granted" && (
+          {notifPermission !== "unsupported" && notifPermission !== "denied" && !pushActive && (
             <Button
               variant="outline"
               size="sm"
-              className="hidden sm:flex items-center gap-1.5 text-xs h-8 border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-400"
+              className="flex items-center gap-1.5 text-xs h-8 border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-400"
               onClick={handleEnableNotifications}
+              aria-label="Activer les notifications push"
               title="Activer les notifications push"
             >
               <Bell className="size-3.5" />
-              <span>Notifs</span>
+              <span className="hidden sm:inline">Notifs</span>
             </Button>
           )}
-          {notifPermission === "granted" && (
-            <span title="Notifications actives" className="hidden sm:flex items-center text-emerald-600">
+          {pushActive && (
+            <span title="Notifications actives" className="flex items-center text-emerald-600">
               <Bell className="size-4" />
             </span>
           )}
           {notifPermission === "denied" && (
-            <span title="Notifications bloquées" className="hidden sm:flex items-center text-muted-foreground">
+            <span title="Notifications bloquées" className="flex items-center text-muted-foreground">
               <BellOff className="size-4" />
             </span>
           )}

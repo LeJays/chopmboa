@@ -10,8 +10,12 @@
  */
 
 import { createApp, type Env } from "../../server/index";
+import { createWebCryptoPushSender } from "../../server/web-push-webcrypto";
 
 export const onRequest: PagesFunction<Env> = async (context) => {
-  const { app } = createApp(context.env);
+  const { app } = createApp(context.env, undefined, {
+    sendPush: createWebCryptoPushSender(context.env),
+    waitUntil: (promise) => context.waitUntil(promise),
+  });
   return app.fetch(context.request, context.env, context as unknown as ExecutionContext);
 };

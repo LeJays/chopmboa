@@ -81,7 +81,12 @@ export async function subscribeToPush(restaurantId?: string): Promise<boolean> {
     return false;
   }
 
-  const granted = await requestNotificationPermission();
+  let granted = false;
+  try {
+    granted = await requestNotificationPermission();
+  } catch {
+    return false;
+  }
   if (!granted) return false;
 
   const reg = await registerServiceWorker();
@@ -100,7 +105,7 @@ export async function subscribeToPush(restaurantId?: string): Promise<boolean> {
 
     const json = subscription.toJSON();
     // Envoyer l'abonnement au backend
-    await fetch("/api/actions/push.subscribe", {
+    const response = await fetch("/api/actions/push.subscribe", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -111,6 +116,10 @@ export async function subscribeToPush(restaurantId?: string): Promise<boolean> {
         restaurantId,
       }),
     });
+    if (!response.ok) {
+      const result = await response.json().catch(() => null) as { error?: string } | null;
+      throw new Error(result?.error ?? `Abonnement refusé (${response.status}).`);
+    }
 
     console.log("[ChopMboa Push] Abonnement push actif.");
     return true;
@@ -146,4 +155,10 @@ export async function unsubscribeFromPush(): Promise<void> {
 export function getNotificationPermission(): NotificationPermission | "unsupported" {
   if (!isPushAvailable()) return "unsupported";
   return Notification.permission;
+}
+
+export async function hasPushSubscription(): Promise<boolean> {
+  if (!isPushAvailable()) return false;
+  const registration = await navigator.serviceWorker.getRegistration("/sw.js");
+  return Boolean(await registration?.pushManager.getSubscription());
 }

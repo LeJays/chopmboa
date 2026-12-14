@@ -11,6 +11,7 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import webPush from "web-push";
 import { createApp, type Env } from "./index.ts";
+import { createGmailSmtpSender } from "./gmail-smtp.ts";
 import { createWebPushSender } from "./push.ts";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -28,7 +29,10 @@ const env: Env = {
   VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
   VAPID_EMAIL: process.env.VAPID_EMAIL,
   RESEND_API_KEY: process.env.RESEND_API_KEY,
+  BREVO_API_KEY: process.env.BREVO_API_KEY,
   EMAIL_FROM: process.env.EMAIL_FROM,
+  GMAIL_SMTP_USER: process.env.GMAIL_SMTP_USER,
+  GMAIL_SMTP_APP_PASSWORD: process.env.GMAIL_SMTP_APP_PASSWORD,
   APP_URL: process.env.APP_URL,
   SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
   SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
@@ -59,6 +63,7 @@ if (vapidPublicKey && vapidPrivateKey) {
 
 const { app, ensureSchema } = createApp(env, undefined, {
   sendPush: createWebPushSender(env),
+  sendEmail: createGmailSmtpSender(env),
 });
 void ensureSchema().catch((error) => {
   console.error("Database schema initialization failed. The interface remains available; database actions will report connection errors.", error);

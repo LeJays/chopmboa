@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { neon } from "@neondatabase/serverless";
 import { createApp, type DatabaseQueryExecutor, type Env } from "../server/index.js";
+import { createGmailSmtpSender } from "../server/gmail-smtp.js";
 import { createWebPushSender } from "../server/push.js";
 
 let app: ReturnType<typeof createApp>["app"] | undefined;
@@ -97,7 +98,10 @@ export default async function vercelHandler(
       VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
       VAPID_EMAIL: process.env.VAPID_EMAIL,
       RESEND_API_KEY: process.env.RESEND_API_KEY,
+      BREVO_API_KEY: process.env.BREVO_API_KEY,
       EMAIL_FROM: process.env.EMAIL_FROM,
+      GMAIL_SMTP_USER: process.env.GMAIL_SMTP_USER,
+      GMAIL_SMTP_APP_PASSWORD: process.env.GMAIL_SMTP_APP_PASSWORD,
       APP_URL: process.env.APP_URL,
       SUPER_ADMIN_EMAILS: process.env.SUPER_ADMIN_EMAILS,
       SUPER_ADMIN_SETUP_TOKEN: process.env.SUPER_ADMIN_SETUP_TOKEN,
@@ -125,7 +129,10 @@ export default async function vercelHandler(
       // Le client `pg` n'a pas pu être chargé : on utilise le driver HTTP Neon.
       console.error("PostgreSQL pool unavailable, falling back to the Neon HTTP driver:", error);
     }
-    app = createApp(env, queryExecutor, { sendPush: createWebPushSender(env) }).app;
+    app = createApp(env, queryExecutor, {
+      sendPush: createWebPushSender(env),
+      sendEmail: createGmailSmtpSender(env),
+    }).app;
   }
 
   const incomingUrl = new URL(

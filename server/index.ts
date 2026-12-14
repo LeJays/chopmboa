@@ -26,7 +26,10 @@ export interface Env {
   VAPID_PRIVATE_KEY?: string;
   VAPID_EMAIL?: string;
   RESEND_API_KEY?: string;
+  BREVO_API_KEY?: string;
   EMAIL_FROM?: string;
+  GMAIL_SMTP_USER?: string;
+  GMAIL_SMTP_APP_PASSWORD?: string;
   APP_URL?: string;
   SUPER_ADMIN_EMAILS?: string;
   SUPER_ADMIN_SETUP_TOKEN?: string;
@@ -39,6 +42,8 @@ export interface Env {
    propres bindings (DATABASE_URL, JWT_SECRET, etc.)
    ====================================================================== */
 export type DatabaseQueryExecutor = (query: string, params?: unknown[]) => Promise<unknown[]>;
+export type OutgoingEmail = { to: string; subject: string; text: string; html: string };
+export type EmailSender = (message: OutgoingEmail) => Promise<void>;
 
 export type PushSubscriptionRecord = { id?: string; endpoint: string; p256dh: string; auth: string };
 export type PushSender = (subscription: PushSubscriptionRecord, payload: string) => Promise<void>;
@@ -46,7 +51,7 @@ export type PushSender = (subscription: PushSubscriptionRecord, payload: string)
 export function createApp(
   env: Env,
   queryExecutor?: DatabaseQueryExecutor,
-  runtime?: { sendPush?: PushSender },
+  runtime?: { sendPush?: PushSender; waitUntil?: (promise: Promise<unknown>) => void; sendEmail?: EmailSender },
 ) {
   const app = new Hono();
 
@@ -125,6 +130,82 @@ export function createApp(
       }
     }
   };
+
+  // « Nom <adresse@exemple.com> » ou « adresse@exemple.com ».
+  function parseEmailFrom(value: string): { name?: string; email: string } {
+    const match = /^\s*(.*?)\s*<([^>]+)>\s*$/.exec(value);
+    if (!match) return { email: value.trim() };
+    const name = match[1].replace(/^"|"$/g, "").trim();
+    const email = match[2].trim();
+    return name ? { name, email } : { email };
+  }
+
+  // Brevo (HTTP) ou Resend (HTTP) : un expéditeur vérifié et une clé suffisent.
+  const hasBuiltInEmailTransport = () =>
+    Boolean((env.BREVO_API_KEY?.trim() || env.RESEND_API_KEY?.trim()) && env.EMAIL_FROM?.trim());
+
+  // Le lien d'un e-mail doit ouvrir le site public, jamais localhost.
+  // APP_URL est prioritaire, sauf s'il vaut localhost : dans ce cas on prend
+  // l'origine de la requête (serveur local ou déploiement Vercel/Cloudflare).
+  function resolvePublicOrigin(requestUrl: string): { origin: string } | { error: string } {
+    const configured = env.APP_URL?.trim();
+    const configuredIsLocal =
+      !configured || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(configured);
+    let origin: string;
+    try {
+      origin = configuredIsLocal ? new URL(requestUrl).origin : new URL(configured as string).origin;
+    } catch {
+      return { error: "APP_URL n’est pas une URL valide." };
+    }
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "https:" && !/^(localhost|127\.0\.0\.1)$/i.test(parsed.hostname)) {
+      return { error: "APP_URL doit utiliser HTTPS." };
+    }
+    return { origin: parsed.origin };
+  }
+
+  async function deliverEmail(message: OutgoingEmail): Promise<void> {
+    if (runtime?.sendEmail) {
+      await runtime.sendEmail(message);
+      return;
+    }
+    const emailFrom = env.EMAIL_FROM?.trim();
+    const brevoApiKey = env.BREVO_API_KEY?.trim();
+    if (brevoApiKey && emailFrom) {
+      const sender = parseEmailFrom(emailFrom);
+      const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": brevoApiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          sender: sender.name ? { name: sender.name, email: sender.email } : { email: sender.email },
+          to: [{ email: message.to }],
+          subject: message.subject,
+          htmlContent: message.html,
+          textContent: message.text,
+        }),
+      });
+      if (!response.ok) {
+        const details = await response.text();
+        throw new Error(`Brevo a refusé l’e-mail (${response.status}): ${details}`);
+      }
+      return;
+    }
+    const resendApiKey = env.RESEND_API_KEY?.trim();
+    if (!resendApiKey || !emailFrom) throw new Error("Aucun fournisseur d’e-mail n’est configuré.");
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${resendApiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: emailFrom, ...message, to: [message.to] }),
+    });
+    if (!response.ok) {
+      const details = await response.text();
+      throw new Error(`Resend a refusé l’e-mail (${response.status}): ${details}`);
+    }
+  }
 
   /* ====================================================================
      Web Push — désactivé sur Cloudflare Workers (web-push nécessite Node.js)
@@ -244,7 +325,7 @@ export function createApp(
   }
 
   /* ====================================================================
-     Push notification helper (désactivé sur CF Workers)
+     Push notification helper (sender injected by the runtime adapter)
      ==================================================================== */
 
   async function sendOrderStatusPush(
@@ -299,6 +380,12 @@ export function createApp(
         }
       }
     }
+  }
+
+  function scheduleOrderStatusPush(...args: Parameters<typeof sendOrderStatusPush>): void {
+    const pending = sendOrderStatusPush(...args);
+    if (runtime?.waitUntil) runtime.waitUntil(pending);
+    else void pending;
   }
 
   /* ── OpenRouteService (optionnel) : géocodage + itinéraire ── */
@@ -413,6 +500,7 @@ export function createApp(
   async function migrateSchema() {
     const alterations = [
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_by_admin BOOLEAN NOT NULL DEFAULT false`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT true`,
       `ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT`,
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS logo_url TEXT`,
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION`,
@@ -667,6 +755,17 @@ export function createApp(
       await sql(`CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
         ON password_reset_tokens (user_id, created_at DESC)`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("password_reset_tokens:", err); }
+    try {
+      await sql(`CREATE TABLE IF NOT EXISTS email_verification_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await sql(`CREATE INDEX IF NOT EXISTS email_verification_tokens_user_created_idx
+        ON email_verification_tokens (user_id, created_at DESC)`);
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("email_verification_tokens:", err); }
     // delivery extras
     try {
       await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_phone TEXT`);
@@ -1080,28 +1179,53 @@ export function createApp(
     if (superAdminEmails.has(email)) {
       return c.json({ error: "Cette adresse est réservée à l’initialisation du compte super-admin." }, 403);
     }
+    if (!(runtime?.sendEmail || hasBuiltInEmailTransport())) {
+      return c.json({ error: "La vérification par email n’est pas configurée. Configurez Brevo, Resend ou Gmail SMTP." }, 503);
+    }
+    const publicOrigin = resolvePublicOrigin(c.req.url);
+    if ("error" in publicOrigin) return c.json({ error: publicOrigin.error }, 500);
+    const baseUrl = new URL(publicOrigin.origin);
     try {
       const passwordHash = await hashPassword(password);
       const result = await sql<{ id: string }[]>(
         `WITH business_plan AS (
            SELECT id FROM subscription_plans WHERE code = 'business' AND is_active = true
          ), created_user AS (
-           INSERT INTO users (full_name, email, password_hash, global_role, is_active)
-           SELECT $1, $2, $3, 'owner', true FROM business_plan
+           INSERT INTO users (full_name, email, password_hash, global_role, is_active, email_verified)
+           SELECT $1, $2, $3, 'owner', true, false FROM business_plan
            RETURNING id
          )
-         INSERT INTO subscriptions (owner_id, plan_id, status, trial_ends_at)
-         SELECT created_user.id, business_plan.id, 'trial', NOW() + INTERVAL '14 days'
-         FROM created_user CROSS JOIN business_plan
-         RETURNING owner_id AS id`,
+         SELECT id FROM created_user`,
         [fullName, email, passwordHash],
       );
       if (!result[0]) {
         throw new Error("Le plan BUSINESS est introuvable. Appliquez la migration des abonnements avant l’inscription.");
       }
-      const token = await signToken({ sub: result[0].id, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 });
-      c.header("Set-Cookie", issueSessionHeader(token), { append: true });
-      return c.json({ ok: true });
+      const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
+      const token = Array.from(tokenBytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+      const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      await sql(
+        `INSERT INTO email_verification_tokens (token_hash, user_id, expires_at)
+         VALUES ($1, $2::uuid, NOW() + INTERVAL '30 minutes')`,
+        [tokenHashHex, result[0].id],
+      );
+      const verificationUrl = new URL("/auth", `${baseUrl.origin}/`);
+      verificationUrl.searchParams.set("mode", "verify");
+      verificationUrl.searchParams.set("token", token);
+      let emailSent = false;
+      try {
+        await deliverEmail({
+          to: email,
+          subject: "Confirmez votre adresse email ChopMboa",
+          text: `Pour confirmer votre adresse email et activer votre compte ChopMboa, ouvrez ce lien (valable 30 minutes) : ${verificationUrl.toString()}`,
+          html: `<p>Bienvenue sur ChopMboa.</p><p><a href="${verificationUrl.toString()}">Confirmer mon adresse email</a></p><p>Ce lien expire dans 30 minutes. Si vous n'êtes pas à l'origine de cette inscription, ignorez cet email.</p>`,
+        });
+        emailSent = true;
+      } catch (error) {
+        console.error("Signup verification email delivery failed:", error);
+      }
+      return c.json({ ok: true, emailSent });
     } catch (error: any) {
       if (error?.code === "23505") return c.json({ error: "Un compte existe déjà avec cet email." }, 409);
       if (isTransientDatabaseError(error)) {
@@ -1114,6 +1238,88 @@ export function createApp(
       console.error("Signup failed", error);
       return c.json({ error: "Création du compte impossible." }, 500);
     }
+  });
+
+  app.post("/api/auth/email-verification/request", async (c) => {
+    const body = await c.req.json<{ email?: string }>();
+    const email = body.email?.trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ error: "Entrez une adresse email valide." }, 400);
+    }
+    if (!(runtime?.sendEmail || hasBuiltInEmailTransport())) {
+      return c.json({ error: "La vérification par email n’est pas configurée." }, 503);
+    }
+    const publicOrigin = resolvePublicOrigin(c.req.url);
+    if ("error" in publicOrigin) return c.json({ error: publicOrigin.error }, 500);
+    const baseUrl = new URL(publicOrigin.origin);
+    const users = await sql<{ id: string; email: string }[]>(
+      `SELECT id, email FROM users WHERE email = $1 AND is_active = true AND email_verified = false LIMIT 1`, [email],
+    );
+    const user = users[0];
+    if (!user?.email) return c.json({ ok: true });
+    const recentRequests = await sql<{ count: number }[]>(
+      `SELECT COUNT(*)::int AS count FROM email_verification_tokens
+       WHERE user_id = $1::uuid AND created_at > NOW() - INTERVAL '15 minutes'`, [user.id],
+    );
+    if ((recentRequests[0]?.count ?? 0) >= 3) return c.json({ ok: true });
+    const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
+    const token = Array.from(tokenBytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+    const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    await sql(
+      `INSERT INTO email_verification_tokens (token_hash, user_id, expires_at)
+       VALUES ($1, $2::uuid, NOW() + INTERVAL '30 minutes')`, [tokenHashHex, user.id],
+    );
+    const verificationUrl = new URL("/auth", `${baseUrl.origin}/`);
+    verificationUrl.searchParams.set("mode", "verify");
+    verificationUrl.searchParams.set("token", token);
+    try {
+      await deliverEmail({
+        to: user.email,
+        subject: "Confirmez votre adresse email ChopMboa",
+        text: `Pour confirmer votre adresse email et activer votre compte ChopMboa, ouvrez ce lien (valable 30 minutes) : ${verificationUrl.toString()}`,
+        html: `<p>Vous avez demandé un nouveau lien de vérification pour ChopMboa.</p><p><a href="${verificationUrl.toString()}">Confirmer mon adresse email</a></p><p>Ce lien expire dans 30 minutes.</p>`,
+      });
+    } catch (error) {
+      console.error("Email verification resend failed:", error);
+    }
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/email-verification/confirm", async (c) => {
+    const body = await c.req.json<{ token?: string }>();
+    if (!body.token || !/^[a-f0-9]{64}$/i.test(body.token)) {
+      return c.json({ error: "Ce lien de vérification est invalide ou expiré." }, 400);
+    }
+    const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.token));
+    const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const activatedUsers = await sql<{ id: string }[]>(
+      `WITH business_plan AS MATERIALIZED (
+         SELECT id FROM subscription_plans WHERE code = 'business' AND is_active = true LIMIT 1
+       ), consumed_token AS (
+         UPDATE email_verification_tokens
+         SET used_at = NOW()
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+           AND EXISTS (SELECT 1 FROM business_plan)
+         RETURNING user_id
+       ), activated_user AS (
+         UPDATE users SET email_verified = true
+         WHERE id = (SELECT user_id FROM consumed_token) AND is_active = true AND email_verified = false
+         RETURNING id
+       ), created_subscription AS (
+         INSERT INTO subscriptions (owner_id, plan_id, status, trial_ends_at)
+         SELECT activated_user.id, business_plan.id, 'trial', NOW() + INTERVAL '14 days'
+         FROM activated_user CROSS JOIN business_plan
+         ON CONFLICT (owner_id) DO NOTHING
+         RETURNING owner_id
+       )
+       SELECT id FROM activated_user`,
+      [tokenHashHex],
+    );
+    if (!activatedUsers[0]) {
+      return c.json({ error: "Ce lien de vérification est invalide, expiré ou déjà utilisé." }, 400);
+    }
+    return c.json({ ok: true });
   });
 
   app.get("/api/auth/super-admin/setup-status", async (c) => {
@@ -1216,13 +1422,16 @@ export function createApp(
 
   app.post("/api/auth/signin", async (c) => {
     const body = await c.req.json<{ email?: string; password?: string }>();
-    const result = await sql<{ id: string; full_name: string; email: string | null; password_hash: string; is_active: boolean }[]>(
-      `SELECT id, full_name, email, password_hash, is_active FROM users WHERE email = $1 LIMIT 1`,
+    const result = await sql<{ id: string; full_name: string; email: string | null; password_hash: string; is_active: boolean; email_verified: boolean }[]>(
+      `SELECT id, full_name, email, password_hash, is_active, email_verified FROM users WHERE email = $1 LIMIT 1`,
       [body.email?.trim().toLowerCase()],
     );
     const user = result[0];
     if (!user || !user.is_active || !(await comparePassword(body.password ?? "", user.password_hash))) {
       return c.json({ error: "Email ou mot de passe incorrect." }, 401);
+    }
+    if (!user.email_verified) {
+      return c.json({ error: "Confirmez votre adresse email avant de vous connecter." }, 403);
     }
     const token = await signToken({ sub: user.id, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 });
     c.header("Set-Cookie", issueSessionHeader(token), { append: true });
@@ -1237,18 +1446,14 @@ export function createApp(
       return c.json({ error: "Entrez une adresse email valide." }, 400);
     }
 
-    const resendApiKey = env.RESEND_API_KEY?.trim();
-    const emailFrom = env.EMAIL_FROM?.trim();
-    const appUrl = env.APP_URL?.trim();
-    if (!resendApiKey || !emailFrom || !appUrl) {
-      console.error("Password reset email is not configured; set RESEND_API_KEY, EMAIL_FROM, and APP_URL.");
+    if (!(runtime?.sendEmail || hasBuiltInEmailTransport())) {
+      console.error("Password reset email is not configured; set BREVO_API_KEY or Resend credentials and EMAIL_FROM.");
       return c.json({ error: "La réinitialisation par email n'est pas configurée." }, 503);
     }
 
-    const baseUrl = new URL(appUrl);
-    if (baseUrl.protocol !== "https:" && baseUrl.hostname !== "localhost") {
-      return c.json({ error: "APP_URL doit utiliser HTTPS." }, 500);
-    }
+    const publicOrigin = resolvePublicOrigin(c.req.url);
+    if ("error" in publicOrigin) return c.json({ error: publicOrigin.error }, 500);
+    const baseUrl = new URL(publicOrigin.origin);
 
     const users = await sql<{ id: string; email: string }[]>(
       `SELECT id, email FROM users WHERE email = $1 AND is_active = true LIMIT 1`,
@@ -1284,28 +1489,15 @@ export function createApp(
     const resetUrl = new URL("/auth", `${baseUrl.origin}/`);
     resetUrl.searchParams.set("mode", "reset");
     resetUrl.searchParams.set("token", token);
-    let emailResponse: Response;
     try {
-      emailResponse = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: emailFrom,
-          to: [user.email],
-          subject: "Réinitialiser votre mot de passe ChopMboa",
-          text: `Pour définir un nouveau mot de passe, ouvrez ce lien (valable 30 minutes) : ${resetUrl.toString()}`,
-          html: `<p>Vous avez demandé à réinitialiser votre mot de passe ChopMboa.</p><p><a href="${resetUrl.toString()}">Choisir un nouveau mot de passe</a></p><p>Ce lien expire dans 30 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`,
-        }),
+      await deliverEmail({
+        to: user.email,
+        subject: "Réinitialiser votre mot de passe ChopMboa",
+        text: `Pour définir un nouveau mot de passe, ouvrez ce lien (valable 30 minutes) : ${resetUrl.toString()}`,
+        html: `<p>Vous avez demandé à réinitialiser votre mot de passe ChopMboa.</p><p><a href="${resetUrl.toString()}">Choisir un nouveau mot de passe</a></p><p>Ce lien expire dans 30 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`,
       });
     } catch (error) {
       console.error("Password reset email delivery failed:", error);
-      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
-    }
-    if (!emailResponse.ok) {
-      console.error("Password reset email delivery failed:", emailResponse.status, await emailResponse.text());
       return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
     }
 
@@ -3522,7 +3714,7 @@ export function createApp(
       if (order.status === "delivered") {
         await sql(`UPDATE orders SET delivered_at = NOW() WHERE id = $1::uuid AND delivered_at IS NULL`, [body.orderId]).catch(() => {});
       }
-      void sendOrderStatusPush(order.id, order.status, order.restaurant_id, order.waiter_id ?? null, order.customer_name ?? null);
+      scheduleOrderStatusPush(order.id, order.status, order.restaurant_id, order.waiter_id ?? null, order.customer_name ?? null);
       return c.json({ id: order.id, status: order.status });
     }
     if (actionRef === "orders.markPaid") {
@@ -3578,12 +3770,20 @@ export function createApp(
       if (!payload) return c.json({ error: "Non autorisé" }, 401);
       const body = await c.req.json<{ endpoint?: string; p256dh?: string; auth?: string; restaurantId?: string }>();
       if (!body.endpoint || !body.p256dh || !body.auth) return c.json({ error: "Subscription incomplète" }, 400);
+      if (body.restaurantId) {
+        const access = await sql<{ id: string }[]>(`SELECT r.id FROM restaurants r
+          LEFT JOIN restaurant_staff rs ON rs.restaurant_id=r.id AND rs.user_id=$2::uuid AND rs.deleted_at IS NULL
+          WHERE r.id=$1::uuid AND r.deleted_at IS NULL AND (r.owner_id=$2::uuid OR rs.id IS NOT NULL) LIMIT 1`, [body.restaurantId, payload.sub]);
+        if (!access.length) return c.json({ error: "Vous ne pouvez pas vous abonner aux notifications de ce restaurant." }, 403);
+      }
       await sql(`INSERT INTO push_subscriptions (user_id, restaurant_id, endpoint, p256dh, auth) VALUES ($1::uuid, $2, $3, $4, $5) ON CONFLICT (endpoint) DO UPDATE SET user_id = $1::uuid, restaurant_id = $2, p256dh = $4, auth = $5`, [payload.sub, body.restaurantId || null, body.endpoint, body.p256dh, body.auth]);
       return c.json({ ok: true });
     }
     if (actionRef === "push.unsubscribe") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
       const body = await c.req.json<{ endpoint?: string }>();
-      if (body.endpoint) await sql(`DELETE FROM push_subscriptions WHERE endpoint = $1`, [body.endpoint]);
+      if (body.endpoint) await sql(`DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id=$2::uuid`, [body.endpoint, payload.sub]);
       return c.json({ ok: true });
     }
 
@@ -3814,6 +4014,8 @@ export function createApp(
         );
         if (!result.length) return c.json({ error: "Commande introuvable ou déjà prise en charge par un livreur." }, 409);
       }
+      const readyOrder = await sql<{ status: string }[]>(`SELECT status::text FROM orders WHERE id=$1::uuid AND restaurant_id=$2::uuid LIMIT 1`, [body.orderId, body.restaurantId]);
+      if (readyOrder[0]?.status === "ready") scheduleOrderStatusPush(body.orderId, "ready", body.restaurantId, null, null);
       return c.json({ ok: true });
     }
     if (actionRef === "delivery.listDelivered") {

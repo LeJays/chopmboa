@@ -19,13 +19,22 @@ View your app in AI Studio: https://ai.studio/apps/8136c927-b228-4111-a898-87c03
 3. Run the app:
    `npm run dev`
 
-## Password reset emails
+## Signup verification and password reset emails
 
-Password reset links are sent through [Resend](https://resend.com/). Configure
-`RESEND_API_KEY`, `EMAIL_FROM` (a sender verified in Resend), and `APP_URL` in
-`.env` for local development and in the deployment environment. For local
-development, `APP_URL` is usually `http://localhost:3000`; production must use
-the public HTTPS URL of the app.
+The Node.js server (local development and Vercel) uses Gmail SMTP when
+`GMAIL_SMTP_USER` and `GMAIL_SMTP_APP_PASSWORD` are configured. Create a Google
+App Password after enabling 2-Step Verification. Keep it in server-side
+environment variables and never expose it through a `VITE_` variable. Set
+`EMAIL_FROM` to the authenticated Gmail address (optionally with a display
+name), and set `APP_URL` to `http://localhost:3000` locally or the public HTTPS
+URL of the app in production. Gmail SMTP is connected on port 465 with TLS.
+
+On Vercel and Cloudflare Pages, use an HTTP mail provider. Brevo is the
+simplest free option and needs no domain: verify one sender address in the
+Brevo dashboard, create an API key, then set `BREVO_API_KEY`, `EMAIL_FROM`
+(must be that verified address, for example
+`"Chop Mboa <monadresse@gmail.com>"`), and `APP_URL`. The Resend HTTP API still
+works as a fallback: set `RESEND_API_KEY` together with `EMAIL_FROM`.
 
 The local Node.js server applies additive schema updates once at startup. Cloudflare
 deployments must apply [`server/password-reset-migration.sql`](./server/password-reset-migration.sql)
@@ -36,8 +45,10 @@ and the other documented SQL migrations to the Neon branch used by the app.
 The Vercel function in [`api/index.ts`](./api/index.ts) serves the Hono API;
 `vercel.json` routes `/api/*` requests through it and sends client-side routes
 to the Vite SPA. Configure `DATABASE_URL` and `JWT_SECRET` as Vercel
-environment variables. Set `RESEND_API_KEY`, `EMAIL_FROM`, and `APP_URL` as
-well to enable password reset emails.
+environment variables. Set `GMAIL_SMTP_USER`, `GMAIL_SMTP_APP_PASSWORD`,
+`EMAIL_FROM`, and `APP_URL` to enable signup verification and password reset
+emails. `EMAIL_FROM` should match the Gmail account used for SMTP (or one of
+its verified send-as aliases).
 
 Vercel functions do not run schema migrations while handling requests. Before
 the first deployment of schema changes, pull the production environment and run
@@ -52,6 +63,17 @@ The Vercel adapter reuses a small PostgreSQL pool within each warm Node.js
 function instance and closes idle connections after five seconds. Functions can
 still scale down, so the pool is not a single permanent connection shared by all
 instances. The Cloudflare adapter continues to use Neon's HTTP serverless driver.
+
+## Courier push notifications
+
+Web Push is sent by the Cloudflare Pages Function and displayed by the service
+worker, so a courier can receive ready or newly assigned delivery alerts while
+the app is closed. Configure `VAPID_PUBLIC_KEY` in the Cloudflare Pages build
+environment and all three variables (`VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`,
+and `VAPID_EMAIL`) in the Pages Function runtime. The public key is included in
+the client build; keep the private key server-side.
+Couriers must allow notifications in their browser. On iPhone, install the app
+to the Home Screen before enabling push notifications.
 
 ## Super-admin
 

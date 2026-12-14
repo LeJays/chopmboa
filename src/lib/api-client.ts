@@ -78,9 +78,19 @@ export const apiClient = {
       body: JSON.stringify({ email, password }),
     }),
   signUp: (fullName: string, email: string, password: string) =>
-    request<{ ok: true }>("/api/auth/signup", {
+    request<{ ok: true; emailSent: boolean }>("/api/auth/signup", {
       method: "POST",
       body: JSON.stringify({ fullName, email, password }),
+    }),
+  requestEmailVerification: (email: string) =>
+    request<{ ok: true }>("/api/auth/email-verification/request", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
+  verifyEmail: (token: string) =>
+    request<{ ok: true }>("/api/auth/email-verification/confirm", {
+      method: "POST",
+      body: JSON.stringify({ token }),
     }),
   requestPasswordReset: (email: string) =>
     request<{ ok: true; message: string }>("/api/auth/password-reset/request", {
