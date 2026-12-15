@@ -843,6 +843,7 @@ export function createApp(
         used_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`);
+      await sql(`ALTER TABLE password_reset_tokens ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`);
       await sql(`CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
         ON password_reset_tokens (user_id, created_at DESC)`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("password_reset_tokens:", err); }
@@ -1542,17 +1543,14 @@ export function createApp(
       return c.json({ error: "La réinitialisation par email n'est pas configurée." }, 503);
     }
 
-    const publicOrigin = resolvePublicOrigin(c.req.url);
-    if ("error" in publicOrigin) return c.json({ error: publicOrigin.error }, 500);
-    const baseUrl = new URL(publicOrigin.origin);
-
+    const genericMessage = "Si un compte correspond à cette adresse, un code de réinitialisation vient d'être envoyé.";
     const users = await sql<{ id: string; email: string }[]>(
       `SELECT id, email FROM users WHERE email = $1 AND is_active = true LIMIT 1`,
       [email],
     );
     const user = users[0];
     if (!user?.email) {
-      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+      return c.json({ ok: true, message: genericMessage });
     }
 
     const recentRequests = await sql<{ count: number }[]>(
@@ -1561,71 +1559,96 @@ export function createApp(
       [user.id],
     );
     if ((recentRequests[0]?.count ?? 0) >= 3) {
-      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+      return c.json({ ok: true, message: genericMessage });
     }
 
-    const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
-    const token = Array.from(tokenBytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-    const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) =>
+    // Code à 6 chiffres, valable 10 minutes. Seul le hash est stocké.
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+    const codeHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${user.id}:${code}`));
+    const codeHashHex = Array.from(new Uint8Array(codeHash), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
 
+    // Un seul code actif à la fois : les anciens codes sont invalidés.
+    await sql(
+      `UPDATE password_reset_tokens SET used_at = NOW()
+       WHERE user_id = $1::uuid AND used_at IS NULL`,
+      [user.id],
+    );
     await sql(
       `INSERT INTO password_reset_tokens (token_hash, user_id, expires_at)
-       VALUES ($1, $2::uuid, NOW() + INTERVAL '30 minutes')`,
-      [tokenHashHex, user.id],
+       VALUES ($1, $2::uuid, NOW() + INTERVAL '10 minutes')`,
+      [codeHashHex, user.id],
     );
 
-    const resetUrl = new URL("/auth", `${baseUrl.origin}/`);
-    resetUrl.searchParams.set("mode", "reset");
-    resetUrl.searchParams.set("token", token);
     try {
       await deliverEmail({
         to: user.email,
-        subject: "Réinitialiser votre mot de passe ChopMboa",
-        text: `Pour définir un nouveau mot de passe, ouvrez ce lien (valable 30 minutes) : ${resetUrl.toString()}`,
-        html: `<p>Vous avez demandé à réinitialiser votre mot de passe ChopMboa.</p><p><a href="${resetUrl.toString()}">Choisir un nouveau mot de passe</a></p><p>Ce lien expire dans 30 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`,
+        subject: "Votre code de réinitialisation ChopMboa",
+        text: `Votre code de réinitialisation ChopMboa est : ${code}\n\nEntrez ce code sur la page « Mot de passe oublié » pour choisir un nouveau mot de passe. Il est valable 10 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.`,
+        html: `<p>Vous avez demandé à réinitialiser votre mot de passe ChopMboa.</p><p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:16px 0;">${code}</p><p>Entrez ce code sur la page « Mot de passe oublié » pour choisir un nouveau mot de passe. Il est valable 10 minutes.</p><p>Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`,
       });
     } catch (error) {
       console.error("Password reset email delivery failed:", error);
-      return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
     }
 
-    return c.json({ ok: true, message: "Si un compte correspond à cette adresse, un lien sera envoyé." });
+    return c.json({ ok: true, message: genericMessage });
   });
 
   app.post("/api/auth/password-reset/confirm", async (c) => {
-    const body = await c.req.json<{ token?: string; password?: string }>();
-    if (!body.token || body.token.length > 128) {
-      return c.json({ error: "Ce lien de réinitialisation est invalide ou expiré." }, 400);
+    const body = await c.req.json<{ email?: string; code?: string; password?: string }>();
+    const email = body.email?.trim().toLowerCase();
+    const code = body.code?.trim() ?? "";
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ error: "Entrez une adresse email valide." }, 400);
+    }
+    if (!/^\d{6}$/.test(code)) {
+      return c.json({ error: "Le code doit contenir 6 chiffres." }, 400);
     }
     if (!body.password || body.password.length < 8) {
       return c.json({ error: "Le mot de passe doit contenir au moins 8 caractères." }, 400);
     }
 
-    const tokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.token));
-    const tokenHashHex = Array.from(new Uint8Array(tokenHash), (byte) =>
+    const users = await sql<{ id: string }[]>(
+      `SELECT id FROM users WHERE email = $1 AND is_active = true LIMIT 1`,
+      [email],
+    );
+    const user = users[0];
+    if (!user) {
+      return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+    }
+
+    const tokens = await sql<{ token_hash: string; attempts: number }[]>(
+      `SELECT token_hash, attempts FROM password_reset_tokens
+       WHERE user_id = $1::uuid AND used_at IS NULL AND expires_at > NOW()
+       ORDER BY created_at DESC LIMIT 1`,
+      [user.id],
+    );
+    const token = tokens[0];
+    if (!token) {
+      return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+    }
+    if (token.attempts >= 5) {
+      return c.json({ error: "Trop de tentatives. Demandez un nouveau code." }, 429);
+    }
+
+    const codeHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${user.id}:${code}`));
+    const codeHashHex = Array.from(new Uint8Array(codeHash), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
-    const passwordHash = await hashPassword(body.password);
-    const updatedUsers = await sql<{ id: string }[]>(
-      `WITH consumed_token AS (
-         UPDATE password_reset_tokens
-         SET used_at = NOW()
-         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
-         RETURNING user_id
-       )
-       UPDATE users
-       SET password_hash = $2
-       WHERE id = (SELECT user_id FROM consumed_token)
-       RETURNING id`,
-      [tokenHashHex, passwordHash],
-    );
-    const user = updatedUsers[0];
-    if (!user) {
-      return c.json({ error: "Ce lien de réinitialisation est invalide ou expiré." }, 400);
+    if (!secureStringEqual(codeHashHex, token.token_hash)) {
+      await sql(
+        `UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE token_hash = $1`,
+        [token.token_hash],
+      );
+      return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
     }
+
+    const passwordHash = await hashPassword(body.password);
+    await sql(
+      `UPDATE users SET password_hash = $2 WHERE id = $1::uuid`,
+      [user.id, passwordHash],
+    );
     await sql(
       `UPDATE password_reset_tokens SET used_at = NOW()
        WHERE user_id = $1::uuid AND used_at IS NULL`,
