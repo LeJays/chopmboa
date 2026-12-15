@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { NoWorkspace, RoleShell } from "@/components/RoleShell";
 import { DeliveryTrackingMap, type LiveRoute } from "@/components/delivery/DriverMap";
 import { useDriverLocationShare, type LocationShare } from "@/hooks/use-driver-location";
@@ -716,7 +717,11 @@ export function WaiterView({ restaurantId, context, embedded }: { restaurantId: 
    ═══════════════════════════════════════════════════════════════════════ */
 export function DeliveriesPage() {
   const g = useRoleGuard();
-  const restaurantId = g.context?.primaryRestaurantId ?? null;
+  const [selectedRestaurantId, setSelectedRestaurantId] = useState<string | null>(null);
+  const restaurants = g.context?.restaurants ?? [];
+  const restaurantId =
+    (selectedRestaurantId && restaurants.some((r) => r.id === selectedRestaurantId) ? selectedRestaurantId : null)
+    ?? g.context?.primaryRestaurantId ?? null;
   const availability = usePollAction<{ online: boolean }>(api.delivery.myAvailability, restaurantId ? { restaurantId } : null, 15_000, g.context?.role === "delivery" && Boolean(restaurantId));
   const setAvailability = useAction<{ restaurantId: string; online: boolean }, { online: boolean }>(api.delivery.setAvailability);
   const [availabilityOnline, setAvailabilityOnline] = useState(false);
@@ -741,10 +746,11 @@ export function DeliveriesPage() {
   // Le GPS est partagé uniquement pendant les périodes où le livreur se déclare en ligne.
   const locationShare = useDriverLocationShare(restaurantId, Boolean(restaurantId) && availabilityOnline);
   if (g.node) return g.node;
-  return <DeliveriesView restaurantId={restaurantId!} context={g.context!} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} />;
+  const restaurantName = restaurants.find((r) => r.id === restaurantId)?.name ?? g.context?.primaryRestaurantName ?? null;
+  return <DeliveriesView restaurantId={restaurantId!} context={g.context!} restaurants={restaurants} restaurantName={restaurantName} onSelectRestaurant={setSelectedRestaurantId} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} />;
 }
 
-export function DeliveriesView({ restaurantId, context, embedded, locationShare, availabilityOnline = false, availabilitySaving = false, onToggleAvailability }: { restaurantId: string; context: StaffContext; embedded?: boolean; locationShare?: LocationShare; availabilityOnline?: boolean; availabilitySaving?: boolean; onToggleAvailability?: () => void }) {
+export function DeliveriesView({ restaurantId, context, embedded, restaurants = [], restaurantName, onSelectRestaurant, locationShare, availabilityOnline = false, availabilitySaving = false, onToggleAvailability }: { restaurantId: string; context: StaffContext; embedded?: boolean; restaurants?: { id: string; name: string; isOwner: boolean }[]; restaurantName?: string | null; onSelectRestaurant?: (id: string) => void; locationShare?: LocationShare; availabilityOnline?: boolean; availabilitySaving?: boolean; onToggleAvailability?: () => void }) {
   const tracking = Boolean(locationShare);
   const poll         = usePollAction<ActiveOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
   const deliveredPoll = usePollAction<{
@@ -1071,6 +1077,22 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
 
   const content = (
     <div className="space-y-5">
+      {restaurants.length > 1 && onSelectRestaurant && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-card p-3">
+          <span className="text-xs font-semibold text-muted-foreground">Restaurant</span>
+          <Select value={restaurantId} onValueChange={onSelectRestaurant}>
+            <SelectTrigger className="h-8 w-auto min-w-[180px] text-xs">
+              <SelectValue placeholder="Choisir un restaurant" />
+            </SelectTrigger>
+            <SelectContent>
+              {restaurants.map((r) => (
+                <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <span className="text-[11px] text-muted-foreground">Tous les restaurants auxquels vous êtes affilié.</span>
+        </div>
+      )}
       {tracking && (
         <div className={[
           "flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4",
@@ -1096,7 +1118,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
           "border-border bg-muted/40 text-muted-foreground"].join(" ")}>
           <span>{gps === "active" ? "📡" : gps === "idle" ? "⏳" : "❌"}</span>
           <span className="flex-1">
-            {gps === "active" && `Position partagée avec ${context.primaryRestaurantName ?? "le restaurant"} et son manager`}
+            {gps === "active" && `Position partagée avec ${restaurantName ?? context.primaryRestaurantName ?? "le restaurant"} et son manager`}
             {gps === "denied" && (gpsMessage ?? "GPS refusé — activez la localisation pour partager votre position")}
             {gps === "error" && (gpsMessage ?? "L’envoi de la position a échoué. Réessayez.")}
             {gps === "unsupported" && (gpsMessage ?? "Ce navigateur ne donne pas accès au GPS.")}
@@ -1268,7 +1290,7 @@ export function DeliveriesView({ restaurantId, context, embedded, locationShare,
             </p>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
               {gps === "active"
-                ? `Visible par ${context.primaryRestaurantName ?? "le restaurant"} et son manager.`
+                ? `Visible par ${restaurantName ?? context.primaryRestaurantName ?? "le restaurant"} et son manager.`
                 : gpsMessage ?? "En attente du signal GPS…"}
             </p>
           </div>

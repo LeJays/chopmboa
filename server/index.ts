@@ -207,6 +207,97 @@ export function createApp(
     }
   }
 
+  /* ── Message d’invitation / d’affiliation d’un membre ─────────────── */
+
+  const escapeHtml = (value: string) =>
+    value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] as string));
+
+  const staffRoleLabelsServer: Record<string, string> = {
+    manager: "Gérant", kitchen: "Cuisine", cashier: "Caisse", delivery: "Livreur", waiter: "Serveur",
+  };
+
+  // Numéro au format international pour un lien wa.me (Cameroun par défaut).
+  function toWhatsAppPhone(phone: string): string {
+    let digits = phone.replace(/\D/g, "");
+    if (digits.startsWith("00")) digits = digits.slice(2);
+    if (/^0\d{8}$/.test(digits)) digits = `237${digits.slice(1)}`;
+    else if (/^6\d{8}$/.test(digits)) digits = `237${digits}`;
+    return digits;
+  }
+
+  function buildStaffInviteMessage(params: {
+    fullName: string;
+    email: string;
+    restaurantName: string;
+    restaurantPhone: string | null;
+    role: string;
+    isExistingDelivery: boolean;
+    temporaryPassword: string | null;
+    loginUrl: string | null;
+  }): { subject: string; html: string; text: string } {
+    const roleLabel = staffRoleLabelsServer[params.role] ?? params.role;
+    const safe = {
+      name: escapeHtml(params.fullName),
+      email: escapeHtml(params.email),
+      restaurant: escapeHtml(params.restaurantName),
+      phone: params.restaurantPhone ? escapeHtml(params.restaurantPhone) : "",
+      role: escapeHtml(roleLabel),
+      url: params.loginUrl ? escapeHtml(params.loginUrl) : "",
+      tempPassword: params.temporaryPassword ? escapeHtml(params.temporaryPassword) : "",
+    };
+    const title = params.isExistingDelivery
+      ? "Nouveau restaurant dans votre espace livreur"
+      : `Bienvenue dans l’équipe ${params.restaurantName} !`;
+    const intro = params.isExistingDelivery
+      ? `Bonjour ${params.fullName}, vous êtes maintenant livreur affilié au restaurant ${params.restaurantName} sur ChopMboa.`
+      : `Bonjour ${params.fullName}, vous avez été ajouté(e) à l’équipe du restaurant ${params.restaurantName} sur ChopMboa en tant que ${roleLabel.toLowerCase()}.`;
+    const accountHtml = params.isExistingDelivery
+      ? `<p style="margin:0 0 12px;color:#3b3b36;font-size:14px;line-height:1.6;">Votre compte ChopMboa reste le même : connectez-vous avec votre email <strong>${safe.email}</strong> et votre mot de passe habituel. Tous les restaurants auxquels vous êtes affilié apparaissent dans votre espace <strong>Livraisons</strong>.</p>`
+      : params.temporaryPassword
+        ? `<p style="margin:0 0 12px;color:#3b3b36;font-size:14px;line-height:1.6;">Votre compte a été créé. Connectez-vous avec l’email <strong>${safe.email}</strong> et le mot de passe temporaire <strong>${safe.tempPassword}</strong>. Changez-le après votre première connexion.</p>`
+        : `<p style="margin:0 0 12px;color:#3b3b36;font-size:14px;line-height:1.6;">Votre compte a été créé. Connectez-vous avec l’email <strong>${safe.email}</strong> et le mot de passe fourni par le restaurant.</p>`;
+    const subject = params.isExistingDelivery
+      ? `Vous avez un nouveau restaurant sur ChopMboa`
+      : `Bienvenue chez ${params.restaurantName} — votre compte ChopMboa est prêt`;
+    const html = `<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ChopMboa</title></head>
+<body style="margin:0;padding:0;background-color:#f4f3ee;font-family:Arial,Helvetica,sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4f3ee;padding:24px 12px;">
+    <tr><td align="center">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background-color:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #eee6d8;">
+        <tr><td style="background-color:#ff6b00;background-image:linear-gradient(135deg,#ffc20e 0%,#ff6b00 100%);padding:22px 28px;">
+          <div style="font-size:22px;font-weight:bold;color:#17211d;letter-spacing:-0.3px;">ChopMboa</div>
+          <div style="font-size:12px;color:#17211d;margin-top:2px;">${safe.restaurant}</div>
+        </td></tr>
+        <tr><td style="padding:28px;">
+          <h1 style="margin:0 0 14px;font-size:20px;color:#17211d;">${escapeHtml(title)}</h1>
+          <p style="margin:0 0 12px;color:#3b3b36;font-size:14px;line-height:1.6;">${escapeHtml(intro)}</p>
+          <div style="margin:0 0 16px;display:inline-block;background-color:#fff7ed;border:1px solid #fed7aa;border-radius:999px;padding:5px 14px;color:#c2410c;font-size:12px;font-weight:bold;">Rôle : ${safe.role}</div>
+          ${accountHtml}
+          ${safe.url ? `<div style="margin:22px 0;"><a href="${safe.url}" style="display:inline-block;background-color:#ff6b00;color:#ffffff;text-decoration:none;font-weight:bold;font-size:14px;padding:12px 22px;border-radius:10px;">Me connecter à ChopMboa</a></div>` : ""}
+          ${safe.phone ? `<p style="margin:0 0 8px;color:#3b3b36;font-size:13px;line-height:1.6;">Une question ? Contactez le restaurant au <strong>${safe.phone}</strong>.</p>` : ""}
+          <p style="margin:16px 0 0;color:#8a8a80;font-size:12px;line-height:1.5;">Cet email vous a été envoyé par ${safe.restaurant} via ChopMboa.${safe.url ? `<br>Si le bouton ne fonctionne pas, copiez ce lien : <span style="color:#ff6b00;word-break:break-all;">${safe.url}</span>` : ""}</p>
+        </td></tr>
+        <tr><td style="background-color:#17211d;padding:14px 28px;color:#f4f3ee;font-size:11px;text-align:center;">© ChopMboa — gérez votre restaurant, simplement.</td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body></html>`;
+    const textLines = [
+      intro,
+      `Rôle : ${roleLabel}`,
+      params.isExistingDelivery
+        ? `Votre compte ChopMboa reste le même : connectez-vous avec ${params.email} et votre mot de passe habituel.`
+        : params.temporaryPassword
+          ? `Votre compte a été créé. Email : ${params.email}. Mot de passe temporaire : ${params.temporaryPassword}.`
+          : `Votre compte a été créé. Email : ${params.email}. Utilisez le mot de passe fourni par le restaurant.`,
+      params.loginUrl ? `Se connecter : ${params.loginUrl}` : "",
+      params.restaurantPhone ? `Contact restaurant : ${params.restaurantPhone}` : "",
+      "— ChopMboa",
+    ].filter(Boolean);
+    return { subject, html, text: textLines.join("\n") };
+  }
+
   /* ====================================================================
      Web Push — désactivé sur Cloudflare Workers (web-push nécessite Node.js)
      ==================================================================== */
@@ -1310,7 +1401,7 @@ export function createApp(
          INSERT INTO subscriptions (owner_id, plan_id, status, trial_ends_at)
          SELECT activated_user.id, business_plan.id, 'trial', NOW() + INTERVAL '14 days'
          FROM activated_user CROSS JOIN business_plan
-         ON CONFLICT (owner_id) DO NOTHING
+         WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.owner_id = activated_user.id)
          RETURNING owner_id
        )
        SELECT id FROM activated_user`,
@@ -3789,32 +3880,84 @@ export function createApp(
 
     /* ── staff ── */
     if (actionRef === "staff.createAndAssign") {
-      const body = await c.req.json<{ restaurantId?: string; fullName?: string; email?: string; password?: string; phone?: string | null; role?: string; avatarUrl?: string | null }>();
+      const body = await c.req.json<{ restaurantId?: string; fullName?: string; email?: string; password?: string; phone?: string | null; role?: string; avatarUrl?: string | null; confirmAffiliation?: boolean }>();
       if (!body.restaurantId || !body.fullName?.trim() || !body.email?.trim()) return c.json({ error: "Nom, email et restaurant requis" }, 400);
       const cleanEmail = body.email.trim().toLowerCase();
       const cleanName = body.fullName.trim();
       const cleanRole = body.role || "waiter";
       const cleanAvatar = body.avatarUrl?.trim() || null;
       const cleanPhone = body.phone?.trim() || null;
-      const restaurantRows = await sql<{ owner_id: string }[]>(
-        `SELECT owner_id FROM restaurants WHERE id = $1::uuid AND deleted_at IS NULL LIMIT 1`,
+      const rawPassword = body.password?.trim() || "";
+      const restaurantRows = await sql<{ owner_id: string; name: string; phone: string | null }[]>(
+        `SELECT owner_id, name, phone FROM restaurants WHERE id = $1::uuid AND deleted_at IS NULL LIMIT 1`,
         [body.restaurantId],
       );
       if (!restaurantRows.length) return c.json({ error: "Restaurant introuvable." }, 404);
-      const ownerPlan = await getOwnerPlan(restaurantRows[0].owner_id);
+      const restaurant = restaurantRows[0];
+      const ownerPlan = await getOwnerPlan(restaurant.owner_id);
       if (!ownerPlan || !isPlanActive(ownerPlan)) {
         return c.json({ error: "L’abonnement du restaurant est expiré. Le compte est en lecture seule." }, 403);
       }
       let userId: string;
       let accountCreated = false;
-      const existingUser = await sql<{ id: string }[]>(`SELECT id FROM users WHERE email = $1 LIMIT 1`, [cleanEmail]);
-      const existingStaff = existingUser.length
+      let temporaryPassword: string | null = null;
+      const existingUser = (await sql<{ id: string; phone: string | null }[]>(`SELECT id, phone FROM users WHERE email = $1 LIMIT 1`, [cleanEmail]))[0];
+      const existingStaff = existingUser
         ? await sql<{ id: string; role: string; deleted_at: string | null }[]>(
             `SELECT id, role, deleted_at FROM restaurant_staff
              WHERE restaurant_id = $1::uuid AND user_id = $2::uuid LIMIT 1`,
-            [body.restaurantId, existingUser[0].id],
+            [body.restaurantId, existingUser.id],
           )
         : [];
+      // Un email déjà utilisé n’est accepté que pour un livreur existant :
+      // il garde son compte, on ajoute seulement l’affiliation au restaurant.
+      if (existingUser) {
+        if (cleanRole !== "delivery") {
+          return c.json(
+            { error: "Cet email est déjà utilisé par un compte ChopMboa. Choisissez une autre adresse email pour ce membre." },
+            409,
+          );
+        }
+        const deliveryRows = await sql<{ id: string }[]>(
+          `SELECT id FROM restaurant_staff WHERE user_id = $1::uuid AND role = 'delivery'::staff_role AND deleted_at IS NULL LIMIT 1`,
+          [existingUser.id],
+        );
+        const activeRowHere = existingStaff[0]?.deleted_at == null ? existingStaff[0] : null;
+        if (!deliveryRows.length || (activeRowHere && activeRowHere.role !== "delivery")) {
+          return c.json(
+            { error: "Cet email est déjà utilisé par un compte ChopMboa. Choisissez une autre adresse email pour ce membre." },
+            409,
+          );
+        }
+        if (activeRowHere?.role === "delivery") {
+          return c.json({
+            id: activeRowHere.id, role: "delivery", accountCreated: false, alreadyAffiliated: true,
+            emailSent: false, whatsappUrl: null, recipientPhone: null,
+            restaurantPhone: restaurant.phone || null, restaurantName: restaurant.name,
+          });
+        }
+        if (!body.confirmAffiliation) {
+          const existingNameRows = await sql<{ full_name: string }[]>(`SELECT full_name FROM users WHERE id = $1::uuid LIMIT 1`, [existingUser.id]);
+          return c.json({
+            needsAffiliationConfirm: true,
+            existingName: existingNameRows[0]?.full_name || cleanName,
+            existingEmail: cleanEmail,
+            restaurantName: restaurant.name,
+          });
+        }
+      }
+      if (cleanPhone) {
+        const phoneOwner = await sql<{ id: string }[]>(
+          `SELECT id FROM users WHERE phone = $1 AND ($2::uuid IS NULL OR id <> $2::uuid) LIMIT 1`,
+          [cleanPhone, existingUser?.id ?? null],
+        );
+        if (phoneOwner.length) {
+          return c.json(
+            { error: "Ce numéro de téléphone est déjà utilisé par un autre compte ChopMboa. Utilisez un autre numéro." },
+            409,
+          );
+        }
+      }
       const countsTowardQuota = ownerPlan.code !== "discovery" || cleanRole !== "delivery";
       const isAlreadyCounted = Boolean(
         existingStaff[0]
@@ -3837,11 +3980,13 @@ export function createApp(
           );
         }
       }
-      if (existingUser.length > 0) {
-        userId = existingUser[0].id;
+      if (existingUser) {
+        userId = existingUser.id;
         await sql(`UPDATE users SET avatar_url = COALESCE($1, avatar_url), phone = COALESCE($2, phone) WHERE id = $3::uuid`, [cleanAvatar, cleanPhone, userId]);
       } else {
-        const passwordHash = await hashPassword(body.password?.trim() || "ChopMboa2026!");
+        const useDefaultPassword = rawPassword.length < 8;
+        if (useDefaultPassword) temporaryPassword = "ChopMboa2026!";
+        const passwordHash = await hashPassword(useDefaultPassword ? "ChopMboa2026!" : rawPassword);
         const newUser = await sql<{ id: string }[]>(`INSERT INTO users (full_name, email, password_hash, global_role, avatar_url, phone) VALUES ($1, $2, $3, 'customer'::global_role, $4, $5) RETURNING id`, [cleanName, cleanEmail, passwordHash, cleanAvatar, cleanPhone]);
         userId = newUser[0].id;
         accountCreated = true;
@@ -3855,8 +4000,56 @@ export function createApp(
         staffId = inserted[0].id;
       }
       const authPayload = await getAuth();
-      if (authPayload) await sql(`INSERT INTO audit_logs (restaurant_id, user_id, action, target_entity, metadata) VALUES ($1::uuid, $2::uuid, 'ADD_STAFF', 'restaurant_staff', $3)`, [body.restaurantId, authPayload.sub, JSON.stringify({ fullName: cleanName, email: cleanEmail, phone: cleanPhone, role: cleanRole, accountCreated })]);
-      return c.json({ id: staffId, role: cleanRole, accountCreated });
+      if (authPayload) await sql(`INSERT INTO audit_logs (restaurant_id, user_id, action, target_entity, metadata) VALUES ($1::uuid, $2::uuid, 'ADD_STAFF', 'restaurant_staff', $3)`, [body.restaurantId, authPayload.sub, JSON.stringify({ fullName: cleanName, email: cleanEmail, phone: cleanPhone, role: cleanRole, accountCreated, affiliatedExistingDelivery: Boolean(existingUser) })]);
+
+      // Message au membre : email automatique ChopMboa + lien WhatsApp pré-rempli.
+      const isExistingDelivery = Boolean(existingUser);
+      const roleLabel = staffRoleLabelsServer[cleanRole] ?? cleanRole;
+      const recipientPhone = cleanPhone || existingUser?.phone || null;
+      const publicOrigin = resolvePublicOrigin(c.req.url);
+      const loginUrl = "error" in publicOrigin ? null : `${publicOrigin.origin}/auth?mode=signin`;
+      let emailSent = false;
+      if (runtime?.sendEmail || hasBuiltInEmailTransport()) {
+        try {
+          const mail = buildStaffInviteMessage({
+            fullName: cleanName,
+            email: cleanEmail,
+            restaurantName: restaurant.name,
+            restaurantPhone: restaurant.phone || null,
+            role: cleanRole,
+            isExistingDelivery,
+            temporaryPassword,
+            loginUrl,
+          });
+          await deliverEmail({ to: cleanEmail, ...mail });
+          emailSent = true;
+        } catch (error) {
+          console.error("Staff invite email delivery failed:", error);
+        }
+      }
+      let whatsappUrl: string | null = null;
+      let waPhone: string | null = null;
+      if (recipientPhone) {
+        const digits = toWhatsAppPhone(recipientPhone);
+        if (digits.length >= 8) {
+          waPhone = digits;
+          const waLines = [
+            `Bonjour ${cleanName} 👋`,
+            isExistingDelivery
+              ? `Vous êtes maintenant livreur affilié au restaurant ${restaurant.name} sur ChopMboa. Votre compte reste le même : connectez-vous avec votre email ${cleanEmail} et votre mot de passe habituel.`
+              : temporaryPassword
+                ? `Vous avez été ajouté(e) à l’équipe de ${restaurant.name} sur ChopMboa comme ${roleLabel.toLowerCase()}. Votre compte : ${cleanEmail} · mot de passe temporaire : ${temporaryPassword}`
+                : `Vous avez été ajouté(e) à l’équipe de ${restaurant.name} sur ChopMboa comme ${roleLabel.toLowerCase()}. Votre compte : ${cleanEmail} · mot de passe fourni par le restaurant.`,
+            loginUrl ? `Se connecter : ${loginUrl}` : "",
+            restaurant.phone ? `📞 Restaurant ${restaurant.name} : ${restaurant.phone}` : `Restaurant : ${restaurant.name}`,
+          ].filter(Boolean);
+          whatsappUrl = `https://wa.me/${waPhone}?text=${encodeURIComponent(waLines.join("\n"))}`;
+        }
+      }
+      return c.json({
+        id: staffId, role: cleanRole, accountCreated, emailSent, whatsappUrl,
+        recipientPhone: waPhone, restaurantPhone: restaurant.phone || null, restaurantName: restaurant.name,
+      });
     }
     if (actionRef === "staff.changeRole") {
       const body = await c.req.json<{ staffId?: string; role?: string; restaurantId?: string }>();

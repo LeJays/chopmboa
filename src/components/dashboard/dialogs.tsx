@@ -16,7 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Loader2, Image as ImageIcon, Upload, X, Sparkles, Check, Trash2 } from "lucide-react";
+import { Loader2, Image as ImageIcon, Upload, X, Sparkles, Check, Trash2, CheckCircle2, AlertCircle, MessageCircle, Mail } from "lucide-react";
 import { useState, useRef, useEffect } from "react";
 import { fileToDataUrl, DISH_IMAGE_PRESETS } from "@/lib/imageUtils";
 import type { UIMember } from "@/lib/neonMappers";
@@ -1241,7 +1241,22 @@ export interface StaffDraft {
   phone?: string | null;
   role: string;
   avatarUrl?: string | null;
+  confirmAffiliation?: boolean;
 }
+
+export type StaffCreateResult =
+  | { status: "needsAffiliationConfirm"; existingName: string; restaurantName: string }
+  | {
+      status: "created";
+      accountCreated: boolean;
+      alreadyAffiliated?: boolean;
+      emailSent: boolean;
+      whatsappUrl: string | null;
+      recipientPhone: string | null;
+      restaurantPhone: string | null;
+      restaurantName: string | null;
+    }
+  | { status: "error"; message: string };
 
 export function StaffDialog({
   open,
@@ -1250,7 +1265,7 @@ export function StaffDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (data: StaffDraft) => Promise<string | null>;
+  onCreate: (data: StaffDraft) => Promise<StaffCreateResult>;
 }) {
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -1260,11 +1275,32 @@ export function StaffDialog({
   const [avatarUrl, setAvatarUrl] = useState("");
   const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
   const [pending, setPending] = useState(false);
+  const [confirm, setConfirm] = useState<{ existingName: string; restaurantName: string } | null>(null);
+  const [result, setResult] = useState<Extract<StaffCreateResult, { status: "created" }> | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const passwordOk = role === "delivery" ? password.length === 0 || password.length >= 8 : password.length >= 8;
   const canSubmit =
-    fullName.trim().length >= 2 && emailOk && password.length >= 8 && !pending;
+    fullName.trim().length >= 2 && emailOk && passwordOk && !pending;
+
+  const reset = () => {
+    setFullName("");
+    setEmail("");
+    setPhone("");
+    setPassword("");
+    setRole("waiter");
+    setAvatarUrl("");
+    setConfirm(null);
+    setResult(null);
+    setSubmitError(null);
+  };
+
+  const closeDialog = (next: boolean) => {
+    if (!next) reset();
+    onOpenChange(next);
+  };
 
   const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1281,38 +1317,138 @@ export function StaffDialog({
     }
   };
 
-  const submit = async () => {
-    if (!canSubmit) return;
+  const submit = async (confirmAffiliation = false) => {
+    if (confirmAffiliation ? pending : !canSubmit) return;
     setPending(true);
+    setSubmitError(null);
     try {
-      await onCreate({
+      const res = await onCreate({
         fullName,
         email,
         phone: phone.trim() || null,
         password,
         role,
         avatarUrl: avatarUrl.trim() || null,
+        confirmAffiliation,
       });
-      setFullName("");
-      setEmail("");
-      setPhone("");
-      setPassword("");
-      setRole("waiter");
-      setAvatarUrl("");
+      if (res.status === "needsAffiliationConfirm") {
+        setConfirm({ existingName: res.existingName, restaurantName: res.restaurantName });
+      } else if (res.status === "error") {
+        setSubmitError(res.message);
+      } else {
+        setConfirm(null);
+        setResult(res);
+      }
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "Échec.");
     } finally {
       setPending(false);
     }
   };
 
+  if (result) {
+    const waHref = result.whatsappUrl;
+    return (
+      <Dialog open={open} onOpenChange={closeDialog}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Membre ajouté</DialogTitle>
+            <DialogDescription>
+              {fullName.trim() || "Le membre"} {result.accountCreated ? "a maintenant un compte ChopMboa." : result.alreadyAffiliated ? "est déjà affilié à ce restaurant." : "est maintenant affilié à ce restaurant."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-sm dark:border-emerald-900 dark:bg-emerald-950/20">
+              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-600" />
+              <div className="space-y-1">
+                <p className="flex items-center gap-1.5 font-medium">
+                  <Mail className="size-3.5" /> Email à {email.trim()}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {result.emailSent
+                    ? "L’email ChopMboa a été envoyé."
+                    : "L’email n’a pas pu être envoyé (service email indisponible ou déjà affilié)."}
+                </p>
+              </div>
+            </div>
+            <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+              <p>
+                Restaurant : <strong className="text-foreground">{result.restaurantName || "—"}</strong>
+              </p>
+              <p>
+                {result.restaurantPhone
+                  ? <>Numéro du restaurant : <strong className="text-foreground">{result.restaurantPhone}</strong></>
+                  : "Numéro du restaurant non renseigné (ajoutez-le dans les réglages pour qu’il apparaisse dans le message)."}
+              </p>
+            </div>
+            {waHref ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-sm dark:border-amber-900 dark:bg-amber-950/20">
+                <p className="flex items-center gap-1.5 font-medium">
+                  <MessageCircle className="size-3.5" /> Message WhatsApp prêt
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Destinataire : {result.recipientPhone}. Le message mentionne le restaurant {result.restaurantName || "—"}
+                  {result.restaurantPhone ? ` et son numéro ${result.restaurantPhone}` : ""}.
+                </p>
+                <Button asChild className="mt-3 w-full bg-[#25D366] text-white hover:bg-[#1ebe5b]">
+                  <a href={waHref} target="_blank" rel="noopener noreferrer">
+                    <MessageCircle className="size-4" /> Ouvrir WhatsApp
+                  </a>
+                </Button>
+              </div>
+            ) : (
+              <p className="flex items-start gap-2 rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                Aucun numéro de téléphone pour ce membre : le lien WhatsApp n’est pas disponible.
+              </p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button onClick={() => closeDialog(false)}>Fermer</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
+  if (confirm) {
+    return (
+      <Dialog open={open} onOpenChange={closeDialog}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Livreur déjà inscrit</DialogTitle>
+            <DialogDescription>
+              Un compte livreur ChopMboa existe déjà pour l’email {email.trim()} ({confirm.existingName}).
+              Voulez-vous l’affilier au restaurant {confirm.restaurantName} ?
+            </DialogDescription>
+          </DialogHeader>
+          <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs text-muted-foreground dark:border-amber-900 dark:bg-amber-950/20">
+            Le livreur garde son compte et son mot de passe habituel. Il reçoit un email et un message WhatsApp,
+            et ce restaurant apparaît dans son espace Livraisons.
+          </div>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" disabled={pending} onClick={() => setConfirm(null)}>
+              Non
+            </Button>
+            <Button disabled={pending} onClick={() => void submit(true)}>
+              {pending && <Loader2 className="mr-2 size-4 animate-spin" />}
+              Oui, affilier
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={closeDialog}>
       <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Ajouter un membre à l'équipe</DialogTitle>
           <DialogDescription>
-            Le compte est créé avec email + mot de passe : la personne se
-            connecte ensuite sur /auth. Si l'email existe déjà, seule
-            l'attribution du rôle est effectuée.
+            Le membre reçoit un email ChopMboa et un message WhatsApp.
+            Pour un livreur déjà inscrit, son compte existant est réutilisé après confirmation ;
+            pour les autres rôles, un email déjà utilisé est refusé.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
@@ -1382,14 +1518,17 @@ export function StaffDialog({
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="s-password">Mot de passe *</Label>
+            <Label htmlFor="s-password">{role === "delivery" ? "Mot de passe (nouveau compte seulement)" : "Mot de passe *"}</Label>
             <Input
               id="s-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="8 caractères minimum"
+              placeholder={role === "delivery" ? "Laisser vide si le livreur a déjà un compte" : "8 caractères minimum"}
             />
+            {role === "delivery" && (
+              <p className="text-xs text-muted-foreground">Un livreur existant garde son mot de passe. Sans mot de passe pour un nouveau compte, un mot de passe temporaire est créé.</p>
+            )}
           </div>
           <div className="space-y-2">
             <Label htmlFor="s-role">Rôle *</Label>
@@ -1407,11 +1546,16 @@ export function StaffDialog({
             </Select>
           </div>
         </div>
+        {submitError && (
+          <p className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" /> {submitError}
+          </p>
+        )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" onClick={() => closeDialog(false)}>
             Annuler
           </Button>
-          <Button onClick={submit} disabled={!canSubmit}>
+          <Button onClick={() => void submit(false)} disabled={!canSubmit}>
             {pending && <Loader2 className="mr-2 size-4 animate-spin" />}
             Ajouter
           </Button>

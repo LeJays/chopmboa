@@ -267,7 +267,7 @@ export default function Dashboard() {
   const createSupportTicket = useAction<{subject:string;message:string},{ok:true}>(api.support.create);
   const createCategoryAction= useAction(api.menu.createCategory);
   const createOrderAction   = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; paymentMethod: "cash" | "mobile_money"; notes?: string; requestId?: string; items: { menuItemId: string; quantity: number }[] }, { orderNumber: string; totalFcfa: number }>(api.orders.create);
-  const createStaff         = useAction<{ restaurantId: string; fullName: string; email: string | null; phone: string | null; password: string | null; role: StaffRoleValue; avatarUrl: string | null }, { id: string; role: StaffRoleValue; accountCreated: boolean }>(api.staff.createAndAssign);
+  const createStaff         = useAction<{ restaurantId: string; fullName: string; email: string | null; phone: string | null; password: string | null; role: StaffRoleValue; avatarUrl: string | null; confirmAffiliation?: boolean }, { id: string; role: StaffRoleValue; accountCreated: boolean; alreadyAffiliated?: boolean; needsAffiliationConfirm?: boolean; existingName?: string; restaurantName?: string; emailSent?: boolean; whatsappUrl?: string | null; recipientPhone?: string | null; restaurantPhone?: string | null }>(api.staff.createAndAssign);
   const updateStaff         = useAction(api.staff.update);
   const changeStaffRole     = useAction(api.staff.changeRole);
   const removeStaff         = useAction(api.staff.remove);
@@ -2189,11 +2189,27 @@ export default function Dashboard() {
       <StaffDialog open={newStaffOpen} onOpenChange={setNewStaffOpen}
         onCreate={async (data: StaffDraft) => {
           try {
-            const res = await createStaff({ restaurantId: activeId!, fullName: data.fullName, email: data.email, phone: data.phone ?? null, password: data.password, role: data.role as StaffRoleValue, avatarUrl: data.avatarUrl ?? null });
-            toast.success(res.accountCreated ? `${data.fullName} ajouté — compte créé.` : `${data.fullName} assigné.`);
-            setNewStaffOpen(false); membersPoll.refresh(); auditPoll.refresh();
-            return null;
-          } catch (err) { const msg = err instanceof Error ? err.message : "Échec."; toast.error(msg); return msg; }
+            const res = await createStaff({ restaurantId: activeId!, fullName: data.fullName, email: data.email, phone: data.phone ?? null, password: data.password, role: data.role as StaffRoleValue, avatarUrl: data.avatarUrl ?? null, confirmAffiliation: data.confirmAffiliation ?? false });
+            if (res.needsAffiliationConfirm) {
+              return { status: "needsAffiliationConfirm" as const, existingName: res.existingName ?? data.fullName, restaurantName: res.restaurantName ?? "" };
+            }
+            toast.success(
+              res.alreadyAffiliated
+                ? `${data.fullName} est déjà affilié à ce restaurant.`
+                : res.accountCreated ? `${data.fullName} ajouté — compte créé.` : `${data.fullName} affilié au restaurant.`,
+            );
+            membersPoll.refresh(); auditPoll.refresh();
+            return {
+              status: "created" as const,
+              accountCreated: res.accountCreated,
+              alreadyAffiliated: res.alreadyAffiliated,
+              emailSent: Boolean(res.emailSent),
+              whatsappUrl: res.whatsappUrl ?? null,
+              recipientPhone: res.recipientPhone ?? null,
+              restaurantPhone: res.restaurantPhone ?? null,
+              restaurantName: res.restaurantName ?? null,
+            };
+          } catch (err) { const msg = err instanceof Error ? err.message : "Échec."; toast.error(msg); return { status: "error" as const, message: msg }; }
         }}
       />
       <EditStaffDialog open={!!editingStaff} onOpenChange={(o) => { if (!o) setEditingStaff(null); }} member={editingStaff}
