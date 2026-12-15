@@ -4131,10 +4131,28 @@ export function createApp(
     }
     if (actionRef === "staff.remove") {
       const body = await c.req.json<{ staffId?: string; restaurantId?: string }>();
+      const authPayload = await getAuth();
+      if (!authPayload) return c.json({ error: "Non autorisé" }, 401);
       if (body.staffId && !body.staffId.startsWith("owner-")) {
-        await sql(`UPDATE restaurant_staff SET deleted_at = NOW() WHERE id = $1::uuid`, [body.staffId]);
-        const authPayload = await getAuth();
-        if (authPayload && body.restaurantId) await sql(`INSERT INTO audit_logs (restaurant_id, user_id, action, target_entity, metadata) VALUES ($1::uuid, $2::uuid, 'REMOVE_STAFF', 'restaurant_staff', $3)`, [body.restaurantId, authPayload.sub, JSON.stringify({ staffId: body.staffId })]);
+        const rows = await sql<{ id: string; user_id: string; restaurant_id: string }[]>(
+          `SELECT id, user_id, restaurant_id FROM restaurant_staff WHERE id = $1::uuid LIMIT 1`,
+          [body.staffId],
+        );
+        if (rows.length === 0) return c.json({ error: "Membre introuvable" }, 404);
+        const staff = rows[0];
+        const access = await sql<{ owner_id: string; is_member: boolean }[]>(
+          `SELECT r.owner_id, EXISTS (SELECT 1 FROM restaurant_staff rs WHERE rs.restaurant_id = r.id AND rs.user_id = $1::uuid AND rs.deleted_at IS NULL) AS is_member
+           FROM restaurants r WHERE r.id = $2::uuid AND r.deleted_at IS NULL LIMIT 1`,
+          [authPayload.sub, staff.restaurant_id],
+        );
+        const requester = access[0];
+        if (!requester || (requester.owner_id !== authPayload.sub && !requester.is_member)) {
+          return c.json({ error: "Non autorisé" }, 403);
+        }
+        await sql(`DELETE FROM restaurant_staff_permissions WHERE restaurant_id = $1::uuid AND user_id = $2::uuid`, [staff.restaurant_id, staff.user_id]);
+        await sql(`DELETE FROM restaurant_staff WHERE id = $1::uuid`, [body.staffId]);
+        const rid = body.restaurantId || staff.restaurant_id;
+        await sql(`INSERT INTO audit_logs (restaurant_id, user_id, action, target_entity, metadata) VALUES ($1::uuid, $2::uuid, 'REMOVE_STAFF', 'restaurant_staff', $3)`, [rid, authPayload.sub, JSON.stringify({ staffId: body.staffId, userId: staff.user_id })]);
       }
       return c.json({ ok: true });
     }
