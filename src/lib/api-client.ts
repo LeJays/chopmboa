@@ -6,6 +6,25 @@ export interface SessionUser {
   isSuperAdmin?: boolean;
 }
 
+export interface MarketplaceMenuItem {
+  id: string;
+  name: string;
+  description: string | null;
+  priceFcfa: number;
+  imageUrl: string | null;
+}
+
+export interface MarketplaceRestaurant {
+  id: string;
+  name: string;
+  description: string | null;
+  address: string | null;
+  logoUrl: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  menuItems: MarketplaceMenuItem[];
+}
+
 async function request<T>(path: string, init?: RequestInit, retrySafe = false): Promise<T> {
   const attempts = retrySafe ? 3 : 1;
   for (let attempt = 1; ; attempt++) {
@@ -41,6 +60,7 @@ async function request<T>(path: string, init?: RequestInit, retrySafe = false): 
 }
 
 export const apiClient = {
+  marketplace: () => request<MarketplaceRestaurant[]>("/api/marketplace", undefined, true),
   me: async () => {
     try {
       const result = await request<{ user: SessionUser | null }>("/api/auth/me", undefined, true);

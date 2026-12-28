@@ -1259,6 +1259,92 @@ export function createApp(
     }
   });
 
+  app.get("/api/marketplace", async (c) => {
+    type MarketplaceRow = {
+      restaurantId: string;
+      restaurantName: string;
+      restaurantDescription: string | null;
+      restaurantAddress: string | null;
+      restaurantLogoUrl: string | null;
+      latitude: number | string | null;
+      longitude: number | string | null;
+      menuItemId: string | null;
+      menuItemName: string | null;
+      menuItemDescription: string | null;
+      menuItemPriceFcfa: number | string | null;
+      menuItemImageUrl: string | null;
+    };
+    const rows = await sql<MarketplaceRow[]>(
+      `SELECT r.id AS "restaurantId", r.name AS "restaurantName",
+              r.description AS "restaurantDescription", r.address AS "restaurantAddress",
+              CASE WHEN length(r.logo_url) <= 4000 THEN r.logo_url ELSE NULL END AS "restaurantLogoUrl",
+              r.latitude, r.longitude,
+              m.id AS "menuItemId", m.name AS "menuItemName",
+              m.description AS "menuItemDescription", m.price_fcfa AS "menuItemPriceFcfa",
+              CASE WHEN length(m.image_url) <= 4000 THEN m.image_url ELSE NULL END AS "menuItemImageUrl"
+       FROM restaurants r
+       LEFT JOIN menu_items m
+         ON m.restaurant_id = r.id AND m.deleted_at IS NULL AND m.is_available = true
+       WHERE r.deleted_at IS NULL AND r.is_active = true
+       ORDER BY r.name ASC, m.name ASC`,
+    );
+    const restaurants = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        description: string | null;
+        address: string | null;
+        logoUrl: string | null;
+        latitude: number | null;
+        longitude: number | null;
+        menuItems: {
+          id: string;
+          name: string;
+          description: string | null;
+          priceFcfa: number;
+          imageUrl: string | null;
+        }[];
+      }
+    >();
+
+    for (const row of rows) {
+      let restaurant = restaurants.get(row.restaurantId);
+      if (!restaurant) {
+        const latitude = row.latitude == null ? null : Number(row.latitude);
+        const longitude = row.longitude == null ? null : Number(row.longitude);
+        restaurant = {
+          id: row.restaurantId,
+          name: row.restaurantName,
+          description: row.restaurantDescription,
+          address: row.restaurantAddress,
+          logoUrl: row.restaurantLogoUrl,
+          latitude:
+            latitude != null && Number.isFinite(latitude) && Math.abs(latitude) <= 90
+              ? latitude
+              : null,
+          longitude:
+            longitude != null && Number.isFinite(longitude) && Math.abs(longitude) <= 180
+              ? longitude
+              : null,
+          menuItems: [],
+        };
+        restaurants.set(row.restaurantId, restaurant);
+      }
+      if (row.menuItemId && row.menuItemName) {
+        restaurant.menuItems.push({
+          id: row.menuItemId,
+          name: row.menuItemName,
+          description: row.menuItemDescription,
+          priceFcfa: Number(row.menuItemPriceFcfa ?? 0),
+          imageUrl: row.menuItemImageUrl,
+        });
+      }
+    }
+
+    return c.json([...restaurants.values()]);
+  });
+
   /* ── Auth ──────────────────────────────────────────────────────────── */
 
   app.post("/api/auth/signup", async (c) => {

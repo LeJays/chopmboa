@@ -1,315 +1,733 @@
-import { motion } from "framer-motion";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
-  BellRing,
   Bike,
-  Check,
-  QrCode,
-  Smartphone,
-  TrendingUp,
-  UtensilsCrossed,
-  Wallet,
+  ChefHat,
+  Clock3,
+  LocateFixed,
+  MapPin,
+  Search,
+  Store,
+  Utensils,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { PLANS, formatFcfa } from "@/lib/chopmboa";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import {
+  apiClient,
+  type MarketplaceMenuItem,
+  type MarketplaceRestaurant,
+} from "@/lib/api-client";
+import { formatFcfa } from "@/lib/chopmboa";
 import logo from "@/assets/logo.svg";
+import { MarketplaceMap } from "@/components/MarketplaceMap";
 
-const fade = {
-  initial: { opacity: 0, y: 16 },
-  whileInView: { opacity: 1, y: 0 },
-  viewport: { once: true, margin: "-60px" },
-  transition: { duration: 0.4 },
-};
+interface Coordinates {
+  latitude: number;
+  longitude: number;
+}
 
-const MODULES = [
-  { icon: UtensilsCrossed, label: "Caisse POS",       desc: "Prise de commande tactile, ticket 80 mm." },
-  { icon: BellRing,        label: "Kitchen Display",   desc: "File de préparation temps réel, alertes dépassement." },
-  { icon: QrCode,          label: "Menu QR Code",      desc: "Le client scanne, commande et suit depuis son téléphone." },
-  { icon: Bike,            label: "Livraison",         desc: "GPS livreur en direct, validation à la remise." },
-  { icon: Wallet,          label: "Mobile Money",      desc: "MTN MoMo et Orange Money intégrés nativement." },
-  { icon: TrendingUp,      label: "Analytics",         desc: "CA du jour, ticket moyen, top plats — 7 jours." },
-];
+interface DishSuggestion {
+  item: MarketplaceMenuItem;
+  restaurant: MarketplaceRestaurant;
+  distance: number | null;
+}
+
+const NEARBY_RADIUS_KM = 25;
+
+function normalize(value: string) {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase("fr");
+}
+
+function distanceInKm(from: Coordinates, to: Coordinates) {
+  const radians = (degrees: number) => (degrees * Math.PI) / 180;
+  const latitudeDelta = radians(to.latitude - from.latitude);
+  const longitudeDelta = radians(to.longitude - from.longitude);
+  const a =
+    Math.sin(latitudeDelta / 2) ** 2 +
+    Math.cos(radians(from.latitude)) *
+      Math.cos(radians(to.latitude)) *
+      Math.sin(longitudeDelta / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function restaurantDistance(
+  restaurant: MarketplaceRestaurant,
+  location: Coordinates | null,
+) {
+  if (
+    !location ||
+    restaurant.latitude == null ||
+    restaurant.longitude == null
+  ) {
+    return null;
+  }
+  return distanceInKm(location, {
+    latitude: restaurant.latitude,
+    longitude: restaurant.longitude,
+  });
+}
+
+function RestaurantLogo({
+  restaurant,
+  className = "size-14",
+}: {
+  restaurant: MarketplaceRestaurant;
+  className?: string;
+}) {
+  return restaurant.logoUrl ? (
+    <img
+      src={restaurant.logoUrl}
+      alt=""
+      className={`${className} rounded-xl object-cover`}
+    />
+  ) : (
+    <div
+      className={`${className} flex shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary`}
+    >
+      <Store className="size-6" />
+    </div>
+  );
+}
 
 export default function Landing() {
-  return (
-    <div className="min-h-screen bg-background text-foreground">
+  const [restaurants, setRestaurants] = useState<MarketplaceRestaurant[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [location, setLocation] = useState<Coordinates | null>(null);
+  const [locationLoading, setLocationLoading] = useState(false);
+  const [locationMessage, setLocationMessage] = useState<string | null>(null);
+  const [city, setCity] = useState("");
+  const [query, setQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [showAllRestaurants, setShowAllRestaurants] = useState(false);
+  const [selectedRestaurantId, setSelectedRestaurantId] = useState<
+    string | null
+  >(null);
+  const [menuRestaurant, setMenuRestaurant] =
+    useState<MarketplaceRestaurant | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
-      {/* ── Nav ───────────────────────────────────────────────────────── */}
-      <header className="sticky top-0 z-40 border-b border-border/50 bg-background/90 backdrop-blur-sm">
-        <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
-          <a href="/" className="flex items-center gap-2">
-            <img src={logo} alt="ChopMboa" className="size-7 rounded-lg" />
-            <span className="text-sm font-bold tracking-tight">ChopMboa</span>
+  const loadMarketplace = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      setRestaurants(await apiClient.marketplace());
+    } catch (error) {
+      setLoadError(
+        error instanceof Error
+          ? error.message
+          : "Impossible de charger les restaurants.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const locateUser = useCallback(() => {
+    if (!navigator.geolocation) {
+      setLocationMessage(
+        "La géolocalisation n’est pas disponible sur cet appareil. Saisissez votre ville pour trouver les restaurants proches.",
+      );
+      return;
+    }
+
+    setLocationLoading(true);
+    setLocationMessage(null);
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        setLocation({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+        });
+        setCity("");
+        setShowAllRestaurants(false);
+        setLocationLoading(false);
+        setLocationMessage(null);
+      },
+      (error) => {
+        setLocationLoading(false);
+        setLocationMessage(
+          error.code === error.PERMISSION_DENIED
+            ? "Position non autorisée. Saisissez votre ville ou autorisez la localisation pour voir les restaurants proches."
+            : "Position indisponible pour le moment. Saisissez votre ville ou réessayez.",
+        );
+      },
+      { enableHighAccuracy: false, maximumAge: 300_000, timeout: 10_000 },
+    );
+  }, []);
+
+  useEffect(() => {
+    void loadMarketplace();
+    locateUser();
+  }, [loadMarketplace, locateUser]);
+
+  const nearbyRestaurants = useMemo(() => {
+    const cityQuery = normalize(city.trim());
+    const filtered = restaurants
+      .map((restaurant) => ({
+        restaurant,
+        distance: restaurantDistance(restaurant, location),
+      }))
+      .filter(({ restaurant, distance }) => {
+        if (cityQuery) {
+          return normalize(restaurant.address ?? "").includes(cityQuery);
+        }
+        if (location && !showAllRestaurants) {
+          return distance != null && distance <= NEARBY_RADIUS_KM;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.distance != null && b.distance != null) {
+          return a.distance - b.distance;
+        }
+        if (a.distance != null) return -1;
+        if (b.distance != null) return 1;
+        return a.restaurant.name.localeCompare(b.restaurant.name, "fr");
+      });
+
+    const search = normalize(query.trim());
+    return filtered.filter(({ restaurant }) => {
+      if (!search) return true;
+      return (
+        normalize(restaurant.name).includes(search) ||
+        normalize(restaurant.address ?? "").includes(search) ||
+        restaurant.menuItems.some(
+          (item) =>
+            normalize(item.name).includes(search) ||
+            normalize(item.description ?? "").includes(search),
+        )
+      );
+    });
+  }, [restaurants, location, city, query, showAllRestaurants]);
+
+  const suggestions = useMemo<DishSuggestion[]>(() => {
+    const search = normalize(query.trim());
+    return nearbyRestaurants
+      .flatMap(({ restaurant, distance }) =>
+        restaurant.menuItems
+          .filter(
+            (item) =>
+              !search ||
+              normalize(item.name).includes(search) ||
+              normalize(item.description ?? "").includes(search),
+          )
+          .map((item) => ({ item, restaurant, distance })),
+      )
+      .slice(0, 7);
+  }, [nearbyRestaurants, query]);
+
+  const selectSuggestion = (suggestion: DishSuggestion) => {
+    setQuery(suggestion.item.name);
+    setSelectedRestaurantId(suggestion.restaurant.id);
+    setSearchFocused(false);
+    searchRef.current?.blur();
+  };
+
+  const resetSearch = () => {
+    setQuery("");
+    setSelectedRestaurantId(null);
+    searchRef.current?.focus();
+  };
+
+  const activeRestaurant = menuRestaurant;
+
+  return (
+    <div className="min-h-screen bg-[#faf9f6] text-foreground">
+      <header className="sticky top-0 z-40 border-b border-border/60 bg-background/95 backdrop-blur">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
+          <a href="/" aria-label="ChopMboa, accueil" className="flex items-center gap-2.5">
+            <img src={logo} alt="" className="size-9 rounded-xl" />
+            <span className="text-lg font-bold tracking-tight">ChopMboa</span>
           </a>
-          <nav className="hidden items-center gap-5 text-sm text-muted-foreground md:flex">
-            <a href="#modules" className="hover:text-foreground transition-colors">Modules</a>
-            <a href="#tarifs"  className="hover:text-foreground transition-colors">Tarifs</a>
-          </nav>
           <div className="flex items-center gap-2">
-            <Button asChild variant="ghost" size="sm">
-              <a href="/auth?mode=signin&returnTo=%2Fdashboard">Connexion</a>
+            <span className="hidden text-sm text-muted-foreground sm:inline">
+              Vous êtes restaurateur ?
+            </span>
+            <Button asChild variant="outline" size="sm">
+              <a href="/restaurateurs">Découvrir la solution</a>
             </Button>
             <Button asChild size="sm">
-              <a href="/auth?mode=signup&returnTo=%2Fdashboard">
-                Essai gratuit <ArrowRight className="ml-1 size-3.5" />
+              <a href="/auth?mode=signin&returnTo=%2Fdashboard">
+                Connexion <ArrowRight className="size-4" />
               </a>
             </Button>
           </div>
         </div>
       </header>
 
-      {/* ── Hero ──────────────────────────────────────────────────────── */}
-      <section className="cm-grid-bg relative">
-        <div className="mx-auto max-w-5xl px-4 pb-24 pt-20 text-center">
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5 }}
-          >
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground">
-              <UtensilsCrossed className="size-3 text-primary" />
-              Système d'exploitation des restaurants camerounais
-            </span>
-
-            <h1 className="mx-auto mt-6 max-w-2xl text-5xl font-bold leading-[1.1] tracking-tight sm:text-6xl">
-              Gérez. Vendez.{" "}
-              <span className="cm-gradient-text">Livrez.</span>
+      <main className="mx-auto max-w-7xl px-4 pb-16 pt-8 sm:px-6 sm:pt-12">
+        <section className="relative overflow-visible rounded-3xl bg-[#17231b] px-5 py-8 text-white shadow-xl shadow-black/10 sm:px-10 sm:py-11">
+          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
+            <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
+            <div className="absolute -bottom-40 left-1/3 size-72 rounded-full bg-orange-500/10 blur-3xl" />
+          </div>
+          <div className="relative z-10 max-w-3xl">
+            <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white/85">
+              <Utensils className="size-3.5 text-primary" />
+              Les bonnes tables autour de vous
+            </div>
+            <h1 className="max-w-2xl text-3xl font-bold leading-tight tracking-tight sm:text-5xl">
+              Qu’est-ce qui vous ferait plaisir aujourd’hui ?
             </h1>
-
-            <p className="mx-auto mt-5 max-w-xl text-base text-muted-foreground">
-              Caisse, cuisine, tables, QR codes et livraison dans un seul outil —
-              conçu pour le Cameroun, avec MTN MoMo et Orange Money.
+            <p className="mt-3 max-w-xl text-sm leading-relaxed text-white/70 sm:text-base">
+              Trouvez un plat et découvrez les restaurants qui le préparent près
+              de vous. Explorez librement, sans créer de compte.
             </p>
 
-            <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-              <Button asChild size="lg" className="h-11 px-6">
-                <a href="/auth?returnTo=%2Fdashboard">
-                  Démarrer gratuitement <ArrowRight className="ml-2 size-4" />
-                </a>
-              </Button>
-              <Button asChild size="lg" variant="outline" className="h-11 px-6">
-                <a href="#tarifs">Voir les tarifs</a>
-              </Button>
-            </div>
-            <p className="mt-3 text-xs text-muted-foreground">
-              14 jours BUSINESS offerts · Sans carte bancaire
-            </p>
-          </motion.div>
-
-          {/* Mini dashboard preview */}
-          <motion.div
-            initial={{ opacity: 0, y: 24 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5, delay: 0.15 }}
-            className="mx-auto mt-14 max-w-3xl"
-          >
-            <div className="overflow-hidden rounded-xl border border-border bg-card shadow-lg shadow-black/5">
-              {/* Fausse barre de titre */}
-              <div className="flex items-center justify-between border-b border-border bg-muted/40 px-4 py-2">
-                <div className="flex gap-1.5">
-                  <span className="size-2.5 rounded-full bg-border" />
-                  <span className="size-2.5 rounded-full bg-border" />
-                  <span className="size-2.5 rounded-full bg-primary/40" />
-                </div>
-                <span className="text-[11px] text-muted-foreground">ChopMboa — Tableau de bord</span>
-                <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">EN DIRECT</span>
-              </div>
-              <div className="grid divide-x divide-border sm:grid-cols-3">
-                {[
-                  { label: "CA aujourd'hui",   value: "184 500", unit: "FCFA" },
-                  { label: "Commandes actives", value: "3",       unit: "en cours" },
-                  { label: "Livreurs en route", value: "2",       unit: "Bonapriso · Akwa" },
-                ].map((s) => (
-                  <div key={s.label} className="px-5 py-4">
-                    <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{s.label}</p>
-                    <p className="mt-1.5 text-2xl font-bold text-foreground">{s.value}</p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">{s.unit}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </motion.div>
-        </div>
-      </section>
-
-      {/* ── Modules ───────────────────────────────────────────────────── */}
-      <section id="modules" className="border-t border-border/50">
-        <div className="mx-auto max-w-5xl px-4 py-20">
-          <motion.div {...fade} className="mb-12 text-center">
-            <h2 className="text-3xl font-bold tracking-tight">Six modules, un seul outil</h2>
-            <p className="mt-2 text-sm text-muted-foreground">
-              Une commande passe — la cuisine est alertée, le stock descend, le dashboard grimpe.
-            </p>
-          </motion.div>
-
-          <div className="grid gap-px border border-border bg-border sm:grid-cols-2 lg:grid-cols-3 rounded-xl overflow-hidden">
-            {MODULES.map((m, i) => (
-              <motion.div
-                key={m.label}
-                initial={{ opacity: 0 }}
-                whileInView={{ opacity: 1 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.3, delay: i * 0.05 }}
-                className="flex gap-3 bg-card p-5 hover:bg-muted/30 transition-colors"
-              >
-                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/8 text-primary">
-                  <m.icon className="size-4" />
-                </div>
-                <div>
-                  <p className="text-sm font-semibold">{m.label}</p>
-                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{m.desc}</p>
-                </div>
-              </motion.div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* ── Comment ça marche ─────────────────────────────────────────── */}
-      <section className="border-t border-border/50 bg-muted/30">
-        <div className="mx-auto max-w-5xl px-4 py-20">
-          <motion.div {...fade} className="mb-12 text-center">
-            <h2 className="text-3xl font-bold tracking-tight">Une commande, zéro friction</h2>
-          </motion.div>
-          <div className="grid gap-8 sm:grid-cols-3">
-            {[
-              { n: "01", icon: QrCode,      title: "Le client scanne",   desc: "Un QR code par table, généré automatiquement." },
-              { n: "02", icon: Smartphone,  title: "Il commande",        desc: "Menu interactif direct depuis son téléphone." },
-              { n: "03", icon: BellRing,    title: "La cuisine s'anime", desc: "Le KDS affiche instantanément. Vous suivez tout." },
-            ].map((s, i) => (
-              <motion.div
-                key={s.n}
-                {...fade}
-                transition={{ duration: 0.4, delay: i * 0.08 }}
-                className="flex flex-col gap-3"
-              >
-                <span className="text-xs font-mono font-bold text-primary">{s.n}</span>
-                <s.icon className="size-5 text-foreground" />
-                <div>
-                  <p className="font-semibold">{s.title}</p>
-                  <p className="mt-1 text-sm text-muted-foreground">{s.desc}</p>
-                </div>
-              </motion.div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* ── Tarifs ────────────────────────────────────────────────────── */}
-      <section id="tarifs" className="border-t border-border/50">
-        <div className="mx-auto max-w-5xl px-4 py-20">
-          <motion.div {...fade} className="mb-12 text-center">
-            <h2 className="text-3xl font-bold tracking-tight">Tarifs en FCFA, sans surprise</h2>
-            <p className="mt-2 text-sm text-muted-foreground">
-              Un essai complet de 14 jours, puis choisissez l’abonnement adapté à votre activité.
-            </p>
-          </motion.div>
-
-          <div className="grid gap-4 lg:grid-cols-3">
-            {PLANS.map((plan, i) => (
-              <motion.div
-                key={plan.code}
-                initial={{ opacity: 0, y: 16 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.35, delay: i * 0.07 }}
-                className={plan.highlight ? "lg:-mt-3" : ""}
-              >
-                <div
-                  className={[
-                    "relative flex h-full flex-col rounded-xl border p-6",
-                    plan.highlight
-                      ? "border-primary/40 bg-card shadow-md shadow-black/5 ring-1 ring-primary/20"
-                      : "border-border bg-card",
-                  ].join(" ")}
-                >
-                  {plan.highlight && (
-                    <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-primary px-3 py-0.5 text-[10px] font-bold uppercase tracking-wide text-primary-foreground">
-                      Populaire
-                    </span>
-                  )}
-
-                  <div>
-                    <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
-                      {plan.name}
-                    </p>
-                    <div className="mt-3 flex items-baseline gap-1">
-                      <span className="text-3xl font-bold">
-                        {plan.startingPrice ? "À partir de " : ""}
-                        {plan.priceFcfa.toLocaleString("fr-FR")}
-                      </span>
-                      <span className="text-sm text-muted-foreground">FCFA/mois</span>
-                    </div>
-                    <p className="mt-2 text-xs text-primary">14 jours BUSINESS inclus</p>
-                  </div>
-
-                  <ul className="mt-5 flex-1 space-y-2">
-                    {plan.features.map((f) => (
-                      <li key={f} className="flex items-start gap-2 text-sm">
-                        <Check className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                        <span className="text-muted-foreground">{f}</span>
-                      </li>
-                    ))}
-                  </ul>
-
+            <div className="relative mt-6 max-w-2xl">
+              <div className="flex items-center gap-3 rounded-2xl bg-white p-2 pl-4 shadow-lg shadow-black/20">
+                <Search className="size-5 shrink-0 text-muted-foreground" />
+                <Input
+                  ref={searchRef}
+                  value={query}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setSelectedRestaurantId(null);
+                  }}
+                  onFocus={() => setSearchFocused(true)}
+                  onBlur={() => setSearchFocused(false)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") setSearchFocused(false);
+                  }}
+                  placeholder="Un plat, un restaurant… (ex. ndolé)"
+                  aria-label="Rechercher un plat ou un restaurant"
+                  aria-expanded={searchFocused}
+                  className="h-11 border-0 bg-transparent px-0 text-base text-foreground shadow-none focus-visible:border-0 focus-visible:ring-0"
+                />
+                {query && (
                   <Button
-                    asChild
-                    className="mt-6 w-full"
-                    variant={plan.highlight ? "default" : "outline"}
-                    size="sm"
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label="Effacer la recherche"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={resetSearch}
                   >
-                    <a href={`/auth?returnTo=%2Fdashboard%3Fplan%3D${plan.code}`}>
-                      Démarrer l’essai de 14 jours
-                    </a>
+                    <X className="size-4" />
                   </Button>
+                )}
+                <Button
+                  type="button"
+                  className="h-11 shrink-0 rounded-xl px-4"
+                  onClick={() => {
+                    setSearchFocused(false);
+                    searchRef.current?.blur();
+                  }}
+                >
+                  Rechercher
+                </Button>
+              </div>
+
+              {searchFocused && suggestions.length > 0 && (
+                <div
+                  role="listbox"
+                  aria-label="Plats disponibles à proximité"
+                  className="absolute left-0 right-0 top-full z-30 mt-2 overflow-hidden rounded-2xl border bg-background p-2 text-foreground shadow-xl"
+                >
+                  <p className="px-3 pb-1 pt-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {query.trim()
+                      ? "Plats disponibles"
+                      : location
+                        ? "Plats disponibles près de vous"
+                        : "Suggestions de plats"}
+                  </p>
+                  {suggestions.map((suggestion) => (
+                    <button
+                      key={`${suggestion.restaurant.id}-${suggestion.item.id}`}
+                      type="button"
+                      role="option"
+                      aria-selected={false}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => selectSuggestion(suggestion)}
+                      className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-muted"
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold">
+                          {suggestion.item.name}
+                        </span>
+                        <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                          {suggestion.restaurant.name}
+                          {suggestion.distance != null
+                            ? ` · ${suggestion.distance.toFixed(1)} km`
+                            : ""}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-sm font-semibold">
+                        {formatFcfa(suggestion.item.priceFcfa)}
+                      </span>
+                    </button>
+                  ))}
                 </div>
-              </motion.div>
-            ))}
+              )}
+            </div>
+
+            <div className="relative z-10 mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+              <div className="flex min-h-9 items-center gap-2 text-sm text-white/80">
+                <MapPin className="size-4 shrink-0 text-primary" />
+                {locationLoading ? (
+                  <span>Recherche de votre position…</span>
+                ) : location ? (
+                  <span>Restaurants à moins de {NEARBY_RADIUS_KM} km</span>
+                ) : (
+                  <span>
+                    {locationMessage ?? "Activez la position pour voir les restaurants proches."}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 sm:ml-2">
+                {!location && (
+                  <label className="sr-only" htmlFor="marketplace-city">
+                    Votre ville ou quartier
+                  </label>
+                )}
+                {!location && (
+                  <Input
+                    id="marketplace-city"
+                    value={city}
+                    onChange={(event) => setCity(event.target.value)}
+                    placeholder="Ville ou quartier"
+                    className="h-9 w-44 border-white/20 bg-white/10 text-sm text-white placeholder:text-white/55 focus-visible:border-white/40 focus-visible:ring-white/20"
+                  />
+                )}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={locationLoading}
+                  onClick={locateUser}
+                  className="h-9"
+                >
+                  <LocateFixed className="size-4" />
+                  {location ? "Actualiser ma position" : "Me localiser"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="mt-8">
+          <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary">
+                Le marketplace
+              </p>
+              <h2 className="mt-1 text-2xl font-bold tracking-tight">
+                {query.trim()
+                  ? `Résultats pour « ${query.trim()} »`
+                  : city.trim()
+                    ? `Restaurants à ${city.trim()}`
+                    : location
+                      ? "Restaurants près de vous"
+                      : "Restaurants à découvrir"}
+              </h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {loading
+                  ? "Chargement des restaurants et des menus…"
+                  : `${nearbyRestaurants.length} restaurant${nearbyRestaurants.length > 1 ? "s" : ""} trouvé${nearbyRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <Clock3 className="size-3.5" /> Plats disponibles
+              </span>
+              {location && !city.trim() && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8"
+                  onClick={() => setShowAllRestaurants((value) => !value)}
+                >
+                  {showAllRestaurants
+                    ? "Restaurants proches"
+                    : "Voir tout le marché"}
+                </Button>
+              )}
+            </div>
           </div>
 
-          <p className="mt-8 text-center text-xs text-muted-foreground">
-            Aucun plan gratuit · L’essai BUSINESS de 14 jours est sans engagement · L’abonnement est activé après validation du paiement
-          </p>
-        </div>
-      </section>
-
-      {/* ── CTA ───────────────────────────────────────────────────────── */}
-      <section className="border-t border-border/50">
-        <div className="mx-auto max-w-5xl px-4 py-20">
-          <motion.div
-            {...fade}
-            className="cm-cta-bg rounded-2xl border border-border px-8 py-16 text-center"
-          >
-            <h2 className="text-3xl font-bold tracking-tight">
-              Votre restaurant mérite son système d'exploitation
-            </h2>
-            <p className="mx-auto mt-3 max-w-md text-sm text-muted-foreground">
-              De la caisse à la livraison — tout dans un outil conçu pour le Cameroun.
-            </p>
-            <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-              <Button asChild size="lg" className="h-11 px-6">
-                <a href="/auth?returnTo=%2Fdashboard">
-                  Créer mon compte <ArrowRight className="ml-2 size-4" />
-                </a>
-              </Button>
-              <Button asChild size="lg" variant="outline" className="h-11 px-6">
-                <a href="/auth?returnTo=%2Fdashboard&demo=1">Voir la démo</a>
+          {loadError && (
+            <div
+              role="alert"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm"
+            >
+              <span>{loadError}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void loadMarketplace()}
+              >
+                Réessayer
               </Button>
             </div>
-          </motion.div>
-        </div>
-      </section>
+          )}
 
-      {/* ── Footer ────────────────────────────────────────────────────── */}
-      <footer className="border-t border-border/50 py-8">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-4">
-          <div className="flex items-center gap-2">
-            <img src={logo} alt="ChopMboa" className="size-6 rounded-md" />
-            <span className="text-sm font-semibold">ChopMboa</span>
+          <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(350px,0.85fr)]">
+            <div className="order-1 overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-24 lg:h-[620px]">
+              <MarketplaceMap
+                restaurants={nearbyRestaurants.map((result) => result.restaurant)}
+                userLocation={location}
+                selectedRestaurantId={selectedRestaurantId}
+                onSelectRestaurant={setSelectedRestaurantId}
+              />
+            </div>
+
+            <div className="order-2 min-w-0">
+              {loading && restaurants.length === 0 ? (
+                <div className="grid gap-3">
+                  {[0, 1, 2].map((item) => (
+                    <div
+                      key={item}
+                      className="h-32 animate-pulse rounded-2xl border bg-card"
+                    />
+                  ))}
+                </div>
+              ) : nearbyRestaurants.length > 0 ? (
+                <div className="grid gap-3">
+                  {nearbyRestaurants.map(({ restaurant, distance }) => {
+                    const queryText = normalize(query.trim());
+                    const matchingDishes = queryText
+                      ? restaurant.menuItems.filter(
+                          (item) =>
+                            normalize(item.name).includes(queryText) ||
+                            normalize(item.description ?? "").includes(queryText),
+                        )
+                      : [];
+                    const matchingItems =
+                      matchingDishes.length > 0
+                        ? matchingDishes
+                        : restaurant.menuItems.slice(0, 2);
+                    const selected = selectedRestaurantId === restaurant.id;
+
+                    return (
+                      <article
+                        key={restaurant.id}
+                        id={`restaurant-${restaurant.id}`}
+                        onMouseEnter={() => setSelectedRestaurantId(restaurant.id)}
+                        onMouseLeave={() => setSelectedRestaurantId(null)}
+                        className={`rounded-2xl border bg-card p-4 shadow-sm transition-all ${selected ? "border-primary/50 ring-2 ring-primary/10" : "hover:border-primary/30 hover:shadow-md"}`}
+                      >
+                        <div className="flex items-start gap-3">
+                          <RestaurantLogo
+                            restaurant={restaurant}
+                            className="size-14"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <h3 className="truncate font-bold">
+                                  {restaurant.name}
+                                </h3>
+                                <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
+                                  <MapPin className="size-3 shrink-0" />
+                                  <span className="truncate">
+                                    {restaurant.address || "Adresse non renseignée"}
+                                  </span>
+                                </p>
+                              </div>
+                              {distance != null && (
+                                <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-semibold text-primary">
+                                  {distance.toFixed(1)} km
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {restaurant.description && (
+                          <p className="mt-3 line-clamp-2 text-sm text-muted-foreground">
+                            {restaurant.description}
+                          </p>
+                        )}
+
+                        <div className="mt-3 space-y-2">
+                          {matchingItems.length > 0 ? (
+                            matchingItems.map((item) => (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedRestaurantId(restaurant.id);
+                                  setMenuRestaurant(restaurant);
+                                }}
+                                className="flex w-full items-center justify-between gap-3 rounded-xl bg-muted/60 px-3 py-2 text-left transition-colors hover:bg-primary/10"
+                              >
+                                <span className="flex min-w-0 items-center gap-2 text-sm">
+                                  <ChefHat className="size-4 shrink-0 text-primary" />
+                                  <span className="truncate">{item.name}</span>
+                                </span>
+                                <span className="shrink-0 text-sm font-semibold">
+                                  {formatFcfa(item.priceFcfa)}
+                                </span>
+                              </button>
+                            ))
+                          ) : (
+                            <p className="text-sm text-muted-foreground">
+                              Aucun plat disponible pour le moment.
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="mt-3 flex items-center justify-between gap-3 border-t pt-3">
+                          <span className="text-xs text-muted-foreground">
+                            {restaurant.menuItems.length} plat
+                            {restaurant.menuItems.length > 1 ? "s" : ""} au menu
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setMenuRestaurant(restaurant)}
+                          >
+                            Voir le menu <ArrowRight className="size-3.5" />
+                          </Button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                !loadError && (
+                  <div className="flex min-h-64 flex-col items-center justify-center rounded-2xl border border-dashed bg-card px-6 text-center">
+                    <div className="flex size-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                      {query.trim() ? (
+                        <Search className="size-5" />
+                      ) : (
+                        <Bike className="size-5" />
+                      )}
+                    </div>
+                    <h3 className="mt-4 font-semibold">
+                      {restaurants.length === 0
+                        ? "Aucun restaurant disponible pour le moment"
+                        : query.trim()
+                          ? "Aucun plat ou restaurant trouvé"
+                          : city.trim()
+                            ? "Aucun restaurant trouvé dans cette zone"
+                            : "Aucun restaurant à proximité"}
+                    </h3>
+                    <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                      {restaurants.length === 0
+                        ? "Les restaurants apparaîtront ici dès qu’ils auront publié leur menu."
+                        : query.trim()
+                          ? "Essayez un autre plat ou un autre nom de restaurant."
+                          : "Essayez une autre ville ou élargissez la recherche à tout le marketplace."}
+                    </p>
+                    {location && !showAllRestaurants && !query.trim() && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="mt-4"
+                        onClick={() => setShowAllRestaurants(true)}
+                      >
+                        Voir tout le marché
+                      </Button>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
           </div>
-          <p className="text-xs text-muted-foreground">© 2026 · Yaoundé — Douala, Cameroun</p>
+        </section>
+      </main>
+
+      <footer className="border-t bg-background">
+        <div className="mx-auto flex max-w-7xl flex-col gap-3 px-4 py-6 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
+          <a href="/" className="flex items-center gap-2 font-semibold text-foreground">
+            <img src={logo} alt="" className="size-6 rounded-md" />
+            ChopMboa
+          </a>
+          <p>Yaoundé · Douala · Cameroun</p>
+          <a
+            href="/restaurateurs"
+            className="hover:text-foreground"
+          >
+            Espace restaurateur
+          </a>
         </div>
       </footer>
+
+      <Dialog
+        open={activeRestaurant != null}
+        onOpenChange={(open) => {
+          if (!open) setMenuRestaurant(null);
+        }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+          {activeRestaurant && (
+            <>
+              <DialogHeader>
+                <div className="flex items-center gap-3 pr-7">
+                  <RestaurantLogo
+                    restaurant={activeRestaurant}
+                    className="size-12"
+                  />
+                  <div className="min-w-0">
+                    <DialogTitle>{activeRestaurant.name}</DialogTitle>
+                    <DialogDescription className="mt-1">
+                      {activeRestaurant.address || "Adresse non renseignée"}
+                    </DialogDescription>
+                  </div>
+                </div>
+                {activeRestaurant.description && (
+                  <p className="pt-2 text-sm text-muted-foreground">
+                    {activeRestaurant.description}
+                  </p>
+                )}
+              </DialogHeader>
+              <div className="divide-y rounded-xl border">
+                {activeRestaurant.menuItems.length > 0 ? (
+                  activeRestaurant.menuItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center gap-3 p-3"
+                    >
+                      {item.imageUrl ? (
+                        <img
+                          src={item.imageUrl}
+                          alt=""
+                          className="size-14 shrink-0 rounded-lg object-cover"
+                        />
+                      ) : (
+                        <div className="flex size-14 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                          <Utensils className="size-5" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="font-semibold">{item.name}</p>
+                        {item.description && (
+                          <p className="mt-0.5 text-sm text-muted-foreground">
+                            {item.description}
+                          </p>
+                        )}
+                      </div>
+                      <span className="shrink-0 text-sm font-semibold">
+                        {formatFcfa(item.priceFcfa)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="p-5 text-center text-sm text-muted-foreground">
+                    Aucun plat disponible pour le moment.
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
