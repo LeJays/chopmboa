@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 );
 
 ALTER TABLE password_reset_tokens ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE password_reset_tokens ADD COLUMN IF NOT EXISTS verified_token_hash TEXT;
 
 CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
   ON password_reset_tokens (user_id, created_at DESC);

@@ -26,7 +26,7 @@ function resolveRedirectAfterAuth(returnTo: string | null, fallback = "/dashboar
   return fallback;
 }
 
-type AuthMode = "signup" | "signin" | "forgot" | "otp" | "verify";
+type AuthMode = "signup" | "signin" | "forgot" | "otp" | "new-password" | "verify";
 
 function passwordErrorMessage(message: string, mode: AuthMode) {
   const m = message.toLowerCase();
@@ -49,19 +49,15 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
   const resetToken = searchParams.get("token") ?? "";
   const initialMode = searchParams.get("mode");
   const [mode, setMode] = useState<AuthMode>(
-    initialMode === "signup" || initialMode === "forgot" || initialMode === "otp" || initialMode === "verify"
+    initialMode === "signup" || initialMode === "forgot" || initialMode === "verify"
       ? initialMode
       : "signin",
   );
 
-  useEffect(() => {
-    const p = searchParams.get("mode");
-    if (p === "signup" || p === "signin" || p === "forgot" || p === "otp" || p === "verify") setMode(p);
-  }, [searchParams]);
-
   const [email, setEmail]                     = useState("");
   const [fullName, setFullName]               = useState("");
   const [otp, setOtp]                         = useState("");
+  const [passwordResetToken, setPasswordResetToken] = useState("");
   const [password, setPassword]               = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword]       = useState(false);
@@ -69,6 +65,20 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
   const [error, setError]                     = useState<string | null>(null);
   const [success, setSuccess]                 = useState<string | null>(null);
   const [verificationStatus, setVerificationStatus] = useState<"idle" | "checking" | "verified" | "invalid" | "sent" | "delivery_failed">("idle");
+  useEffect(() => {
+    const p = searchParams.get("mode");
+    if ((p === "new-password" && !passwordResetToken) || (p === "otp" && !email)) {
+      setMode("forgot");
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("mode", "forgot");
+        return next;
+      }, { replace: true });
+      return;
+    }
+    if (p === "signup" || p === "signin" || p === "forgot" || p === "otp" || p === "new-password" || p === "verify") setMode(p);
+  }, [searchParams, setSearchParams]);
+
   const verificationToken = mode === "verify" ? resetToken : "";
 
   useEffect(() => {
@@ -95,9 +105,9 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
       return "Entrez une adresse email valide.";
     if (mode === "otp" && !/^\d{6}$/.test(otp))
       return "Entrez le code à 6 chiffres reçu par email.";
-    if ((mode === "signup" || mode === "signin" || mode === "otp") && password.length < 8)
+    if ((mode === "signup" || mode === "signin" || mode === "new-password") && password.length < 8)
       return "Le mot de passe doit contenir au moins 8 caractères.";
-    if ((mode === "signup" || mode === "otp") && password !== confirmPassword)
+    if ((mode === "signup" || mode === "new-password") && password !== confirmPassword)
       return "Les deux mots de passe ne correspondent pas.";
     return null;
   };
@@ -112,6 +122,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
       if (mode === "forgot") {
         await apiClient.requestPasswordReset(email.trim());
         setOtp("");
+        setPasswordResetToken("");
         setPassword("");
         setConfirmPassword("");
         setMode("otp");
@@ -124,8 +135,24 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
         return;
       }
       if (mode === "otp") {
-        await apiClient.resetPassword(email.trim(), otp, password);
+        const result = await apiClient.verifyPasswordResetCode(email.trim(), otp);
         setOtp("");
+        setPasswordResetToken(result.resetToken);
+        setPassword("");
+        setConfirmPassword("");
+        setSuccess("Code vérifié. Choisissez maintenant votre nouveau mot de passe.");
+        setMode("new-password");
+        setSearchParams((prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("mode", "new-password");
+          return next;
+        }, { replace: true });
+        return;
+      }
+      if (mode === "new-password") {
+        await apiClient.resetPassword(email.trim(), passwordResetToken, password);
+        setOtp("");
+        setPasswordResetToken("");
         setPassword("");
         setConfirmPassword("");
         setError(null);
@@ -176,6 +203,20 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (mode === "signin" && msg.toLowerCase().includes("confirmez votre adresse email")) {
+        setPassword("");
+        setError(null);
+        setSuccess("Confirmez votre adresse email pour vous connecter. Vous pouvez demander un nouveau lien ici.");
+        setVerificationStatus("idle");
+        setMode("verify");
+        setSearchParams((prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("mode", "verify");
+          next.delete("token");
+          return next;
+        }, { replace: true });
+        return;
+      }
       setError(passwordErrorMessage(msg, mode));
     } finally {
       setIsLoading(false);
@@ -197,6 +238,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
     setError(null);
     setSuccess(null);
     setOtp("");
+    setPasswordResetToken("");
     setPassword("");
     setConfirmPassword("");
     setVerificationStatus("idle");
@@ -214,6 +256,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
     try {
       await apiClient.requestPasswordReset(email.trim());
       setOtp("");
+      setPasswordResetToken("");
       setSuccess("Un nouveau code à 6 chiffres vient d'être envoyé.");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -295,6 +338,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                 {mode === "signup" ? "Créer un compte"
                   : mode === "forgot" ? "Mot de passe oublié ?"
                   : mode === "otp" ? "Entrez le code reçu"
+                  : mode === "new-password" ? "Choisissez un nouveau mot de passe"
                   : mode === "verify" ? "Confirmez votre adresse email"
                   : "Bon retour"}
               </h1>
@@ -304,7 +348,9 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                   : mode === "forgot"
                     ? "Indiquez votre adresse email pour recevoir un code à 6 chiffres."
                     : mode === "otp"
-                      ? `Saisissez le code envoyé à ${email}. Il est valable 10 minutes, puis choisissez un nouveau mot de passe.`
+                      ? `Saisissez le code envoyé à ${email}. Il est valable 10 minutes.`
+                      : mode === "new-password"
+                        ? "Le code est vérifié. Définissez un nouveau mot de passe pour votre compte."
                     : mode === "verify"
                       ? verificationStatus === "checking" ? "Vérification de votre adresse en cours…"
                         : verificationStatus === "verified" ? "Votre adresse est confirmée. Vous pouvez vous connecter."
@@ -379,7 +425,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                 </div>
               )}
 
-              {mode !== "otp" && <div className="space-y-1.5">
+              {mode !== "otp" && mode !== "new-password" && <div className="space-y-1.5">
                 <Label htmlFor="email" className="text-xs">Email</Label>
                 <Input
                   id="email"
@@ -418,11 +464,19 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                   >
                     Renvoyer un code
                   </button>
+                  <button
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => openRecoveryMode("forgot")}
+                    className="ml-4 text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
+                  >
+                    Modifier l’adresse email
+                  </button>
                 </div>
               )}
 
-              {(mode === "signup" || mode === "signin" || mode === "otp") && <div className="space-y-1.5">
-                <Label htmlFor="password" className="text-xs">Mot de passe</Label>
+              {(mode === "signup" || mode === "signin" || mode === "new-password") && <div className="space-y-1.5">
+                <Label htmlFor="password" className="text-xs">{mode === "new-password" ? "Nouveau mot de passe" : "Mot de passe"}</Label>
                 <div className="relative">
                   <Lock className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                   <Input
@@ -448,7 +502,7 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                 </div>
               </div>}
 
-              {(mode === "signup" || mode === "otp") && (
+              {(mode === "signup" || mode === "new-password") && (
                 <div className="space-y-1.5">
                   <Label htmlFor="confirmPassword" className="text-xs">Confirmer le mot de passe</Label>
                   <Input
@@ -485,7 +539,8 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                     {mode === "signup" ? "Créer mon compte"
                       : mode === "signin" ? "Se connecter"
                       : mode === "forgot" ? "Envoyer le code"
-                      : mode === "otp" ? "Réinitialiser le mot de passe"
+                      : mode === "otp" ? "Vérifier le code"
+                      : mode === "new-password" ? "Modifier le mot de passe"
                       : mode === "verify" ? "Renvoyer le lien de confirmation"
                       : "Modifier le mot de passe"}
                     <ArrowRight className="ml-2 size-4" />
@@ -500,27 +555,9 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
                 <button type="button" className="block w-full hover:text-foreground" onClick={() => openRecoveryMode("forgot")}>
                   Mot de passe oublié ?
                 </button>
-                <button
-                  type="button"
-                  className="block w-full hover:text-foreground"
-                  onClick={() => {
-                    setMode("verify");
-                    setError(null);
-                    setSuccess(null);
-                    setVerificationStatus("idle");
-                    setSearchParams((prev) => {
-                      const next = new URLSearchParams(prev);
-                      next.set("mode", "verify");
-                      next.delete("token");
-                      return next;
-                    }, { replace: true });
-                  }}
-                >
-                  Renvoyer un lien de confirmation
-                </button>
               </div>
             )}
-            {(mode === "forgot" || mode === "otp" || mode === "verify") ? (
+            {(mode === "forgot" || mode === "otp" || mode === "new-password" || mode === "verify") ? (
               <p className="mt-5 text-center text-xs text-muted-foreground">
                 <button type="button" className="inline-flex items-center gap-1 font-semibold text-foreground hover:underline" onClick={() => switchMode("signin")}>
                   <ArrowLeft className="size-3" /> {mode === "verify" ? "Retour à la connexion" : "Retour à la connexion"}

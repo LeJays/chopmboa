@@ -36,6 +36,11 @@ Brevo dashboard, create an API key, then set `BREVO_API_KEY`, `EMAIL_FROM`
 `"Chop Mboa <monadresse@gmail.com>"`), and `APP_URL`. The Resend HTTP API still
 works as a fallback: set `RESEND_API_KEY` together with `EMAIL_FROM`.
 
+The password-reset flow reports a send failure instead of claiming that a code
+was sent when the configured mail transport rejects it. If the request succeeds
+but no message arrives, check the recipient address, spam folder, verified
+sender, and the mail provider's delivery logs. The code expires after 10 minutes.
+
 The local Node.js server applies additive schema updates once at startup. Cloudflare
 deployments must apply [`server/password-reset-migration.sql`](./server/password-reset-migration.sql)
 and the other documented SQL migrations to the Neon branch used by the app.

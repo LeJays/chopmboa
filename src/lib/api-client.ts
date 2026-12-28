@@ -97,10 +97,15 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify({ email }),
     }),
-  resetPassword: (email: string, code: string, password: string) =>
+  verifyPasswordResetCode: (email: string, code: string) =>
+    request<{ ok: true; resetToken: string }>("/api/auth/password-reset/verify-code", {
+      method: "POST",
+      body: JSON.stringify({ email, code }),
+    }),
+  resetPassword: (email: string, resetToken: string, password: string) =>
     request<{ ok: true }>("/api/auth/password-reset/confirm", {
       method: "POST",
-      body: JSON.stringify({ email, code, password }),
+      body: JSON.stringify({ email, resetToken, password }),
     }),
   signOut: async () => {
     try {

@@ -844,6 +844,7 @@ export function createApp(
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`);
       await sql(`ALTER TABLE password_reset_tokens ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`);
+      await sql(`ALTER TABLE password_reset_tokens ADD COLUMN IF NOT EXISTS verified_token_hash TEXT`);
       await sql(`CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
         ON password_reset_tokens (user_id, created_at DESC)`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("password_reset_tokens:", err); }
@@ -1539,7 +1540,7 @@ export function createApp(
     }
 
     if (!(runtime?.sendEmail || hasBuiltInEmailTransport())) {
-      console.error("Password reset email is not configured; set BREVO_API_KEY or Resend credentials and EMAIL_FROM.");
+      console.error("Password reset email is not configured; set Gmail SMTP or BREVO_API_KEY/RESEND_API_KEY with EMAIL_FROM.");
       return c.json({ error: "La réinitialisation par email n'est pas configurée." }, 503);
     }
 
@@ -1590,13 +1591,19 @@ export function createApp(
       });
     } catch (error) {
       console.error("Password reset email delivery failed:", error);
+      await sql(
+        `UPDATE password_reset_tokens SET used_at = NOW()
+         WHERE token_hash = $1 AND used_at IS NULL`,
+        [codeHashHex],
+      );
+      return c.json({ error: "Impossible d’envoyer le code par email. Réessayez plus tard ou contactez l’assistance." }, 502);
     }
 
     return c.json({ ok: true, message: genericMessage });
   });
 
-  app.post("/api/auth/password-reset/confirm", async (c) => {
-    const body = await c.req.json<{ email?: string; code?: string; password?: string }>();
+  app.post("/api/auth/password-reset/verify-code", async (c) => {
+    const body = await c.req.json<{ email?: string; code?: string }>();
     const email = body.email?.trim().toLowerCase();
     const code = body.code?.trim() ?? "";
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -1604,9 +1611,6 @@ export function createApp(
     }
     if (!/^\d{6}$/.test(code)) {
       return c.json({ error: "Le code doit contenir 6 chiffres." }, 400);
-    }
-    if (!body.password || body.password.length < 8) {
-      return c.json({ error: "Le mot de passe doit contenir au moins 8 caractères." }, 400);
     }
 
     const users = await sql<{ id: string }[]>(
@@ -1638,22 +1642,73 @@ export function createApp(
     ).join("");
     if (!secureStringEqual(codeHashHex, token.token_hash)) {
       await sql(
-        `UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE token_hash = $1`,
+        `UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE token_hash = $1 AND attempts < 5`,
         [token.token_hash],
       );
       return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
     }
 
+    const resetToken = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const resetTokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(resetToken));
+    const resetTokenHashHex = Array.from(new Uint8Array(resetTokenHash), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const verified = await sql<{ token_hash: string }[]>(
+      `UPDATE password_reset_tokens
+       SET verified_token_hash = $2
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW() AND attempts < 5
+       RETURNING token_hash`,
+      [token.token_hash, resetTokenHashHex],
+    );
+    if (!verified[0]) {
+      return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+    }
+
+    return c.json({ ok: true, resetToken });
+  });
+
+  app.post("/api/auth/password-reset/confirm", async (c) => {
+    const body = await c.req.json<{ email?: string; resetToken?: string; password?: string }>();
+    const email = body.email?.trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ error: "Entrez une adresse email valide." }, 400);
+    }
+    if (!body.resetToken || !/^[a-f0-9]{64}$/i.test(body.resetToken)) {
+      return c.json({ error: "Vérifiez d’abord le code reçu par email." }, 400);
+    }
+    if (!body.password || body.password.length < 8) {
+      return c.json({ error: "Le mot de passe doit contenir au moins 8 caractères." }, 400);
+    }
+
+    const resetTokenHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.resetToken));
+    const resetTokenHashHex = Array.from(new Uint8Array(resetTokenHash), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+
     const passwordHash = await hashPassword(body.password);
-    await sql(
-      `UPDATE users SET password_hash = $2 WHERE id = $1::uuid`,
-      [user.id, passwordHash],
+    const updated = await sql<{ id: string }[]>(
+      `WITH consumed_token AS (
+         UPDATE password_reset_tokens
+         SET used_at = NOW()
+         WHERE user_id = (
+           SELECT id FROM users WHERE email = $1 AND is_active = true LIMIT 1
+         )
+           AND verified_token_hash = $2
+           AND used_at IS NULL
+           AND expires_at > NOW()
+         RETURNING user_id
+       )
+       UPDATE users
+       SET password_hash = $3
+       WHERE id = (SELECT user_id FROM consumed_token)
+       RETURNING id`,
+      [email, resetTokenHashHex, passwordHash],
     );
-    await sql(
-      `UPDATE password_reset_tokens SET used_at = NOW()
-       WHERE user_id = $1::uuid AND used_at IS NULL`,
-      [user.id],
-    );
+    if (!updated[0]) {
+      return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+    }
     return c.json({ ok: true });
   });
 
