@@ -3,7 +3,6 @@ import {
   ArrowRight,
   Bike,
   ChefHat,
-  Clock3,
   LocateFixed,
   MapPin,
   Search,
@@ -106,6 +105,7 @@ export default function Landing() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [location, setLocation] = useState<Coordinates | null>(null);
   const [locationLoading, setLocationLoading] = useState(false);
+  const [locationTracking, setLocationTracking] = useState(false);
   const [locationMessage, setLocationMessage] = useState<string | null>(null);
   const [city, setCity] = useState("");
   const [query, setQuery] = useState("");
@@ -118,6 +118,7 @@ export default function Landing() {
   const [menuRestaurant, setMenuRestaurant] =
     useState<MarketplaceRestaurant | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const locationRequestInFlight = useRef(false);
 
   const selectMapRestaurant = useCallback((id: string) => {
     setSelectedRestaurantId(id);
@@ -140,7 +141,7 @@ export default function Landing() {
     }
   }, []);
 
-  const locateUser = useCallback(() => {
+  const locateUser = useCallback((startTracking = false) => {
     if (!navigator.geolocation) {
       setLocationMessage(
         "La géolocalisation n’est pas disponible sur cet appareil. Saisissez votre ville pour trouver les restaurants proches.",
@@ -148,35 +149,54 @@ export default function Landing() {
       return;
     }
 
-    setLocationLoading(true);
-    setLocationMessage(null);
+    if (locationRequestInFlight.current) return;
+    locationRequestInFlight.current = true;
+    if (startTracking) {
+      setLocationLoading(true);
+      setLocationMessage(null);
+    }
     navigator.geolocation.getCurrentPosition(
       ({ coords }) => {
         setLocation({
           latitude: coords.latitude,
           longitude: coords.longitude,
         });
-        setCity("");
-        setShowAllRestaurants(false);
-        setLocationLoading(false);
-        setLocationMessage(null);
+        if (startTracking) {
+          setCity("");
+          setShowAllRestaurants(false);
+          setLocationTracking(true);
+        }
+        locationRequestInFlight.current = false;
+        if (startTracking) {
+          setLocationLoading(false);
+          setLocationMessage(null);
+        }
       },
       (error) => {
-        setLocationLoading(false);
+        locationRequestInFlight.current = false;
+        if (startTracking) setLocationLoading(false);
+        if (error.code === error.PERMISSION_DENIED) setLocationTracking(false);
         setLocationMessage(
           error.code === error.PERMISSION_DENIED
             ? "Position non autorisée. Saisissez votre ville ou autorisez la localisation pour voir les restaurants proches."
             : "Position indisponible pour le moment. Saisissez votre ville ou réessayez.",
         );
       },
-      { enableHighAccuracy: false, maximumAge: 300_000, timeout: 10_000 },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10_000 },
     );
   }, []);
 
   useEffect(() => {
     void loadMarketplace();
-    locateUser();
-  }, [loadMarketplace, locateUser]);
+  }, [loadMarketplace]);
+
+  useEffect(() => {
+    if (!locationTracking) return;
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible") locateUser();
+    }, 2_000);
+    return () => window.clearInterval(intervalId);
+  }, [locationTracking, locateUser]);
 
   const nearbyRestaurants = useMemo(() => {
     const cityQuery = normalize(city.trim());
@@ -259,13 +279,13 @@ export default function Landing() {
             <span className="text-base font-bold tracking-tight sm:text-lg">ChopMboa</span>
           </a>
           <div className="flex items-center gap-2">
-            <span className="hidden text-sm text-muted-foreground sm:inline">
+            <span className="hidden text-sm text-muted-foreground lg:inline">
               Vous êtes restaurateur ?
             </span>
-            <Button asChild variant="ghost" size="sm" className="hidden sm:inline-flex">
+            <Button asChild variant="ghost" size="sm" className="hidden lg:inline-flex">
               <a href="/restaurateurs">Découvrir la solution</a>
             </Button>
-            <Button asChild size="sm" className="h-8 px-3 sm:h-9 sm:px-4">
+            <Button asChild size="sm" className="hidden h-8 px-3 sm:h-9 sm:px-4 lg:inline-flex">
               <a href="/auth?mode=signin&returnTo=%2Fdashboard">
                 <span className="sm:hidden">Pro</span>
                 <span className="hidden sm:inline">Connexion pro</span>
@@ -277,26 +297,26 @@ export default function Landing() {
       </header>
 
       <main className="mx-auto max-w-7xl px-3 pb-12 pt-3 sm:px-6 sm:pb-16 sm:pt-8">
-        <section className="relative overflow-visible rounded-2xl bg-[#17231b] px-4 py-4 text-white shadow-lg shadow-black/10 sm:rounded-3xl sm:px-10 sm:py-10">
+        <section className="relative overflow-visible rounded-2xl bg-[#17231b] px-3 py-3 text-white shadow-lg shadow-black/10 sm:rounded-3xl sm:px-10 sm:py-10">
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
             <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
             <div className="absolute -bottom-40 left-1/3 size-72 rounded-full bg-orange-500/10 blur-3xl" />
           </div>
           <div className="relative z-10 max-w-4xl">
-            <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[11px] font-medium text-white/85 sm:mb-4 sm:py-1.5 sm:text-xs">
+            <div className="mb-2 hidden items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[11px] font-medium text-white/85 sm:mb-4 sm:inline-flex sm:py-1.5 sm:text-xs">
               <Utensils className="size-3 text-primary sm:size-3.5" />
               Les bonnes tables autour de vous
             </div>
-            <h1 className="max-w-2xl text-xl font-bold leading-tight tracking-tight sm:text-5xl">
+            <h1 className="max-w-2xl text-lg font-bold leading-tight tracking-tight sm:text-5xl">
               Qu’est-ce qui vous ferait plaisir aujourd’hui ?
             </h1>
-            <p className="mt-1.5 max-w-xl text-xs leading-relaxed text-white/70 sm:mt-3 sm:text-base">
+            <p className="mt-1.5 hidden max-w-xl text-xs leading-relaxed text-white/70 sm:mt-3 sm:block sm:text-base">
               Trouvez un plat et découvrez les restaurants qui le préparent près
               de vous. Explorez librement, sans créer de compte.
             </p>
 
-            <div className="relative mt-3 max-w-3xl sm:mt-6">
-              <div className="flex items-center gap-3 rounded-2xl bg-white p-2 pl-4 shadow-lg shadow-black/20">
+            <div className="relative mt-2 max-w-3xl sm:mt-6">
+              <div className="flex items-center gap-2 rounded-2xl bg-white p-1.5 pl-3 shadow-lg shadow-black/20 sm:gap-3 sm:p-2 sm:pl-4">
                 <Search className="size-5 shrink-0 text-muted-foreground" />
                 <Input
                   ref={searchRef}
@@ -313,7 +333,7 @@ export default function Landing() {
                   placeholder="Un plat, un restaurant… (ex. ndolé)"
                   aria-label="Rechercher un plat ou un restaurant"
                   aria-expanded={searchFocused}
-                  className="h-11 border-0 bg-transparent px-0 text-base text-foreground shadow-none focus-visible:border-0 focus-visible:ring-0"
+                  className="h-10 border-0 bg-transparent px-0 text-sm text-foreground shadow-none focus-visible:border-0 focus-visible:ring-0 sm:h-11 sm:text-base"
                 />
                 {query && (
                   <Button
@@ -329,7 +349,7 @@ export default function Landing() {
                 )}
                 <Button
                   type="button"
-                  className="h-10 shrink-0 rounded-xl px-3 sm:h-11 sm:px-4"
+                  className="h-9 shrink-0 rounded-xl px-2.5 text-xs sm:h-11 sm:px-4 sm:text-sm"
                   onClick={() => {
                     setMobileView("list");
                     setSearchFocused(false);
@@ -383,8 +403,8 @@ export default function Landing() {
               )}
             </div>
 
-            <div className="relative z-10 mt-3 flex flex-col gap-2 sm:mt-4 sm:flex-row sm:items-center">
-              <div className="flex min-h-8 items-center gap-2 text-xs text-white/80 sm:min-h-9 sm:text-sm">
+            <div className="relative z-10 mt-2 flex flex-col gap-2 sm:mt-4 sm:flex-row sm:items-center">
+              <div className="flex min-h-7 items-center gap-2 text-[11px] text-white/80 sm:min-h-9 sm:text-sm">
                 <MapPin className="size-4 shrink-0 text-primary" />
                 {locationLoading ? (
                   <span>Recherche de votre position…</span>
@@ -416,11 +436,17 @@ export default function Landing() {
                   variant="secondary"
                   size="sm"
                   disabled={locationLoading}
-                  onClick={locateUser}
+                  onClick={() => locateUser(true)}
                   className="h-9"
                 >
                   <LocateFixed className="size-4" />
-                  {location ? "Actualiser ma position" : "Me localiser"}
+                  {locationLoading
+                    ? "Localisation…"
+                    : locationTracking
+                      ? "Actualiser ma position · suivi actif"
+                      : location
+                        ? "Actualiser ma position"
+                        : "Me localiser"}
                 </Button>
               </div>
             </div>
@@ -449,9 +475,6 @@ export default function Landing() {
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <Clock3 className="size-3.5" /> Plats disponibles
-              </span>
               {location && !city.trim() && (
                 <Button
                   type="button"
@@ -485,8 +508,8 @@ export default function Landing() {
             </div>
           )}
 
-          <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(350px,0.85fr)]">
-            <div className={`${mobileView === "map" ? "block" : "hidden"} order-1 h-[min(68dvh,760px)] min-h-[440px] overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-20 lg:block lg:h-[calc(100vh-6rem)] lg:min-h-[620px]`}>
+          <div className="grid gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)]">
+            <div className={`${mobileView === "map" ? "block" : "hidden"} order-1 h-[min(76dvh,820px)] min-h-[500px] overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-20 lg:block lg:h-[calc(100vh-6rem)] lg:min-h-[620px]`}>
               <MarketplaceMap
                 restaurants={nearbyRestaurants.map((result) => result.restaurant)}
                 userLocation={location}
@@ -519,7 +542,7 @@ export default function Landing() {
                     const matchingItems =
                       matchingDishes.length > 0
                         ? matchingDishes
-                        : restaurant.menuItems.slice(0, 2);
+                        : restaurant.menuItems.slice(0, 1);
                     const selected = selectedRestaurantId === restaurant.id;
 
                     return (
@@ -528,12 +551,12 @@ export default function Landing() {
                         id={`restaurant-${restaurant.id}`}
                         onMouseEnter={() => setSelectedRestaurantId(restaurant.id)}
                         onMouseLeave={() => setSelectedRestaurantId(null)}
-                        className={`rounded-2xl border bg-card p-4 shadow-sm transition-all ${selected ? "border-primary/50 ring-2 ring-primary/10" : "hover:border-primary/30 hover:shadow-md"}`}
+                        className={`rounded-2xl border bg-card p-3 shadow-sm transition-all sm:p-4 ${selected ? "border-primary/50 ring-2 ring-primary/10" : "hover:border-primary/30 hover:shadow-md"}`}
                       >
                         <div className="flex items-start gap-3">
                           <RestaurantLogo
                             restaurant={restaurant}
-                            className="size-14"
+                            className="size-11 sm:size-14"
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -558,12 +581,12 @@ export default function Landing() {
                         </div>
 
                         {restaurant.description && (
-                          <p className="mt-3 line-clamp-2 text-sm text-muted-foreground">
+                          <p className="mt-2 hidden line-clamp-2 text-sm text-muted-foreground sm:block">
                             {restaurant.description}
                           </p>
                         )}
 
-                        <div className="mt-3 space-y-2">
+                        <div className="mt-2 space-y-2 sm:mt-3">
                           {matchingItems.length > 0 ? (
                             matchingItems.map((item) => (
                               <button
@@ -591,8 +614,8 @@ export default function Landing() {
                           )}
                         </div>
 
-                        <div className="mt-3 flex items-center justify-between gap-3 border-t pt-3">
-                          <span className="text-xs text-muted-foreground">
+                        <div className="mt-2 flex items-center justify-between gap-3 border-t pt-2 sm:mt-3 sm:pt-3">
+                          <span className="text-[11px] text-muted-foreground sm:text-xs">
                             {restaurant.menuItems.length} plat
                             {restaurant.menuItems.length > 1 ? "s" : ""} au menu
                           </span>

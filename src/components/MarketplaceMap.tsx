@@ -138,7 +138,7 @@ export function MarketplaceMap({
       points.push(userPoint);
     }
 
-    const fitKey = `${userLocation?.latitude ?? ""}:${userLocation?.longitude ?? ""}:${restaurants.map((restaurant) => restaurant.id).join(",")}`;
+    const fitKey = `${userLocation ? "with-user" : "without-user"}:${restaurants.map((restaurant) => restaurant.id).join(",")}`;
     if (points.length > 0 && fitKeyRef.current !== fitKey) {
       fitKeyRef.current = fitKey;
       if (points.length === 1) {
