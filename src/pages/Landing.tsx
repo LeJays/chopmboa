@@ -111,12 +111,18 @@ export default function Landing() {
   const [query, setQuery] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
   const [showAllRestaurants, setShowAllRestaurants] = useState(false);
+  const [mobileView, setMobileView] = useState<"map" | "list">("map");
   const [selectedRestaurantId, setSelectedRestaurantId] = useState<
     string | null
   >(null);
   const [menuRestaurant, setMenuRestaurant] =
     useState<MarketplaceRestaurant | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+
+  const selectMapRestaurant = useCallback((id: string) => {
+    setSelectedRestaurantId(id);
+    setMobileView("list");
+  }, []);
 
   const loadMarketplace = useCallback(async () => {
     setLoading(true);
@@ -231,6 +237,7 @@ export default function Landing() {
   const selectSuggestion = (suggestion: DishSuggestion) => {
     setQuery(suggestion.item.name);
     setSelectedRestaurantId(suggestion.restaurant.id);
+    setMobileView("list");
     setSearchFocused(false);
     searchRef.current?.blur();
   };
@@ -244,49 +251,51 @@ export default function Landing() {
   const activeRestaurant = menuRestaurant;
 
   return (
-    <div className="min-h-screen bg-[#faf9f6] text-foreground">
+    <div className="min-h-screen bg-[#faf9f6] pb-20 text-foreground lg:pb-0">
       <header className="sticky top-0 z-40 border-b border-border/60 bg-background/95 backdrop-blur">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-3 sm:h-16 sm:px-6">
           <a href="/" aria-label="ChopMboa, accueil" className="flex items-center gap-2.5">
-            <img src={logo} alt="" className="size-9 rounded-xl" />
-            <span className="text-lg font-bold tracking-tight">ChopMboa</span>
+            <img src={logo} alt="" className="size-8 rounded-xl sm:size-9" />
+            <span className="text-base font-bold tracking-tight sm:text-lg">ChopMboa</span>
           </a>
           <div className="flex items-center gap-2">
             <span className="hidden text-sm text-muted-foreground sm:inline">
               Vous êtes restaurateur ?
             </span>
-            <Button asChild variant="outline" size="sm">
+            <Button asChild variant="ghost" size="sm" className="hidden sm:inline-flex">
               <a href="/restaurateurs">Découvrir la solution</a>
             </Button>
-            <Button asChild size="sm">
+            <Button asChild size="sm" className="h-8 px-3 sm:h-9 sm:px-4">
               <a href="/auth?mode=signin&returnTo=%2Fdashboard">
-                Connexion <ArrowRight className="size-4" />
+                <span className="sm:hidden">Pro</span>
+                <span className="hidden sm:inline">Connexion pro</span>
+                <ArrowRight className="size-4" />
               </a>
             </Button>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-4 pb-16 pt-8 sm:px-6 sm:pt-12">
-        <section className="relative overflow-visible rounded-3xl bg-[#17231b] px-5 py-8 text-white shadow-xl shadow-black/10 sm:px-10 sm:py-11">
+      <main className="mx-auto max-w-7xl px-3 pb-12 pt-3 sm:px-6 sm:pb-16 sm:pt-8">
+        <section className="relative overflow-visible rounded-2xl bg-[#17231b] px-4 py-4 text-white shadow-lg shadow-black/10 sm:rounded-3xl sm:px-10 sm:py-10">
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
             <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
             <div className="absolute -bottom-40 left-1/3 size-72 rounded-full bg-orange-500/10 blur-3xl" />
           </div>
-          <div className="relative z-10 max-w-3xl">
-            <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white/85">
-              <Utensils className="size-3.5 text-primary" />
+          <div className="relative z-10 max-w-4xl">
+            <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[11px] font-medium text-white/85 sm:mb-4 sm:py-1.5 sm:text-xs">
+              <Utensils className="size-3 text-primary sm:size-3.5" />
               Les bonnes tables autour de vous
             </div>
-            <h1 className="max-w-2xl text-3xl font-bold leading-tight tracking-tight sm:text-5xl">
+            <h1 className="max-w-2xl text-xl font-bold leading-tight tracking-tight sm:text-5xl">
               Qu’est-ce qui vous ferait plaisir aujourd’hui ?
             </h1>
-            <p className="mt-3 max-w-xl text-sm leading-relaxed text-white/70 sm:text-base">
+            <p className="mt-1.5 max-w-xl text-xs leading-relaxed text-white/70 sm:mt-3 sm:text-base">
               Trouvez un plat et découvrez les restaurants qui le préparent près
               de vous. Explorez librement, sans créer de compte.
             </p>
 
-            <div className="relative mt-6 max-w-2xl">
+            <div className="relative mt-3 max-w-3xl sm:mt-6">
               <div className="flex items-center gap-3 rounded-2xl bg-white p-2 pl-4 shadow-lg shadow-black/20">
                 <Search className="size-5 shrink-0 text-muted-foreground" />
                 <Input
@@ -320,8 +329,9 @@ export default function Landing() {
                 )}
                 <Button
                   type="button"
-                  className="h-11 shrink-0 rounded-xl px-4"
+                  className="h-10 shrink-0 rounded-xl px-3 sm:h-11 sm:px-4"
                   onClick={() => {
+                    setMobileView("list");
                     setSearchFocused(false);
                     searchRef.current?.blur();
                   }}
@@ -373,8 +383,8 @@ export default function Landing() {
               )}
             </div>
 
-            <div className="relative z-10 mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
-              <div className="flex min-h-9 items-center gap-2 text-sm text-white/80">
+            <div className="relative z-10 mt-3 flex flex-col gap-2 sm:mt-4 sm:flex-row sm:items-center">
+              <div className="flex min-h-8 items-center gap-2 text-xs text-white/80 sm:min-h-9 sm:text-sm">
                 <MapPin className="size-4 shrink-0 text-primary" />
                 {locationLoading ? (
                   <span>Recherche de votre position…</span>
@@ -417,13 +427,13 @@ export default function Landing() {
           </div>
         </section>
 
-        <section className="mt-8">
-          <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+        <section className="mt-5 sm:mt-8">
+          <div className="mb-3 flex flex-wrap items-end justify-between gap-2 sm:mb-4 sm:gap-3">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary">
+              <p className="hidden text-xs font-semibold uppercase tracking-[0.16em] text-primary sm:block">
                 Le marketplace
               </p>
-              <h2 className="mt-1 text-2xl font-bold tracking-tight">
+              <h2 className="text-lg font-bold tracking-tight sm:mt-1 sm:text-2xl">
                 {query.trim()
                   ? `Résultats pour « ${query.trim()} »`
                   : city.trim()
@@ -432,7 +442,7 @@ export default function Landing() {
                       ? "Restaurants près de vous"
                       : "Restaurants à découvrir"}
               </h2>
-              <p className="mt-1 text-sm text-muted-foreground">
+              <p className="mt-0.5 text-xs text-muted-foreground sm:mt-1 sm:text-sm">
                 {loading
                   ? "Chargement des restaurants et des menus…"
                   : `${nearbyRestaurants.length} restaurant${nearbyRestaurants.length > 1 ? "s" : ""} trouvé${nearbyRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
@@ -476,16 +486,16 @@ export default function Landing() {
           )}
 
           <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(350px,0.85fr)]">
-            <div className="order-1 overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-24 lg:h-[620px]">
+            <div className={`${mobileView === "map" ? "block" : "hidden"} order-1 h-[min(68dvh,760px)] min-h-[440px] overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-20 lg:block lg:h-[calc(100vh-6rem)] lg:min-h-[620px]`}>
               <MarketplaceMap
                 restaurants={nearbyRestaurants.map((result) => result.restaurant)}
                 userLocation={location}
                 selectedRestaurantId={selectedRestaurantId}
-                onSelectRestaurant={setSelectedRestaurantId}
+                onSelectRestaurant={selectMapRestaurant}
               />
             </div>
 
-            <div className="order-2 min-w-0">
+            <div className={`${mobileView === "list" ? "block" : "hidden"} order-2 min-w-0 lg:block`}>
               {loading && restaurants.length === 0 ? (
                 <div className="grid gap-3">
                   {[0, 1, 2].map((item) => (
@@ -728,6 +738,33 @@ export default function Landing() {
           )}
         </DialogContent>
       </Dialog>
+
+      <nav
+        aria-label="Navigation du marketplace"
+        className="fixed inset-x-0 bottom-0 z-40 border-t bg-background/95 px-4 pt-2 shadow-[0_-6px_24px_rgba(0,0,0,0.08)] backdrop-blur lg:hidden"
+        style={{ paddingBottom: "max(env(safe-area-inset-bottom), 0.75rem)" }}
+      >
+        <div className="mx-auto grid max-w-lg grid-cols-2 gap-2">
+          <button
+            type="button"
+            aria-pressed={mobileView === "map"}
+            onClick={() => setMobileView("map")}
+            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${mobileView === "map" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
+          >
+            <MapPin className="size-4" />
+            Carte
+          </button>
+          <button
+            type="button"
+            aria-pressed={mobileView === "list"}
+            onClick={() => setMobileView("list")}
+            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${mobileView === "list" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
+          >
+            <Store className="size-4" />
+            Restaurants ({nearbyRestaurants.length})
+          </button>
+        </div>
+      </nav>
     </div>
   );
 }

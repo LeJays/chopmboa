@@ -152,7 +152,7 @@ export function MarketplaceMap({
   }, [ready, restaurants, userLocation, selectedRestaurantId, onSelectRestaurant]);
 
   return (
-    <div className="relative h-[300px] w-full lg:h-full">
+    <div className="relative h-full min-h-[440px] w-full">
       <div ref={containerRef} className="h-full w-full" />
       <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border bg-background/95 px-3 py-2 text-xs shadow-sm">
         <span className="flex size-5 items-center justify-center rounded-full bg-orange-500 text-[10px] font-bold text-white">

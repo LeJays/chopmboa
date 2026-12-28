@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router";
 import { announceOrderSynced, listOfflineOrders, OFFLINE_QUEUE_EVENT, removeOfflineOrder, updateOfflineOrder, type OfflineOrder } from "@/lib/offline-orders";
 import { isTemporaryConnectionError, requestAction } from "@/lib/neon-actions";
 
 type DatabaseState = "checking" | "connected" | "unavailable";
 
 export function ConnectionStatus() {
+  const { pathname } = useLocation();
+  const isMarketplace = pathname === "/";
   const [online, setOnline] = useState(() => navigator.onLine);
   const [database, setDatabase] = useState<DatabaseState>("checking");
   const [queue, setQueue] = useState<OfflineOrder[]>([]);
@@ -103,7 +106,7 @@ export function ConnectionStatus() {
   const tone = !online || database === "unavailable" ? "border-red-300 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200" : pendingCount || syncing ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200" : "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200";
   const label = !online ? "Hors connexion" : database === "checking" ? "Vérification de la base…" : database === "unavailable" ? "Base indisponible" : syncing ? "Synchronisation…" : pendingCount ? `${pendingCount} commande(s) à synchroniser` : "Connecté à la base";
 
-  return <div className="fixed bottom-3 right-3 z-[80] max-w-[calc(100vw-1.5rem)]">
+  return <div className={`fixed right-3 z-[80] max-w-[calc(100vw-1.5rem)] ${isMarketplace ? "bottom-24 lg:bottom-3" : "bottom-3"}`}>
     <button type="button" className={`rounded-full border px-3 py-2 text-xs font-semibold shadow-lg ${tone}`} onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
       <span className="mr-2 inline-block size-2 rounded-full bg-current align-middle" />{label}
     </button>

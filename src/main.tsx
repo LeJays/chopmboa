@@ -194,9 +194,9 @@ createRoot(document.getElementById("root")!).render(
               <Route path="*" element={<NotFound />} />
             </Routes>
           </Suspense>
+          <ConnectionStatus />
       </BrowserRouter>
       <Toaster />
-      <ConnectionStatus />
     </RootErrorBoundary>
   </StrictMode>,
 );
