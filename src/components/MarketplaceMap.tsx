@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { MapPin, Navigation } from "lucide-react";
 import {
+  GeoJSONSource,
   LngLatBounds,
   Map as MapLibreMap,
   Marker,
   NavigationControl,
+  Popup,
 } from "maplibre-gl";
 import type { MarketplaceRestaurant } from "@/lib/api-client";
 import { MAP_ATTRIBUTION, MAP_STYLE_URL } from "@/lib/maplibre";
@@ -17,7 +20,15 @@ interface MarketplaceMapProps {
   restaurants: MarketplaceRestaurant[];
   userLocation: Coordinates | null;
   selectedRestaurantId: string | null;
+  selectionVersion: number;
   onSelectRestaurant: (id: string) => void;
+  onOpenRestaurant: (id: string) => void;
+  onRequestLocation: () => void;
+}
+
+interface RouteSummary {
+  distanceKm: number;
+  durationMin: number;
 }
 
 function restaurantCoordinates(
@@ -31,13 +42,27 @@ export function MarketplaceMap({
   restaurants,
   userLocation,
   selectedRestaurantId,
+  selectionVersion,
   onSelectRestaurant,
+  onOpenRestaurant,
+  onRequestLocation,
 }: MarketplaceMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const markersRef = useRef<Marker[]>([]);
   const fitKeyRef = useRef<string | null>(null);
+  const lastFocusedRestaurantRef = useRef<{ id: string; version: number } | null>(null);
+  const popupRef = useRef<Popup | null>(null);
   const [ready, setReady] = useState(false);
+  const [routeSummary, setRouteSummary] = useState<RouteSummary | null>(null);
+  const [routeLoading, setRouteLoading] = useState(false);
+  const [routeError, setRouteError] = useState(false);
+
+  const selectedRestaurant = restaurants.find((restaurant) => restaurant.id === selectedRestaurantId) ?? null;
+  const selectedCoordinates = selectedRestaurant ? restaurantCoordinates(selectedRestaurant) : null;
+  const directionsUrl = userLocation && selectedCoordinates
+    ? `https://www.google.com/maps/dir/?api=1&origin=${userLocation.latitude},${userLocation.longitude}&destination=${selectedCoordinates[1]},${selectedCoordinates[0]}&travelmode=driving`
+    : null;
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -70,6 +95,8 @@ export function MarketplaceMap({
       resizeObserver.disconnect();
       markersRef.current.forEach((marker) => marker.remove());
       markersRef.current = [];
+      popupRef.current?.remove();
+      popupRef.current = null;
       map.remove();
       mapRef.current = null;
     };
@@ -94,18 +121,29 @@ export function MarketplaceMap({
       element.type = "button";
       element.title = restaurant.name;
       element.setAttribute("aria-label", restaurant.name);
-      element.textContent = "R";
       Object.assign(element.style, {
-        width: "34px",
-        height: "34px",
+        width: selectedRestaurantId === restaurant.id ? "46px" : "42px",
+        height: selectedRestaurantId === restaurant.id ? "46px" : "42px",
         border: selectedRestaurantId === restaurant.id ? "3px solid white" : "2px solid white",
         borderRadius: "50%",
-        background: selectedRestaurantId === restaurant.id ? "#c2410c" : "#f97316",
+        background: "white",
         boxShadow: "0 2px 8px rgba(0,0,0,.3)",
         color: "white",
         cursor: "pointer",
         font: "700 13px system-ui, sans-serif",
+        padding: "0",
+        overflow: "hidden",
       });
+      if (restaurant.logoUrl) {
+        const image = document.createElement("img");
+        image.src = restaurant.logoUrl;
+        image.alt = "";
+        Object.assign(image.style, { width: "100%", height: "100%", objectFit: "cover", borderRadius: "50%" });
+        element.append(image);
+      } else {
+        element.textContent = "R";
+        element.style.background = selectedRestaurantId === restaurant.id ? "#c2410c" : "#f97316";
+      }
       element.addEventListener("click", () => onSelectRestaurant(restaurant.id));
       markersRef.current.push(
         new Marker({ element, anchor: "center" })
@@ -149,11 +187,186 @@ export function MarketplaceMap({
         map.fitBounds(bounds, { padding: 64, maxZoom: 14, duration: 500 });
       }
     }
-  }, [ready, restaurants, userLocation, selectedRestaurantId, onSelectRestaurant]);
+
+    const selectionChanged = selectedRestaurantId && (
+      lastFocusedRestaurantRef.current?.id !== selectedRestaurantId ||
+      lastFocusedRestaurantRef.current.version !== selectionVersion
+    );
+    if (selectionChanged) {
+      const selectedRestaurant = restaurants.find((restaurant) => restaurant.id === selectedRestaurantId);
+      const selectedCoordinates = selectedRestaurant && restaurantCoordinates(selectedRestaurant);
+      if (selectedRestaurant && selectedCoordinates) {
+        map.flyTo({ center: selectedCoordinates, zoom: Math.max(map.getZoom(), 14), duration: 450 });
+
+        const content = document.createElement("div");
+        content.className = "w-[min(260px,calc(100vw-5rem))] p-1 text-foreground";
+        const heading = document.createElement("div");
+        heading.className = "flex items-center gap-3";
+        if (selectedRestaurant.logoUrl) {
+          const image = document.createElement("img");
+          image.src = selectedRestaurant.logoUrl;
+          image.alt = "";
+          image.className = "size-11 shrink-0 rounded-xl border object-cover";
+          heading.append(image);
+        } else {
+          const fallback = document.createElement("span");
+          fallback.className = "flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-sm font-bold text-primary";
+          fallback.textContent = "R";
+          heading.append(fallback);
+        }
+        const details = document.createElement("div");
+        details.className = "min-w-0 flex-1";
+        const name = document.createElement("p");
+        name.className = "truncate text-sm font-semibold";
+        name.textContent = selectedRestaurant.name;
+        const address = document.createElement("p");
+        address.className = "mt-0.5 truncate text-xs text-muted-foreground";
+        address.textContent = selectedRestaurant.address || "Adresse non renseignée";
+        details.append(name, address);
+        heading.append(details);
+        content.append(heading);
+
+        const metadata = document.createElement("div");
+        metadata.className = "mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground";
+        const open = document.createElement("span");
+        open.className = selectedRestaurant.acceptingOrders ? "font-semibold text-emerald-700" : "font-semibold text-muted-foreground";
+        open.textContent = selectedRestaurant.acceptingOrders ? "Commandes ouvertes" : "Fermé";
+        metadata.append(open);
+        if (selectedRestaurant.averageRating != null && selectedRestaurant.reviewCount > 0) {
+          const rating = document.createElement("span");
+          rating.textContent = `★ ${selectedRestaurant.averageRating.toFixed(1)} · ${selectedRestaurant.reviewCount} avis`;
+          metadata.append(rating);
+        }
+        if (selectedRestaurant.deliveryEnabled) {
+          const delivery = document.createElement("span");
+          delivery.textContent = `Livraison · ${selectedRestaurant.deliveryEtaMin} min`;
+          metadata.append(delivery);
+        }
+        content.append(metadata);
+
+        const action = document.createElement("button");
+        action.type = "button";
+        action.className = "mt-3 flex h-9 w-full items-center justify-center rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground";
+        action.textContent = "Voir la fiche et le menu";
+        action.addEventListener("click", () => {
+          popupRef.current?.remove();
+          popupRef.current = null;
+          onOpenRestaurant(selectedRestaurant.id);
+        });
+        content.append(action);
+
+        popupRef.current?.remove();
+        popupRef.current = new Popup({ closeButton: true, closeOnClick: false, offset: 26, maxWidth: "290px" })
+          .setLngLat(selectedCoordinates)
+          .setDOMContent(content)
+          .addTo(map);
+      }
+      lastFocusedRestaurantRef.current = { id: selectedRestaurantId, version: selectionVersion };
+    }
+    if (!selectedRestaurantId) {
+      lastFocusedRestaurantRef.current = null;
+      popupRef.current?.remove();
+      popupRef.current = null;
+    }
+  }, [ready, restaurants, userLocation, selectedRestaurantId, selectionVersion, onSelectRestaurant, onOpenRestaurant]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !ready) return;
+    const sourceId = "marketplace-selected-route";
+    if (!map.getSource(sourceId)) {
+      map.addSource(sourceId, {
+        type: "geojson",
+        data: { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } },
+      });
+      map.addLayer({
+        id: "marketplace-selected-route-line",
+        type: "line",
+        source: sourceId,
+        paint: {
+          "line-color": "#ea580c",
+          "line-width": 5,
+          "line-opacity": 0.9,
+          "line-outline-color": "#ffffff",
+          "line-outline-width": 2,
+        },
+        layout: { "line-cap": "round", "line-join": "round" },
+      });
+    }
+
+    const source = map.getSource(sourceId) as GeoJSONSource;
+    const clearRoute = () => source.setData({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } });
+    if (!selectedCoordinates || !userLocation) {
+      clearRoute();
+      setRouteSummary(null);
+      setRouteLoading(false);
+      setRouteError(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setRouteLoading(true);
+    setRouteError(false);
+    setRouteSummary(null);
+    const origin = `${userLocation.longitude},${userLocation.latitude}`;
+    const destination = `${selectedCoordinates[0]},${selectedCoordinates[1]}`;
+    void fetch(`https://router.project-osrm.org/route/v1/driving/${origin};${destination}?overview=full&geometries=geojson`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Itinéraire indisponible");
+        return response.json() as Promise<{ code?: string; routes?: Array<{ distance: number; duration: number; geometry: { coordinates: [number, number][] } }> }>;
+      })
+      .then((result) => {
+        const route = result.routes?.[0];
+        if (result.code !== "Ok" || !route) throw new Error("Itinéraire indisponible");
+        source.setData({ type: "Feature", properties: {}, geometry: route.geometry });
+        setRouteSummary({ distanceKm: route.distance / 1000, durationMin: Math.max(1, Math.round(route.duration / 60)) });
+        const bounds = new LngLatBounds();
+        route.geometry.coordinates.forEach((point) => bounds.extend(point));
+        map.fitBounds(bounds, { padding: { top: 100, right: 70, bottom: 100, left: 70 }, maxZoom: 15, duration: 650 });
+      })
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        clearRoute();
+        setRouteError(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRouteLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [ready, selectedRestaurantId, selectedCoordinates?.[0], selectedCoordinates?.[1], userLocation?.latitude.toFixed(3), userLocation?.longitude.toFixed(3)]);
 
   return (
     <div className="relative h-full min-h-[440px] w-full">
       <div ref={containerRef} className="h-full w-full" />
+      {selectedRestaurant && selectedCoordinates && (
+        <div className="absolute left-3 right-3 top-3 z-10 flex items-center gap-3 rounded-2xl border bg-background/95 p-3 shadow-lg backdrop-blur sm:left-4 sm:right-auto sm:min-w-72">
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+            <MapPin className="size-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-semibold">{selectedRestaurant.name}</p>
+            <p className="text-xs text-muted-foreground">
+              {!userLocation
+                ? "Activez votre position pour calculer le trajet"
+                : routeLoading
+                  ? "Calcul de l’itinéraire…"
+                  : routeSummary
+                    ? `${routeSummary.distanceKm.toFixed(1)} km · environ ${routeSummary.durationMin} min`
+                    : routeError
+                      ? "Trajet indisponible pour le moment"
+                      : "Votre itinéraire"}
+            </p>
+          </div>
+          {!userLocation ? (
+            <button type="button" onClick={onRequestLocation} className="shrink-0 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground">Activer</button>
+          ) : directionsUrl ? (
+            <a href={directionsUrl} target="_blank" rel="noreferrer" className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground">
+              <Navigation className="size-3.5" /> Y aller
+            </a>
+          ) : null}
+        </div>
+      )}
       <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border bg-background/95 px-3 py-2 text-xs shadow-sm">
         <span className="flex size-5 items-center justify-center rounded-full bg-orange-500 text-[10px] font-bold text-white">
           R

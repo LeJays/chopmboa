@@ -3,10 +3,20 @@ import {
   ArrowRight,
   Bike,
   ChefHat,
+  CircleCheck,
   LocateFixed,
+  Loader2,
+  Minus,
   MapPin,
+  Navigation,
+  PackageCheck,
+  Phone,
+  Plus,
   Search,
+  ShoppingBag,
+  Star,
   Store,
+  Truck,
   Utensils,
   X,
 } from "lucide-react";
@@ -25,6 +35,8 @@ import {
   type MarketplaceRestaurant,
 } from "@/lib/api-client";
 import { formatFcfa } from "@/lib/chopmboa";
+import { api, useAction } from "@/lib/neon-actions";
+import { toast } from "sonner";
 import logo from "@/assets/logo.svg";
 import { MarketplaceMap } from "@/components/MarketplaceMap";
 
@@ -40,6 +52,10 @@ interface DishSuggestion {
 }
 
 const NEARBY_RADIUS_KM = 25;
+
+type MarketplaceMode = "all" | "open" | "delivery" | "pickup";
+type BasketLine = { restaurantId: string; itemId: string; quantity: number };
+type MarketplaceOrder = { id: string; orderNumber: string; totalFcfa: number; restaurant: MarketplaceRestaurant; orderType: "delivery" | "takeout"; paymentMethod: "cash" | "mobile_money" };
 
 function normalize(value: string) {
   return value
@@ -115,12 +131,31 @@ export default function Landing() {
   const [selectedRestaurantId, setSelectedRestaurantId] = useState<
     string | null
   >(null);
+  const [mapSelectionVersion, setMapSelectionVersion] = useState(0);
   const [menuRestaurant, setMenuRestaurant] =
     useState<MarketplaceRestaurant | null>(null);
+  const [marketplaceMode, setMarketplaceMode] = useState<MarketplaceMode>("all");
+  const [basket, setBasket] = useState<BasketLine[]>([]);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [orderDialogOpen, setOrderDialogOpen] = useState(false);
+  const [orderMode, setOrderMode] = useState<"delivery" | "takeout">("delivery");
+  const [customerName, setCustomerName] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [deliveryAddress, setDeliveryAddress] = useState("");
+  const [deliveryNote, setDeliveryNote] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState<"cash" | "mobile_money">("cash");
+  const [checkoutPending, setCheckoutPending] = useState(false);
+  const [placedOrder, setPlacedOrder] = useState<MarketplaceOrder | null>(null);
+  const [orderStatus, setOrderStatus] = useState<string>("pending");
+  const [orderReview, setOrderReview] = useState<{ rating: number; comment: string | null } | null>(null);
+  const [reviewRating, setReviewRating] = useState(0);
+  const [reviewComment, setReviewComment] = useState("");
+  const [reviewPending, setReviewPending] = useState(false);
+  const createOrder = useAction(api.orders.create);
   const searchRef = useRef<HTMLInputElement>(null);
   const locationRequestInFlight = useRef(false);
 
-  const selectMapRestaurant = useCallback((id: string) => {
+  const openRestaurantFromMap = useCallback((id: string) => {
     setSelectedRestaurantId(id);
     setMobileView("list");
   }, []);
@@ -186,6 +221,18 @@ export default function Landing() {
     );
   }, []);
 
+  const selectMapRestaurant = useCallback((id: string) => {
+    setSelectedRestaurantId(id);
+    setMapSelectionVersion((version) => version + 1);
+  }, []);
+
+  const showRestaurantRoute = useCallback((id: string) => {
+    setSelectedRestaurantId(id);
+    setMapSelectionVersion((version) => version + 1);
+    setMobileView("map");
+    if (!location) locateUser(true);
+  }, [location, locateUser]);
+
   useEffect(() => {
     void loadMarketplace();
   }, [loadMarketplace]);
@@ -193,10 +240,11 @@ export default function Landing() {
   useEffect(() => {
     if (!locationTracking) return;
     const intervalId = window.setInterval(() => {
-      if (document.visibilityState === "visible") locateUser();
+      const mapVisible = mobileView === "map" || window.matchMedia("(min-width: 1024px)").matches;
+      if (document.visibilityState === "visible" && mapVisible) locateUser();
     }, 2_000);
     return () => window.clearInterval(intervalId);
-  }, [locationTracking, locateUser]);
+  }, [locationTracking, locateUser, mobileView]);
 
   const nearbyRestaurants = useMemo(() => {
     const cityQuery = normalize(city.trim());
@@ -238,9 +286,130 @@ export default function Landing() {
     });
   }, [restaurants, location, city, query, showAllRestaurants]);
 
+  const visibleRestaurants = useMemo(
+    () => nearbyRestaurants.filter(({ restaurant }) => {
+      if (marketplaceMode === "open") return restaurant.acceptingOrders;
+      if (marketplaceMode === "delivery") return restaurant.acceptingOrders && restaurant.deliveryEnabled;
+      if (marketplaceMode === "pickup") return restaurant.acceptingOrders && restaurant.pickupEnabled;
+      return true;
+    }),
+    [nearbyRestaurants, marketplaceMode],
+  );
+
+  const basketRestaurant = basket.length
+    ? restaurants.find((restaurant) => restaurant.id === basket[0].restaurantId) ?? null
+    : null;
+  const basketItems = basket.flatMap((line) => {
+    const restaurant = restaurants.find((candidate) => candidate.id === line.restaurantId);
+    const item = restaurant?.menuItems.find((candidate) => candidate.id === line.itemId);
+    return item && restaurant ? [{ ...line, item, restaurant }] : [];
+  });
+  const basketCount = basket.reduce((count, line) => count + line.quantity, 0);
+  const basketSubtotal = basketItems.reduce((sum, line) => sum + line.item.priceFcfa * line.quantity, 0);
+  const deliveryFee = orderMode === "delivery" ? basketRestaurant?.deliveryFeeFcfa ?? 0 : 0;
+  const basketTotal = basketSubtotal + deliveryFee;
+
+  const addToBasket = (restaurant: MarketplaceRestaurant, item: MarketplaceMenuItem) => {
+    if (!restaurant.acceptingOrders) {
+      toast.error("Ce restaurant ne prend pas de commandes actuellement.");
+      return;
+    }
+    if (!restaurant.deliveryEnabled && !restaurant.pickupEnabled) {
+      toast.error("Ce restaurant ne propose pas encore de commande en ligne.");
+      return;
+    }
+    if (basket.length && basket[0].restaurantId !== restaurant.id) {
+      setBasket([{ restaurantId: restaurant.id, itemId: item.id, quantity: 1 }]);
+      toast.info(`Panier remplacé par une commande de ${restaurant.name}.`);
+      return;
+    }
+    setBasket((current) => {
+      const existing = current.find((line) => line.itemId === item.id);
+      return existing
+        ? current.map((line) => line.itemId === item.id ? { ...line, quantity: line.quantity + 1 } : line)
+        : [...current, { restaurantId: restaurant.id, itemId: item.id, quantity: 1 }];
+    });
+  };
+
+  const changeBasketQuantity = (itemId: string, delta: number) => {
+    setBasket((current) => current
+      .map((line) => line.itemId === itemId ? { ...line, quantity: line.quantity + delta } : line)
+      .filter((line) => line.quantity > 0));
+  };
+
+  const submitMarketplaceOrder = async () => {
+    if (!basketRestaurant || basketItems.length === 0 || !customerName.trim()) return;
+    if (orderMode === "delivery" && !deliveryAddress.trim()) {
+      toast.error("Indique l’adresse de livraison.");
+      return;
+    }
+    setCheckoutPending(true);
+    try {
+      const result = await createOrder({
+        restaurantId: basketRestaurant.id,
+        orderType: orderMode,
+        customerName: customerName.trim(),
+        customerPhone: customerPhone.trim() || undefined,
+        deliveryAddress: orderMode === "delivery" ? deliveryAddress.trim() : undefined,
+        deliveryNote: deliveryNote.trim() || undefined,
+        paymentMethod,
+        items: basketItems.map(({ item, quantity }) => ({ menuItemId: item.id, quantity })),
+      }) as { id: string; order_number: string; total_fcfa: number; payment_method: "cash" | "mobile_money" };
+      setPlacedOrder({ id: result.id, orderNumber: result.order_number, totalFcfa: Number(result.total_fcfa), restaurant: basketRestaurant, orderType: orderMode, paymentMethod: result.payment_method });
+      setOrderDialogOpen(true);
+      setOrderStatus("pending");
+      setOrderReview(null);
+      setReviewRating(0);
+      setReviewComment("");
+      setBasket([]);
+      setCheckoutOpen(false);
+      setMenuRestaurant(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "La commande n’a pas pu être envoyée.");
+    } finally {
+      setCheckoutPending(false);
+    }
+  };
+
+  const submitReview = async () => {
+    if (!placedOrder || reviewRating < 1 || reviewPending) return;
+    setReviewPending(true);
+    try {
+      await apiClient.reviewMarketplaceOrder({ orderId: placedOrder.id, rating: reviewRating, comment: reviewComment.trim() });
+      setOrderReview({ rating: reviewRating, comment: reviewComment.trim() || null });
+      toast.success("Merci pour ton avis !");
+      void loadMarketplace();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Impossible d’enregistrer cet avis.");
+    } finally {
+      setReviewPending(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!placedOrder) return;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const current = await apiClient.marketplaceOrder(placedOrder.id);
+        if (!active) return;
+        setOrderStatus(current.status);
+        setOrderReview(current.review);
+      } catch { /* Le suivi réessaiera au prochain cycle. */ }
+    };
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 8_000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [placedOrder?.id]);
+
+  useEffect(() => {
+    if (mobileView !== "list" || !selectedRestaurantId) return;
+    document.getElementById(`restaurant-${selectedRestaurantId}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [mobileView, selectedRestaurantId]);
+
   const suggestions = useMemo<DishSuggestion[]>(() => {
     const search = normalize(query.trim());
-    return nearbyRestaurants
+    return visibleRestaurants
       .flatMap(({ restaurant, distance }) =>
         restaurant.menuItems
           .filter(
@@ -252,7 +421,7 @@ export default function Landing() {
           .map((item) => ({ item, restaurant, distance })),
       )
       .slice(0, 7);
-  }, [nearbyRestaurants, query]);
+  }, [visibleRestaurants, query]);
 
   const selectSuggestion = (suggestion: DishSuggestion) => {
     setQuery(suggestion.item.name);
@@ -471,7 +640,7 @@ export default function Landing() {
               <p className="mt-0.5 text-xs text-muted-foreground sm:mt-1 sm:text-sm">
                 {loading
                   ? "Chargement des restaurants et des menus…"
-                  : `${nearbyRestaurants.length} restaurant${nearbyRestaurants.length > 1 ? "s" : ""} trouvé${nearbyRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
+                  : `${visibleRestaurants.length} restaurant${visibleRestaurants.length > 1 ? "s" : ""} trouvé${visibleRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -489,6 +658,25 @@ export default function Landing() {
                 </Button>
               )}
             </div>
+          </div>
+
+          <div className="mb-3 flex gap-2 overflow-x-auto pb-1 sm:mb-4" role="group" aria-label="Filtrer les restaurants">
+            {([
+              ["all", "Tout"],
+              ["open", "Commandes ouvertes"],
+              ["delivery", "Livraison"],
+              ["pickup", "Retrait"],
+            ] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={marketplaceMode === value}
+                onClick={() => setMarketplaceMode(value)}
+                className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${marketplaceMode === value ? "border-primary bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:border-primary/40 hover:text-foreground"}`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
           {loadError && (
@@ -511,10 +699,13 @@ export default function Landing() {
           <div className="grid gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)]">
             <div className={`${mobileView === "map" ? "block" : "hidden"} order-1 h-[min(76dvh,820px)] min-h-[500px] overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-20 lg:block lg:h-[calc(100vh-6rem)] lg:min-h-[620px]`}>
               <MarketplaceMap
-                restaurants={nearbyRestaurants.map((result) => result.restaurant)}
+                restaurants={visibleRestaurants.map((result) => result.restaurant)}
                 userLocation={location}
                 selectedRestaurantId={selectedRestaurantId}
+                selectionVersion={mapSelectionVersion}
                 onSelectRestaurant={selectMapRestaurant}
+                onOpenRestaurant={openRestaurantFromMap}
+                onRequestLocation={() => locateUser(true)}
               />
             </div>
 
@@ -528,9 +719,9 @@ export default function Landing() {
                     />
                   ))}
                 </div>
-              ) : nearbyRestaurants.length > 0 ? (
+              ) : visibleRestaurants.length > 0 ? (
                 <div className="grid gap-3">
-                  {nearbyRestaurants.map(({ restaurant, distance }) => {
+                  {visibleRestaurants.map(({ restaurant, distance }) => {
                     const queryText = normalize(query.trim());
                     const matchingDishes = queryText
                       ? restaurant.menuItems.filter(
@@ -549,8 +740,6 @@ export default function Landing() {
                       <article
                         key={restaurant.id}
                         id={`restaurant-${restaurant.id}`}
-                        onMouseEnter={() => setSelectedRestaurantId(restaurant.id)}
-                        onMouseLeave={() => setSelectedRestaurantId(null)}
                         className={`rounded-2xl border bg-card p-3 shadow-sm transition-all sm:p-4 ${selected ? "border-primary/50 ring-2 ring-primary/10" : "hover:border-primary/30 hover:shadow-md"}`}
                       >
                         <div className="flex items-start gap-3">
@@ -570,6 +759,17 @@ export default function Landing() {
                                     {restaurant.address || "Adresse non renseignée"}
                                   </span>
                                 </p>
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${restaurant.acceptingOrders ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}>
+                                    {restaurant.acceptingOrders ? "Commandes ouvertes" : "Fermé"}
+                                  </span>
+                                  {restaurant.averageRating != null && restaurant.reviewCount > 0 ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                                      <Star className="size-3 fill-amber-400 text-amber-500" /> {restaurant.averageRating.toFixed(1)}
+                                      <span className="font-normal text-muted-foreground">({restaurant.reviewCount})</span>
+                                    </span>
+                                  ) : <span className="text-[10px] text-muted-foreground">Sans avis</span>}
+                                </div>
                               </div>
                               {distance != null && (
                                 <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-semibold text-primary">
@@ -586,26 +786,25 @@ export default function Landing() {
                           </p>
                         )}
 
+                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground sm:mt-3 sm:text-xs">
+                          {restaurant.deliveryEnabled && <span className="inline-flex items-center gap-1"><Truck className="size-3" /> Livraison · {restaurant.deliveryEtaMin} min · {restaurant.deliveryFeeFcfa ? formatFcfa(restaurant.deliveryFeeFcfa) : "gratuite"}</span>}
+                          {restaurant.pickupEnabled && <span className="inline-flex items-center gap-1"><PackageCheck className="size-3" /> Retrait</span>}
+                        </div>
+
                         <div className="mt-2 space-y-2 sm:mt-3">
                           {matchingItems.length > 0 ? (
                             matchingItems.map((item) => (
-                              <button
+                              <div
                                 key={item.id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedRestaurantId(restaurant.id);
-                                  setMenuRestaurant(restaurant);
-                                }}
-                                className="flex w-full items-center justify-between gap-3 rounded-xl bg-muted/60 px-3 py-2 text-left transition-colors hover:bg-primary/10"
+                                className="flex w-full items-center gap-2 rounded-xl bg-muted/60 px-2 py-1.5"
                               >
-                                <span className="flex min-w-0 items-center gap-2 text-sm">
-                                  <ChefHat className="size-4 shrink-0 text-primary" />
-                                  <span className="truncate">{item.name}</span>
-                                </span>
-                                <span className="shrink-0 text-sm font-semibold">
-                                  {formatFcfa(item.priceFcfa)}
-                                </span>
-                              </button>
+                                {item.imageUrl ? <img src={item.imageUrl} alt="" className="size-9 shrink-0 rounded-lg object-cover" /> : <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><ChefHat className="size-4" /></span>}
+                                <button type="button" onClick={() => setMenuRestaurant(restaurant)} className="min-w-0 flex-1 text-left">
+                                  <span className="block truncate text-xs font-medium">{item.name}</span>
+                                  <span className="text-[11px] font-semibold">{formatFcfa(item.priceFcfa)}</span>
+                                </button>
+                                <Button type="button" size="icon" variant="outline" className="size-8 shrink-0 rounded-full" aria-label={`Ajouter ${item.name} au panier`} disabled={!restaurant.acceptingOrders} onClick={() => addToBasket(restaurant, item)}><Plus className="size-4" /></Button>
+                              </div>
                             ))
                           ) : (
                             <p className="text-sm text-muted-foreground">
@@ -619,14 +818,10 @@ export default function Landing() {
                             {restaurant.menuItems.length} plat
                             {restaurant.menuItems.length > 1 ? "s" : ""} au menu
                           </span>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setMenuRestaurant(restaurant)}
-                          >
-                            Voir le menu <ArrowRight className="size-3.5" />
-                          </Button>
+                          <div className="flex items-center gap-1">
+                            <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => showRestaurantRoute(restaurant.id)}><Navigation className="size-3.5" /> Itinéraire</Button>
+                            <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => setMenuRestaurant(restaurant)}>Menu <ArrowRight className="size-3.5" /></Button>
+                          </div>
                         </div>
                       </article>
                     );
@@ -698,7 +893,7 @@ export default function Landing() {
           if (!open) setMenuRestaurant(null);
         }}
       >
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
           {activeRestaurant && (
             <>
               <DialogHeader>
@@ -719,6 +914,12 @@ export default function Landing() {
                     {activeRestaurant.description}
                   </p>
                 )}
+                <div className="flex flex-wrap items-center gap-2 pt-2 text-xs">
+                  <span className={`rounded-full px-2.5 py-1 font-semibold ${activeRestaurant.acceptingOrders ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}>{activeRestaurant.acceptingOrders ? "Commandes ouvertes" : "Fermé"}</span>
+                  {activeRestaurant.averageRating != null && activeRestaurant.reviewCount > 0 && <span className="inline-flex items-center gap-1"><Star className="size-3.5 fill-amber-400 text-amber-500" />{activeRestaurant.averageRating.toFixed(1)} · {activeRestaurant.reviewCount} avis</span>}
+                  {activeRestaurant.deliveryEnabled && <span className="text-muted-foreground">Livraison {activeRestaurant.deliveryEtaMin} min · {activeRestaurant.deliveryFeeFcfa ? formatFcfa(activeRestaurant.deliveryFeeFcfa) : "gratuite"}</span>}
+                </div>
+                {activeRestaurant.phone && <a href={`tel:${activeRestaurant.phone}`} className="inline-flex items-center gap-1 pt-1 text-xs font-medium text-primary"><Phone className="size-3.5" /> Contacter le restaurant · {activeRestaurant.phone}</a>}
               </DialogHeader>
               <div className="divide-y rounded-xl border">
                 {activeRestaurant.menuItems.length > 0 ? (
@@ -749,6 +950,9 @@ export default function Landing() {
                       <span className="shrink-0 text-sm font-semibold">
                         {formatFcfa(item.priceFcfa)}
                       </span>
+                      <Button type="button" size="icon" variant="outline" className="size-9 shrink-0 rounded-full" aria-label={`Ajouter ${item.name} au panier`} disabled={!activeRestaurant.acceptingOrders} onClick={() => addToBasket(activeRestaurant, item)}>
+                        <Plus className="size-4" />
+                      </Button>
                     </div>
                   ))
                 ) : (
@@ -761,6 +965,110 @@ export default function Landing() {
           )}
         </DialogContent>
       </Dialog>
+
+      <Dialog open={checkoutOpen} onOpenChange={setCheckoutOpen}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Finaliser ma commande</DialogTitle>
+            <DialogDescription>{basketRestaurant?.name} · {basketCount} article{basketCount > 1 ? "s" : ""}</DialogDescription>
+          </DialogHeader>
+          {basketRestaurant && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-2 rounded-xl bg-muted/50 p-1">
+                {basketRestaurant.deliveryEnabled && <button type="button" onClick={() => setOrderMode("delivery")} className={`rounded-lg px-3 py-2 text-sm font-semibold ${orderMode === "delivery" ? "bg-background shadow-sm" : "text-muted-foreground"}`}><Truck className="mr-1.5 inline size-4" />Livraison</button>}
+                {basketRestaurant.pickupEnabled && <button type="button" onClick={() => setOrderMode("takeout")} className={`rounded-lg px-3 py-2 text-sm font-semibold ${orderMode === "takeout" ? "bg-background shadow-sm" : "text-muted-foreground"}`}><PackageCheck className="mr-1.5 inline size-4" />Retrait</button>}
+              </div>
+
+              <div className="space-y-2">
+                {basketItems.map(({ item, quantity }) => (
+                  <div key={item.id} className="flex items-center gap-3 rounded-xl border p-2.5">
+                    <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{item.name}</p><p className="text-xs text-muted-foreground">{formatFcfa(item.priceFcfa)}</p></div>
+                    <div className="flex items-center gap-1.5">
+                      <Button type="button" size="icon" variant="outline" className="size-8" aria-label={`Retirer un ${item.name}`} onClick={() => changeBasketQuantity(item.id, -1)}><Minus className="size-3.5" /></Button>
+                      <span className="w-5 text-center text-sm font-semibold">{quantity}</span>
+                      <Button type="button" size="icon" variant="outline" className="size-8" aria-label={`Ajouter un ${item.name}`} onClick={() => changeBasketQuantity(item.id, 1)}><Plus className="size-3.5" /></Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5"><label htmlFor="marketplace-customer-name" className="text-xs font-medium">Ton nom *</label><Input id="marketplace-customer-name" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Nom complet" /></div>
+                <div className="space-y-1.5"><label htmlFor="marketplace-customer-phone" className="text-xs font-medium">Téléphone *</label><Input id="marketplace-customer-phone" autoComplete="tel" inputMode="tel" value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="+237 6…" /></div>
+              </div>
+              {orderMode === "delivery" && <div className="space-y-1.5"><label htmlFor="marketplace-delivery-address" className="text-xs font-medium">Adresse de livraison *</label><Input id="marketplace-delivery-address" autoComplete="street-address" value={deliveryAddress} onChange={(event) => setDeliveryAddress(event.target.value)} placeholder="Quartier, rue, repère" /></div>}
+              <div className="space-y-1.5"><label htmlFor="marketplace-order-note" className="text-xs font-medium">Précision pour le restaurant (facultatif)</label><Input id="marketplace-order-note" value={deliveryNote} onChange={(event) => setDeliveryNote(event.target.value)} placeholder="Repère, cuisson, consigne…" /></div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-medium">Mode de paiement</p>
+                <div className="grid grid-cols-2 gap-2">
+                  {basketRestaurant.cashActive && <button type="button" onClick={() => setPaymentMethod("cash")} className={`rounded-xl border p-3 text-sm font-semibold ${paymentMethod === "cash" ? "border-primary bg-primary/5 text-primary" : "text-muted-foreground"}`}>Espèces</button>}
+                  {(basketRestaurant.momoActive || basketRestaurant.omActive) && <button type="button" onClick={() => setPaymentMethod("mobile_money")} className={`rounded-xl border p-3 text-sm font-semibold ${paymentMethod === "mobile_money" ? "border-primary bg-primary/5 text-primary" : "text-muted-foreground"}`}>Mobile Money</button>}
+                </div>
+                {paymentMethod === "mobile_money" && <div className="rounded-xl bg-muted/50 p-3 text-xs">
+                  {basketRestaurant.momoActive && basketRestaurant.momoNumber && <p><strong>MTN MoMo :</strong> {basketRestaurant.momoNumber}{basketRestaurant.momoName ? ` · ${basketRestaurant.momoName}` : ""}</p>}
+                  {basketRestaurant.omActive && basketRestaurant.omNumber && <p className="mt-1"><strong>Orange Money :</strong> {basketRestaurant.omNumber}{basketRestaurant.omName ? ` · ${basketRestaurant.omName}` : ""}</p>}
+                  {basketRestaurant.paymentInstructions && <p className="mt-2 text-muted-foreground">{basketRestaurant.paymentInstructions}</p>}
+                </div>}
+              </div>
+
+              <div className="space-y-1 rounded-xl bg-muted/50 p-3 text-sm">
+                <div className="flex justify-between text-muted-foreground"><span>Sous-total</span><span>{formatFcfa(basketSubtotal)}</span></div>
+                {orderMode === "delivery" && <div className="flex justify-between text-muted-foreground"><span>Livraison</span><span>{deliveryFee ? formatFcfa(deliveryFee) : "Gratuite"}</span></div>}
+                <div className="mt-2 flex justify-between border-t pt-2 font-bold"><span>Total</span><span>{formatFcfa(basketTotal)}</span></div>
+              </div>
+              <Button type="button" className="h-11 w-full" disabled={checkoutPending || !customerName.trim() || !customerPhone.trim() || (orderMode === "delivery" && !deliveryAddress.trim()) || (!basketRestaurant.cashActive && !basketRestaurant.momoActive && !basketRestaurant.omActive)} onClick={() => void submitMarketplaceOrder()}>
+                {checkoutPending ? <Loader2 className="mr-2 size-4 animate-spin" /> : <ShoppingBag className="mr-2 size-4" />}
+                Confirmer · {formatFcfa(basketTotal)}
+              </Button>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={placedOrder != null && orderDialogOpen} onOpenChange={setOrderDialogOpen}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
+          {placedOrder && (
+            <>
+              <DialogHeader className="items-center text-center">
+                <div className="flex size-14 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-600"><CircleCheck className="size-8" /></div>
+                <DialogTitle className="mt-2">Commande envoyée</DialogTitle>
+                <DialogDescription>{placedOrder.restaurant.name} · {placedOrder.orderNumber}</DialogDescription>
+              </DialogHeader>
+              <div className="space-y-3 rounded-xl border bg-card p-4">
+                <div className="flex items-center justify-between gap-3"><span className="text-sm text-muted-foreground">État</span><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${orderStatus === "cancelled" ? "bg-destructive/10 text-destructive" : "bg-primary/10 text-primary"}`}>{({ pending: "Reçue par le restaurant", confirmed: "Confirmée", in_kitchen: "En préparation", ready: placedOrder.orderType === "delivery" ? "Prête à livrer" : "Prête à retirer", out_for_delivery: "En livraison", delivered: "Livrée", served: "Retirée", cancelled: "Annulée" } as Record<string, string>)[orderStatus] ?? "En attente"}</span></div>
+                <div className="flex justify-between text-sm"><span className="text-muted-foreground">Total</span><strong>{formatFcfa(placedOrder.totalFcfa)}</strong></div>
+                <p className="text-xs text-muted-foreground">Mise à jour automatique du statut de la commande.</p>
+              </div>
+              {placedOrder.paymentMethod === "mobile_money" && <div className="rounded-xl bg-muted/50 p-3 text-xs text-muted-foreground">
+                {placedOrder.restaurant.momoActive && placedOrder.restaurant.momoNumber && <p><strong>MTN MoMo :</strong> {placedOrder.restaurant.momoNumber}{placedOrder.restaurant.momoName ? ` · ${placedOrder.restaurant.momoName}` : ""}</p>}
+                {placedOrder.restaurant.omActive && placedOrder.restaurant.omNumber && <p className="mt-1"><strong>Orange Money :</strong> {placedOrder.restaurant.omNumber}{placedOrder.restaurant.omName ? ` · ${placedOrder.restaurant.omName}` : ""}</p>}
+                {placedOrder.restaurant.paymentInstructions && <p className="mt-2">{placedOrder.restaurant.paymentInstructions}</p>}
+              </div>}
+              {orderStatus === "delivered" || orderStatus === "served" ? orderReview ? (
+                <div className="rounded-xl bg-primary/5 p-4 text-center"><p className="font-semibold">Merci pour ton avis</p><div className="mt-1 flex justify-center gap-1">{Array.from({ length: orderReview.rating }).map((_, index) => <Star key={index} className="size-4 fill-amber-400 text-amber-500" />)}</div>{orderReview.comment && <p className="mt-2 text-sm text-muted-foreground">{orderReview.comment}</p>}</div>
+              ) : (
+                <div className="space-y-3 rounded-xl border p-4"><div><p className="font-semibold">Comment s’est passée ta commande ?</p><p className="text-xs text-muted-foreground">Ton avis vérifié aidera les prochains clients.</p></div><div className="flex gap-1" role="group" aria-label="Note de 1 à 5 étoiles">{Array.from({ length: 5 }).map((_, index) => <button key={index} type="button" aria-label={`${index + 1} étoile${index ? "s" : ""}`} aria-pressed={reviewRating === index + 1} onClick={() => setReviewRating(index + 1)}><Star className={`size-7 ${index < reviewRating ? "fill-amber-400 text-amber-500" : "text-muted-foreground/40"}`} /></button>)}</div><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} maxLength={800} placeholder="Un commentaire (facultatif)" className="min-h-20 w-full resize-y rounded-lg border bg-background p-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" /><Button type="button" className="w-full" disabled={reviewRating < 1 || reviewPending} onClick={() => void submitReview()}>{reviewPending && <Loader2 className="mr-2 size-4 animate-spin" />}Publier mon avis</Button></div>
+              ) : (
+                <div className="rounded-xl bg-muted/50 p-3 text-center text-xs text-muted-foreground">{orderStatus === "cancelled" ? "Cette commande a été annulée." : "Tu pourras noter le restaurant une fois la commande livrée ou retirée."}</div>
+              )}
+              <Button type="button" variant="outline" className="w-full" onClick={() => setOrderDialogOpen(false)}>Continuer à explorer</Button>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {basketCount > 0 && basketRestaurant && (
+        <div className="fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-50 lg:bottom-4">
+          <Button type="button" className="mx-auto flex h-12 w-full max-w-lg items-center justify-between rounded-2xl px-4 shadow-xl" onClick={() => { setOrderMode(basketRestaurant.deliveryEnabled ? "delivery" : "takeout"); setPaymentMethod(basketRestaurant.cashActive ? "cash" : "mobile_money"); setCheckoutOpen(true); }}>
+            <span className="flex items-center gap-2"><ShoppingBag className="size-4" /> Panier · {basketCount} article{basketCount > 1 ? "s" : ""}</span>
+            <span>{formatFcfa(basketTotal)}</span>
+          </Button>
+        </div>
+      )}
+      {placedOrder && !orderDialogOpen && (
+        <Button type="button" variant="secondary" className={`fixed right-3 z-50 rounded-full shadow-lg ${basketCount > 0 ? "bottom-[calc(10rem+env(safe-area-inset-bottom))] lg:bottom-20" : "bottom-[calc(5.25rem+env(safe-area-inset-bottom))] lg:bottom-4"}`} onClick={() => setOrderDialogOpen(true)}><PackageCheck className="mr-2 size-4" />Suivre {placedOrder.orderNumber}</Button>
+      )}
 
       <nav
         aria-label="Navigation du marketplace"
@@ -784,7 +1092,7 @@ export default function Landing() {
             className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${mobileView === "list" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
           >
             <Store className="size-4" />
-            Restaurants ({nearbyRestaurants.length})
+            Restaurants ({visibleRestaurants.length})
           </button>
         </div>
       </nav>

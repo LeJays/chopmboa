@@ -20,8 +20,25 @@ export interface MarketplaceRestaurant {
   description: string | null;
   address: string | null;
   logoUrl: string | null;
+  phone: string | null;
+  landmark: string | null;
   latitude: number | null;
   longitude: number | null;
+  acceptingOrders: boolean;
+  deliveryEnabled: boolean;
+  pickupEnabled: boolean;
+  deliveryFeeFcfa: number;
+  deliveryEtaMin: number;
+  cashActive: boolean;
+  momoActive: boolean;
+  omActive: boolean;
+  paymentInstructions: string | null;
+  momoNumber: string | null;
+  momoName: string | null;
+  omNumber: string | null;
+  omName: string | null;
+  averageRating: number | null;
+  reviewCount: number;
   menuItems: MarketplaceMenuItem[];
 }
 
@@ -61,6 +78,20 @@ async function request<T>(path: string, init?: RequestInit, retrySafe = false): 
 
 export const apiClient = {
   marketplace: () => request<MarketplaceRestaurant[]>("/api/marketplace", undefined, true),
+  marketplaceOrder: (id: string) => request<{
+    id: string;
+    order_number: string;
+    status: string;
+    order_type: "delivery" | "takeout";
+    total_fcfa: number;
+    payment_method: string;
+    restaurant_name: string;
+    review: { rating: number; comment: string | null } | null;
+  }>(`/api/marketplace/orders/${encodeURIComponent(id)}`, undefined, true),
+  reviewMarketplaceOrder: (data: { orderId: string; rating: number; comment: string }) => request<{ ok: true }>("/api/marketplace/reviews", {
+    method: "POST",
+    body: JSON.stringify(data),
+  }),
   me: async () => {
     try {
       const result = await request<{ user: SessionUser | null }>("/api/auth/me", undefined, true);

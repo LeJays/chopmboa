@@ -605,6 +605,11 @@ export function createApp(
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS om_name TEXT`,
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS cash_active BOOLEAN DEFAULT true`,
       `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS payment_instructions TEXT`,
+      `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS accepting_orders BOOLEAN NOT NULL DEFAULT true`,
+      `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_enabled BOOLEAN NOT NULL DEFAULT true`,
+      `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS pickup_enabled BOOLEAN NOT NULL DEFAULT true`,
+      `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_fee_fcfa INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_eta_min INTEGER NOT NULL DEFAULT 45`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS waiter_id UUID`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS waiter_name TEXT`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS waiter_avatar TEXT`,
@@ -612,6 +617,17 @@ export function createApp(
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_address TEXT`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_request_id UUID`,
+      `ALTER TYPE order_type ADD VALUE IF NOT EXISTS 'takeout'`,
+      `CREATE TABLE IF NOT EXISTS marketplace_reviews (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        order_id UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+        restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+        customer_name TEXT NOT NULL,
+        rating SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+        comment TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS marketplace_reviews_restaurant_created_idx ON marketplace_reviews(restaurant_id, created_at DESC)`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS max_users_per_restaurant INTEGER`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS features JSONB NOT NULL DEFAULT '[]'::jsonb`,
       `ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true`,
@@ -1020,6 +1036,8 @@ export function createApp(
                 r.momo_active, r.momo_number, r.momo_name,
                 r.om_active, r.om_number, r.om_name,
                 r.cash_active, r.payment_instructions,
+                r.accepting_orders, r.delivery_enabled, r.pickup_enabled,
+                r.delivery_fee_fcfa, r.delivery_eta_min,
                 (r.owner_id = $1::uuid) as is_owner
          FROM restaurants r
          WHERE (r.owner_id = $1::uuid OR r.id IN (
@@ -1262,10 +1280,28 @@ export function createApp(
   app.get("/api/marketplace", async (c) => {
     type MarketplaceRow = {
       restaurantId: string;
+      ownerId: string;
       restaurantName: string;
       restaurantDescription: string | null;
       restaurantAddress: string | null;
       restaurantLogoUrl: string | null;
+      restaurantPhone: string | null;
+      restaurantLandmark: string | null;
+      acceptingOrders: boolean;
+      deliveryEnabled: boolean;
+      pickupEnabled: boolean;
+      deliveryFeeFcfa: number | string;
+      deliveryEtaMin: number | string;
+      cashActive: boolean;
+      momoActive: boolean;
+      omActive: boolean;
+      paymentInstructions: string | null;
+      momoNumber: string | null;
+      momoName: string | null;
+      omNumber: string | null;
+      omName: string | null;
+      averageRating: number | string | null;
+      reviewCount: number | string;
       latitude: number | string | null;
       longitude: number | string | null;
       menuItemId: string | null;
@@ -1275,16 +1311,29 @@ export function createApp(
       menuItemImageUrl: string | null;
     };
     const rows = await sql<MarketplaceRow[]>(
-      `SELECT r.id AS "restaurantId", r.name AS "restaurantName",
+      `SELECT r.id AS "restaurantId", r.owner_id AS "ownerId", r.name AS "restaurantName",
               r.description AS "restaurantDescription", r.address AS "restaurantAddress",
-              CASE WHEN length(r.logo_url) <= 4000 THEN r.logo_url ELSE NULL END AS "restaurantLogoUrl",
+              CASE WHEN ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY m.name NULLS FIRST, m.id) = 1
+                   AND length(r.logo_url) <= 160000 THEN r.logo_url ELSE NULL END AS "restaurantLogoUrl",
+              r.phone AS "restaurantPhone", r.landmark AS "restaurantLandmark",
+              r.accepting_orders AS "acceptingOrders", r.delivery_enabled AS "deliveryEnabled",
+              r.pickup_enabled AS "pickupEnabled", r.delivery_fee_fcfa AS "deliveryFeeFcfa",
+              r.delivery_eta_min AS "deliveryEtaMin", r.cash_active AS "cashActive",
+              r.momo_active AS "momoActive", r.om_active AS "omActive",
+              r.payment_instructions AS "paymentInstructions", r.momo_number AS "momoNumber",
+              r.momo_name AS "momoName", r.om_number AS "omNumber", r.om_name AS "omName",
+              reviews.average_rating AS "averageRating", COALESCE(reviews.review_count, 0) AS "reviewCount",
               r.latitude, r.longitude,
               m.id AS "menuItemId", m.name AS "menuItemName",
               m.description AS "menuItemDescription", m.price_fcfa AS "menuItemPriceFcfa",
-              CASE WHEN length(m.image_url) <= 4000 THEN m.image_url ELSE NULL END AS "menuItemImageUrl"
+              CASE WHEN length(m.image_url) <= 160000 THEN m.image_url ELSE NULL END AS "menuItemImageUrl"
        FROM restaurants r
        LEFT JOIN menu_items m
          ON m.restaurant_id = r.id AND m.deleted_at IS NULL AND m.is_available = true
+       LEFT JOIN (
+         SELECT restaurant_id, ROUND(AVG(rating)::numeric, 1) AS average_rating, COUNT(*)::int AS review_count
+         FROM marketplace_reviews GROUP BY restaurant_id
+       ) reviews ON reviews.restaurant_id = r.id
        WHERE r.deleted_at IS NULL AND r.is_active = true
        ORDER BY r.name ASC, m.name ASC`,
     );
@@ -1292,10 +1341,28 @@ export function createApp(
       string,
       {
         id: string;
+        ownerId: string;
         name: string;
         description: string | null;
         address: string | null;
         logoUrl: string | null;
+        phone: string | null;
+        landmark: string | null;
+        acceptingOrders: boolean;
+        deliveryEnabled: boolean;
+        pickupEnabled: boolean;
+        deliveryFeeFcfa: number;
+        deliveryEtaMin: number;
+        cashActive: boolean;
+        momoActive: boolean;
+        omActive: boolean;
+        paymentInstructions: string | null;
+        momoNumber: string | null;
+        momoName: string | null;
+        omNumber: string | null;
+        omName: string | null;
+        averageRating: number | null;
+        reviewCount: number;
         latitude: number | null;
         longitude: number | null;
         menuItems: {
@@ -1315,10 +1382,28 @@ export function createApp(
         const longitude = row.longitude == null ? null : Number(row.longitude);
         restaurant = {
           id: row.restaurantId,
+          ownerId: row.ownerId,
           name: row.restaurantName,
           description: row.restaurantDescription,
           address: row.restaurantAddress,
           logoUrl: row.restaurantLogoUrl,
+          phone: row.restaurantPhone,
+          landmark: row.restaurantLandmark,
+          acceptingOrders: row.acceptingOrders ?? true,
+          deliveryEnabled: row.deliveryEnabled ?? true,
+          pickupEnabled: row.pickupEnabled ?? true,
+          deliveryFeeFcfa: Number(row.deliveryFeeFcfa ?? 0),
+          deliveryEtaMin: Number(row.deliveryEtaMin ?? 45),
+          cashActive: row.cashActive ?? true,
+          momoActive: row.momoActive ?? false,
+          omActive: row.omActive ?? false,
+          paymentInstructions: row.paymentInstructions,
+          momoNumber: row.momoNumber,
+          momoName: row.momoName,
+          omNumber: row.omNumber,
+          omName: row.omName,
+          averageRating: row.averageRating == null ? null : Number(row.averageRating),
+          reviewCount: Number(row.reviewCount ?? 0),
           latitude:
             latitude != null && Number.isFinite(latitude) && Math.abs(latitude) <= 90
               ? latitude
@@ -1342,7 +1427,70 @@ export function createApp(
       }
     }
 
-    return c.json([...restaurants.values()]);
+    const publicRestaurants = await Promise.all([...restaurants.values()].map(async (restaurant) => {
+      const plan = await getOwnerPlan(restaurant.ownerId);
+      const active = isPlanActive(plan);
+      const { ownerId, ...publicRestaurant } = restaurant;
+      const deliveryEnabled = publicRestaurant.deliveryEnabled && hasPlanFeature(plan, "delivery");
+      const cashActive = publicRestaurant.cashActive && hasPlanFeature(plan, "cash_payment");
+      const momoActive = publicRestaurant.momoActive && hasPlanFeature(plan, "mobile_money");
+      const omActive = publicRestaurant.omActive && hasPlanFeature(plan, "mobile_money");
+      return {
+        ...publicRestaurant,
+        acceptingOrders: publicRestaurant.acceptingOrders && active &&
+          (deliveryEnabled || publicRestaurant.pickupEnabled) && (cashActive || momoActive || omActive),
+        deliveryEnabled,
+        cashActive,
+        momoActive,
+        omActive,
+      };
+    }));
+    return c.json(publicRestaurants);
+  });
+
+  app.get("/api/marketplace/orders/:id", async (c) => {
+    const orderId = c.req.param("id");
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(orderId)) {
+      return c.json({ error: "Commande introuvable." }, 404);
+    }
+    const rows = await sql<{ id: string; order_number: string; status: string; order_type: string; total_fcfa: number; payment_method: string; restaurant_name: string }[]>(
+      `SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number,
+              o.status::text AS status, o.order_type::text AS order_type, o.total_fcfa,
+              o.payment_method::text AS payment_method, r.name AS restaurant_name
+       FROM orders o JOIN restaurants r ON r.id=o.restaurant_id
+       WHERE o.id=$1::uuid AND o.table_id IS NULL`, [orderId],
+    );
+    if (!rows[0]) return c.json({ error: "Commande introuvable." }, 404);
+    const review = await sql<{ rating: number; comment: string | null }[]>(
+      `SELECT rating, comment FROM marketplace_reviews WHERE order_id=$1::uuid`, [orderId],
+    );
+    return c.json({ ...rows[0], review: review[0] ?? null });
+  });
+
+  app.post("/api/marketplace/reviews", async (c) => {
+    const body = await c.req.json<{ orderId?: string; rating?: number; comment?: string }>();
+    if (!body.orderId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.orderId)) {
+      return c.json({ error: "Commande introuvable." }, 404);
+    }
+    if (!Number.isInteger(body.rating) || Number(body.rating) < 1 || Number(body.rating) > 5) {
+      return c.json({ error: "Choisissez une note entre 1 et 5." }, 400);
+    }
+    const result = await sql<{ id: string }[]>(
+      `INSERT INTO marketplace_reviews (order_id, restaurant_id, customer_name, rating, comment)
+       SELECT o.id, o.restaurant_id, COALESCE(NULLIF(o.customer_name,''),'Client'), $2, NULLIF(LEFT(TRIM($3),800),'')
+       FROM orders o WHERE o.id=$1::uuid AND o.table_id IS NULL AND o.status IN ('served','delivered')
+       ON CONFLICT (order_id) DO NOTHING RETURNING id`,
+      [body.orderId, body.rating, body.comment ?? ""],
+    );
+    if (result.length) return c.json({ ok: true });
+    const existing = await sql<{ has_review: boolean; is_delivered: boolean }[]>(
+      `SELECT EXISTS(SELECT 1 FROM marketplace_reviews WHERE order_id=$1::uuid) AS has_review,
+              EXISTS(SELECT 1 FROM orders WHERE id=$1::uuid AND table_id IS NULL AND status IN ('served','delivered')) AS is_delivered`,
+      [body.orderId],
+    );
+    if (!existing[0]?.is_delivered) return c.json({ error: "Tu pourras noter le restaurant après la livraison ou le retrait." }, 409);
+    if (existing[0]?.has_review) return c.json({ error: "Cette commande a déjà été notée." }, 409);
+    return c.json({ error: "Impossible d’enregistrer cet avis." }, 400);
   });
 
   /* ── Auth ──────────────────────────────────────────────────────────── */
@@ -1866,6 +2014,11 @@ export function createApp(
         }
       } catch {
         return c.json({ error: "Corps de requête JSON invalide." }, 400);
+      }
+      if (actionRef === "orders.create" || actionRef === "orders.createByQr") {
+        actionBody.paymentMethod = typeof actionBody.paymentMethod === "string" && actionBody.paymentMethod.trim()
+          ? actionBody.paymentMethod.trim()
+          : "cash";
       }
 
       const payload = await getAuth();
@@ -3029,6 +3182,8 @@ export function createApp(
                 r.momo_active, r.momo_number, r.momo_name,
                 r.om_active, r.om_number, r.om_name,
                 r.cash_active, r.payment_instructions,
+                r.accepting_orders, r.delivery_enabled, r.pickup_enabled,
+                r.delivery_fee_fcfa, r.delivery_eta_min,
                 (r.owner_id = $1::uuid) as is_owner
          FROM restaurants r WHERE r.id = $2::uuid AND r.deleted_at IS NULL`,
         [payload.sub, restaurantId]
@@ -3047,6 +3202,8 @@ export function createApp(
         momoActive?: boolean; momoNumber?: string | null; momoName?: string | null;
         omActive?: boolean; omNumber?: string | null; omName?: string | null;
         cashActive?: boolean; paymentInstructions?: string | null;
+        acceptingOrders?: boolean; deliveryEnabled?: boolean; pickupEnabled?: boolean;
+        deliveryFeeFcfa?: number; deliveryEtaMin?: number;
       }>();
       const restaurantId = body.restaurantId || body.id;
       if (!restaurantId) return c.json({ error: "ID restaurant requis" }, 400);
@@ -3078,10 +3235,16 @@ export function createApp(
              om_name = CASE WHEN $26::boolean THEN $27 ELSE om_name END,
              cash_active = CASE WHEN $28::boolean THEN $29::boolean ELSE cash_active END,
              payment_instructions = CASE WHEN $30::boolean THEN $31 ELSE payment_instructions END,
+             accepting_orders = CASE WHEN $32::boolean THEN $33::boolean ELSE accepting_orders END,
+             delivery_enabled = CASE WHEN $34::boolean THEN $35::boolean ELSE delivery_enabled END,
+             pickup_enabled = CASE WHEN $36::boolean THEN $37::boolean ELSE pickup_enabled END,
+             delivery_fee_fcfa = CASE WHEN $38::boolean THEN GREATEST(0, LEAST(100000, $39::integer)) ELSE delivery_fee_fcfa END,
+             delivery_eta_min = CASE WHEN $40::boolean THEN GREATEST(5, LEAST(240, $41::integer)) ELSE delivery_eta_min END,
              updated_at = NOW()
-         WHERE id = $32::uuid
+         WHERE id = $42::uuid
          RETURNING id, name, description, address, phone, is_active, created_at, logo_url, latitude, longitude, landmark,
-                   momo_active, momo_number, momo_name, om_active, om_number, om_name, cash_active, payment_instructions`,
+                   momo_active, momo_number, momo_name, om_active, om_number, om_name, cash_active, payment_instructions,
+                   accepting_orders, delivery_enabled, pickup_enabled, delivery_fee_fcfa, delivery_eta_min`,
         [
           body.name?.trim() || null,
           body.description !== undefined, body.description?.trim() || null,
@@ -3099,6 +3262,11 @@ export function createApp(
           body.omName !== undefined, body.omName?.trim() || null,
           body.cashActive !== undefined, !!body.cashActive,
           body.paymentInstructions !== undefined, body.paymentInstructions?.trim() || null,
+          body.acceptingOrders !== undefined, body.acceptingOrders ?? true,
+          body.deliveryEnabled !== undefined, body.deliveryEnabled ?? true,
+          body.pickupEnabled !== undefined, body.pickupEnabled ?? true,
+          body.deliveryFeeFcfa !== undefined, Number.isFinite(Number(body.deliveryFeeFcfa)) ? Number(body.deliveryFeeFcfa) : 0,
+          body.deliveryEtaMin !== undefined, Number.isFinite(Number(body.deliveryEtaMin)) ? Number(body.deliveryEtaMin) : 45,
           restaurantId,
         ]
       );
@@ -3853,8 +4021,36 @@ export function createApp(
       }
       if (!restaurantId) return c.json({ error: "Restaurant requis" }, 400);
       const requestedOrderType = body.orderType || (tableId ? "dine_in" : "delivery");
+      const requestedPaymentMethod = body.paymentMethod?.trim() || "cash";
+      if (!["dine_in", "delivery", "takeout"].includes(requestedOrderType)) {
+        return c.json({ error: "Mode de commande invalide." }, 400);
+      }
+      if (!["cash", "mobile_money"].includes(requestedPaymentMethod)) {
+        return c.json({ error: "Mode de paiement invalide." }, 400);
+      }
       if (requestedOrderType === "delivery" && !body.deliveryAddress?.trim()) {
         return c.json({ error: "L’adresse de livraison est requise." }, 400);
+      }
+      if (actionRef === "orders.create") {
+        const isRestaurantWorker = payload ? (await sql<{ allowed: boolean }[]>(
+          `SELECT EXISTS(
+             SELECT 1 FROM restaurants r
+             LEFT JOIN restaurant_staff rs ON rs.restaurant_id=r.id AND rs.user_id=$2::uuid AND rs.deleted_at IS NULL
+             WHERE r.id=$1::uuid AND (r.owner_id=$2::uuid OR rs.id IS NOT NULL)
+           ) AS allowed`, [restaurantId, payload.sub],
+        ))[0]?.allowed : false;
+        if (!isRestaurantWorker) {
+          const publicRestaurant = await sql<{ accepting_orders: boolean; delivery_enabled: boolean; pickup_enabled: boolean; cash_active: boolean; momo_active: boolean; om_active: boolean }[]>(
+            `SELECT accepting_orders, delivery_enabled, pickup_enabled, cash_active, momo_active, om_active
+             FROM restaurants WHERE id=$1::uuid AND is_active=true AND deleted_at IS NULL`, [restaurantId],
+          );
+          const restaurantConfig = publicRestaurant[0];
+          if (!restaurantConfig || !restaurantConfig.accepting_orders) return c.json({ error: "Ce restaurant ne prend pas de commandes pour le moment." }, 409);
+          if (requestedOrderType === "delivery" && !restaurantConfig.delivery_enabled) return c.json({ error: "Ce restaurant ne propose pas la livraison actuellement." }, 409);
+          if (requestedOrderType === "takeout" && !restaurantConfig.pickup_enabled) return c.json({ error: "Ce restaurant ne propose pas le retrait actuellement." }, 409);
+          if (requestedPaymentMethod === "cash" && !restaurantConfig.cash_active) return c.json({ error: "Le restaurant n’accepte pas les paiements en espèces." }, 409);
+          if (requestedPaymentMethod === "mobile_money" && !restaurantConfig.momo_active && !restaurantConfig.om_active) return c.json({ error: "Le paiement Mobile Money n’est pas configuré par ce restaurant." }, 409);
+        }
       }
       const items = body.items || [];
       if (items.length === 0) return c.json({ error: "La commande doit contenir au moins un article." }, 400);
@@ -3865,12 +4061,15 @@ export function createApp(
         ), valid_items AS MATERIALIZED (
           SELECT r.menu_item_id,r.quantity,m.price_fcfa FROM requested_items r
           JOIN menu_items m ON m.id=r.menu_item_id AND m.restaurant_id=$1::uuid AND m.deleted_at IS NULL
-          WHERE r.quantity>0
+          WHERE r.quantity>0 AND m.is_available=true
         ), total AS (
-          SELECT COALESCE(SUM(price_fcfa*quantity),0)::bigint AS amount FROM valid_items
+          SELECT COALESCE(SUM(v.price_fcfa*v.quantity),0)::bigint AS subtotal,
+                 CASE WHEN $2='delivery' THEN r.delivery_fee_fcfa ELSE 0 END::bigint AS delivery_fee,
+                 (COALESCE(SUM(v.price_fcfa*v.quantity),0)+CASE WHEN $2='delivery' THEN r.delivery_fee_fcfa ELSE 0 END)::bigint AS amount
+          FROM valid_items v CROSS JOIN restaurants r WHERE r.id=$1::uuid GROUP BY r.delivery_fee_fcfa
         ), written AS (
           INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id)
-          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.amount,t.amount,$5::payment_method,'pending',$6::uuid
+          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid
           FROM total t
           WHERE ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
              AND (SELECT COUNT(*) FROM requested_items)>0)
@@ -3891,7 +4090,7 @@ export function createApp(
                ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
                  OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)) AS items_valid
         FROM written`,
-        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",body.paymentMethod||"cash",requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null]);
+        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null]);
       const order = orderRes[0];
       if (!order) return c.json({error:"Un ou plusieurs plats ne sont plus disponibles dans ce restaurant."},400);
       if (!order.items_valid) return c.json({error:"Les plats de cette commande ne sont pas tous valides."},400);

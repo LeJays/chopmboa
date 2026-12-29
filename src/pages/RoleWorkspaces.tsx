@@ -22,7 +22,7 @@ import { toast } from "sonner";
 /* ── Shared types ─────────────────────────────────────────────────────── */
 interface ActiveOrder {
   id: string; order_number: string; status: string;
-  order_type: "dine_in" | "delivery"; payment_method: "cash" | "mobile_money";
+  order_type: "dine_in" | "delivery" | "takeout"; payment_method: "cash" | "mobile_money";
   payment_status: "pending" | "paid"; total_fcfa: number;
   customer_name: string | null; customer_phone?: string | null;
   delivery_address: string | null; delivery_note?: string | null;
@@ -176,14 +176,14 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
   const tablesPoll      = usePollAction<any[]>(api.tables.list,          { restaurantId });
   const markPaid        = useAction(api.orders.markPaid);
   const setStatus       = useAction(api.orders.setStatus);
-  const createOrder     = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery"; tableId?: string; customerName?: string; customerPhone?: string; deliveryAddress?: string; deliveryNote?: string; paymentMethod: "cash" | "mobile_money"; items: { menuItemId: string; quantity: number }[] }, { id: string; order_number: string }>(api.orders.create);
+  const createOrder     = useAction<{ restaurantId: string; orderType: "dine_in" | "delivery" | "takeout"; tableId?: string; customerName?: string; customerPhone?: string; deliveryAddress?: string; deliveryNote?: string; paymentMethod: "cash" | "mobile_money"; items: { menuItemId: string; quantity: number }[] }, { id: string; order_number: string }>(api.orders.create);
 
   const [mode, setMode]   = useState<"terminal" | "tickets">("terminal");
   const [cart, setCart]   = useState<Record<string, { id: string; name: string; price_fcfa: number; quantity: number }>>({});
   const [catId, setCatId] = useState("all");
   const [search, setSearch]           = useState("");
   const [ticketSearch, setTicketSearch] = useState("");
-  const [orderType, setOrderType]     = useState<"dine_in" | "delivery">("dine_in");
+  const [orderType, setOrderType]     = useState<"dine_in" | "delivery" | "takeout">("dine_in");
   const [tableId, setTableId]         = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
@@ -435,12 +435,12 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
 
             <div className="p-3 space-y-3">
               {/* Order type */}
-              <div className="grid grid-cols-2 gap-1 rounded-md bg-muted/50 p-0.5 text-xs">
-                {["dine_in", "delivery"].map(t => (
+              <div className="grid grid-cols-3 gap-1 rounded-md bg-muted/50 p-0.5 text-xs">
+                {["dine_in", "delivery", "takeout"].map(t => (
                   <button key={t} disabled={!!editingId} onClick={() => !editingId && setOrderType(t as any)}
                     className={["rounded px-2 py-1 font-medium transition-colors",
                       orderType === t ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"].join(" ")}>
-                    {t === "dine_in" ? "Sur place" : "Livraison"}
+                    {t === "dine_in" ? "Sur place" : t === "delivery" ? "Livraison" : "À emporter"}
                   </button>
                 ))}
               </div>
@@ -456,7 +456,7 @@ export function PosView({ restaurantId, context, embedded }: { restaurantId: str
                 <div className="space-y-1.5">
                   <Input value={customerName} disabled={!!editingId} onChange={e => !editingId && setCustomerName(e.target.value)} placeholder="Nom / Référence" className="h-8 text-xs" />
                   <Input type="tel" value={customerPhone} disabled={!!editingId} onChange={e => !editingId && setCustomerPhone(e.target.value)} placeholder="Téléphone du client" className="h-8 text-xs" />
-                  <Input value={deliveryAddress} disabled={!!editingId} onChange={e => !editingId && setDeliveryAddress(e.target.value)} placeholder="Adresse de livraison (requise)" className="h-8 text-xs" />
+                  {orderType === "delivery" && <Input value={deliveryAddress} disabled={!!editingId} onChange={e => !editingId && setDeliveryAddress(e.target.value)} placeholder="Adresse de livraison (requise)" className="h-8 text-xs" />}
                   <Input value={deliveryNote} disabled={!!editingId} onChange={e => !editingId && setDeliveryNote(e.target.value)} placeholder="Instruction (ex: sonner au portail)" className="h-8 text-xs" />
                 </div>
               )}

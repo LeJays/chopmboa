@@ -43,7 +43,9 @@ sender, and the mail provider's delivery logs. The code expires after 10 minutes
 
 The local Node.js server applies additive schema updates once at startup. Cloudflare
 deployments must apply [`server/password-reset-migration.sql`](./server/password-reset-migration.sql)
-and the other documented SQL migrations to the Neon branch used by the app.
+and the other documented SQL migrations to the Neon branch used by the app. The
+marketplace ordering settings, takeout order type, and verified customer reviews
+are in [`server/marketplace-migration.sql`](./server/marketplace-migration.sql).
 
 ## Vercel deployment
 
@@ -103,7 +105,8 @@ endpoint cannot register an allowlisted super-admin email.
 Before deploying the super-admin and subscription features to Cloudflare, apply
 [`server/super-admin-migration.sql`](./server/super-admin-migration.sql), then
 [`server/subscription-plans-migration.sql`](./server/subscription-plans-migration.sql),
-to Neon. The Vercel migration command applies the additive schema and seeds the
+and [`server/marketplace-migration.sql`](./server/marketplace-migration.sql) to
+Neon. The Vercel migration command applies the additive schema and seeds the
 plans outside request handling.
 The admin area manages owner accounts, restaurant metadata and GPS locations,
 subscriptions, per-owner restaurant/table/user limits, aggregated daily API

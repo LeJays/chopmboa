@@ -18,6 +18,11 @@ export interface RestaurantRow {
   om_name?: string | null;
   cash_active?: boolean;
   payment_instructions?: string | null;
+  accepting_orders?: boolean;
+  delivery_enabled?: boolean;
+  pickup_enabled?: boolean;
+  delivery_fee_fcfa?: number | string;
+  delivery_eta_min?: number | string;
 }
 
 export interface MenuCategoryRow {
@@ -47,7 +52,7 @@ export interface TableRow {
 export interface OrderRow {
   id: string;
   order_number?: string | null;
-  order_type: "dine_in" | "delivery";
+  order_type: "dine_in" | "delivery" | "takeout";
   status: "pending" | "confirmed" | "in_kitchen" | "ready" | "served" | "delivered" | "cancelled" | "out_for_delivery";
   total_fcfa: number | string;
   payment_method: "cash" | "mobile_money";
@@ -90,6 +95,11 @@ export interface UIRestaurant {
   omName?: string | null;
   cashActive?: boolean;
   paymentInstructions?: string | null;
+  acceptingOrders?: boolean;
+  deliveryEnabled?: boolean;
+  pickupEnabled?: boolean;
+  deliveryFeeFcfa?: number;
+  deliveryEtaMin?: number;
 }
 
 export interface UIMenuCategory {
@@ -128,7 +138,7 @@ export interface UIOrderItem {
 export interface UIOrder {
   id: string;
   orderNumber: string;
-  orderType: "dine_in" | "delivery";
+  orderType: "dine_in" | "delivery" | "takeout";
   status:
     | "pending"
     | "confirmed"
@@ -234,6 +244,11 @@ export function mapRestaurant(r: RestaurantRow): UIRestaurant {
     omName: r.om_name || null,
     cashActive: r.cash_active ?? true,
     paymentInstructions: r.payment_instructions || null,
+    acceptingOrders: r.accepting_orders ?? true,
+    deliveryEnabled: r.delivery_enabled ?? true,
+    pickupEnabled: r.pickup_enabled ?? true,
+    deliveryFeeFcfa: Number(r.delivery_fee_fcfa ?? 0),
+    deliveryEtaMin: Number(r.delivery_eta_min ?? 45),
   };
 }
 

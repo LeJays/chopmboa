@@ -115,6 +115,7 @@ export const ORDER_STATUS_LABELS: Record<string, string> = {
 export const ORDER_TYPE_LABELS: Record<string, string> = {
   dine_in: "Sur place",
   delivery: "Livraison",
+  takeout: "À emporter",
 };
 
 export const PAYMENT_METHOD_LABELS: Record<string, string> = {

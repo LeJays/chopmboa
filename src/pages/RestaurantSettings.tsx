@@ -25,6 +25,7 @@ import {
   Save,
   Sparkles,
   Store,
+  Truck,
   Trash2,
   Upload,
   Wallet,
@@ -69,6 +70,11 @@ export default function RestaurantSettings() {
   const [latitude, setLatitude] = useState<string>("");
   const [longitude, setLongitude] = useState<string>("");
   const [landmark, setLandmark] = useState("");
+  const [acceptingOrders, setAcceptingOrders] = useState(true);
+  const [deliveryEnabled, setDeliveryEnabled] = useState(true);
+  const [pickupEnabled, setPickupEnabled] = useState(true);
+  const [deliveryFeeFcfa, setDeliveryFeeFcfa] = useState("0");
+  const [deliveryEtaMin, setDeliveryEtaMin] = useState("45");
 
   // Payment states (Mobile Money & Cash)
   const [momoActive, setMomoActive] = useState(false);
@@ -112,6 +118,11 @@ export default function RestaurantSettings() {
     setLatitude(r.latitude != null ? String(r.latitude) : "");
     setLongitude(r.longitude != null ? String(r.longitude) : "");
     setLandmark(r.landmark || "");
+    setAcceptingOrders(r.acceptingOrders ?? true);
+    setDeliveryEnabled(r.deliveryEnabled ?? true);
+    setPickupEnabled(r.pickupEnabled ?? true);
+    setDeliveryFeeFcfa(String(r.deliveryFeeFcfa ?? 0));
+    setDeliveryEtaMin(String(r.deliveryEtaMin ?? 45));
     setMomoActive(r.momoActive ?? false);
     setMomoNumber(r.momoNumber || "");
     setMomoName(r.momoName || "");
@@ -212,6 +223,11 @@ export default function RestaurantSettings() {
         latitude: latNum,
         longitude: lngNum,
         landmark: landmark.trim() || null,
+        acceptingOrders,
+        deliveryEnabled,
+        pickupEnabled,
+        deliveryFeeFcfa: Math.max(0, Number(deliveryFeeFcfa) || 0),
+        deliveryEtaMin: Math.max(5, Number(deliveryEtaMin) || 45),
         momoActive,
         momoNumber: momoNumber.trim() || null,
         momoName: momoName.trim() || null,
@@ -679,6 +695,47 @@ export default function RestaurantSettings() {
                       />
                     </div>
                   </div>
+                </CardContent>
+              </Card>
+
+              <Card className="border-border/70 shadow-none">
+                <CardHeader className="pb-4">
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <Truck className="size-4 text-primary" /> Disponibilité et livraison
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Ces informations apparaissent sur votre fiche du marketplace.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <div className="flex items-center justify-between rounded-xl border bg-muted/20 p-3">
+                    <div>
+                      <Label htmlFor="marketplace-open" className="text-xs font-semibold">Commandes ouvertes</Label>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">Désactivez cette option lorsque vous ne pouvez pas prendre de commande.</p>
+                    </div>
+                    <Switch id="marketplace-open" checked={acceptingOrders} onCheckedChange={setAcceptingOrders} />
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="flex items-center justify-between rounded-xl border p-3">
+                      <Label htmlFor="marketplace-delivery" className="text-xs font-medium">Livraison</Label>
+                      <Switch id="marketplace-delivery" checked={deliveryEnabled} onCheckedChange={setDeliveryEnabled} />
+                    </div>
+                    <div className="flex items-center justify-between rounded-xl border p-3">
+                      <Label htmlFor="marketplace-pickup" className="text-xs font-medium">Retrait sur place</Label>
+                      <Switch id="marketplace-pickup" checked={pickupEnabled} onCheckedChange={setPickupEnabled} />
+                    </div>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="marketplace-fee" className="text-xs font-medium">Frais de livraison (FCFA)</Label>
+                      <Input id="marketplace-fee" inputMode="numeric" type="number" min="0" max="100000" step="100" value={deliveryFeeFcfa} onChange={(event) => setDeliveryFeeFcfa(event.target.value)} disabled={!deliveryEnabled} />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="marketplace-eta" className="text-xs font-medium">Délai estimé (minutes)</Label>
+                      <Input id="marketplace-eta" inputMode="numeric" type="number" min="5" max="240" step="5" value={deliveryEtaMin} onChange={(event) => setDeliveryEtaMin(event.target.value)} />
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-muted-foreground">Le délai est une estimation communiquée au client, pas un suivi en temps réel.</p>
                 </CardContent>
               </Card>
 
