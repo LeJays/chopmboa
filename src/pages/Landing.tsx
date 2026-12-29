@@ -166,6 +166,7 @@ export default function Landing() {
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [deliveryAddress, setDeliveryAddress] = useState("");
+  const [deliveryAddressFromGps, setDeliveryAddressFromGps] = useState(false);
   const [deliveryNote, setDeliveryNote] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "mobile_money">("cash");
   const [checkoutPending, setCheckoutPending] = useState(false);
@@ -321,6 +322,26 @@ export default function Landing() {
       setGeocodingCity(false);
     }
   }, [city]);
+
+  const fillDeliveryAddressFromLocation = useCallback(async () => {
+    if (!location) {
+      setLocationMessage("Activez d’abord votre position pour remplir l’adresse de livraison.");
+      return;
+    }
+    const fallback = `${location.latitude.toFixed(5)}, ${location.longitude.toFixed(5)}`;
+    setDeliveryAddress(fallback);
+    setDeliveryAddressFromGps(true);
+    try {
+      const response = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?lat=${location.latitude}&lon=${location.longitude}&format=json`,
+        { headers: { "Accept-Language": "fr" } },
+      );
+      if (response.ok) {
+        const data = (await response.json()) as { display_name?: string };
+        if (data.display_name) setDeliveryAddress(data.display_name);
+      }
+    } catch { /* garde les coordonnées */ }
+  }, [location]);
 
   const selectMapRestaurant = useCallback((id: string) => {
     setSelectedRestaurantId(id);
@@ -513,8 +534,11 @@ export default function Landing() {
 
   const submitMarketplaceOrder = async () => {
     if (!basketRestaurant || basketItems.length === 0 || !customerName.trim()) return;
+    if (orderMode === "delivery" && !deliveryAddress.trim() && location) {
+      await fillDeliveryAddressFromLocation();
+    }
     if (orderMode === "delivery" && !deliveryAddress.trim()) {
-      toast.error("Indique l’adresse de livraison.");
+      toast.error("Indique l’adresse de livraison ou activez votre position.");
       return;
     }
     setCheckoutPending(true);
@@ -831,7 +855,7 @@ export default function Landing() {
         </div>
       </header>
 
-      <main className="mx-auto flex w-full min-h-0 max-w-[1600px] flex-1 flex-col overflow-hidden px-2 pb-[calc(4.5rem+env(safe-area-inset-bottom))] pt-2 sm:px-4 lg:px-6 lg:pb-3 lg:pt-3">
+      <main className="mx-auto flex w-full min-h-0 max-w-[1600px] flex-1 flex-col overflow-hidden px-2 pb-2 pt-2 sm:px-4 lg:px-6 lg:pb-3 lg:pt-3">
         <section className="relative shrink-0 overflow-visible rounded-xl bg-[#17231b] px-3 py-2 text-white shadow-lg shadow-black/10 sm:rounded-2xl sm:px-4 sm:py-3">
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
             <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
@@ -1018,12 +1042,12 @@ export default function Landing() {
         </section>
 
         <section className="mt-2 flex min-h-0 flex-1 flex-col overflow-hidden sm:mt-3">
-          <div className="mb-2 flex shrink-0 flex-wrap items-end justify-between gap-2 sm:mb-3 sm:gap-3">
+          <div className="mb-2 hidden shrink-0 flex-wrap items-end justify-between gap-2 sm:mb-3 sm:flex sm:gap-3">
             <div>
-              <p className="hidden text-xs font-semibold uppercase tracking-[0.16em] text-primary sm:block">
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary">
                 Le marketplace
               </p>
-              <h2 className="text-lg font-bold tracking-tight sm:mt-1 sm:text-2xl">
+              <h2 className="mt-1 text-2xl font-bold tracking-tight">
                 {query.trim()
                   ? `Résultats pour « ${query.trim()} »`
                   : city.trim()
@@ -1032,7 +1056,7 @@ export default function Landing() {
                       ? "Restaurants près de vous"
                       : "Restaurants à découvrir"}
               </h2>
-              <p className="mt-0.5 text-xs text-muted-foreground sm:mt-1 sm:text-sm">
+              <p className="mt-1 text-sm text-muted-foreground">
                 {loading
                   ? "Chargement des restaurants et des menus…"
                   : `${visibleRestaurants.length} restaurant${visibleRestaurants.length > 1 ? "s" : ""} trouvé${visibleRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
@@ -1107,7 +1131,7 @@ export default function Landing() {
           )}
 
           <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-2 overflow-hidden lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)] lg:gap-4">
-            <div className="flex order-1 min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:min-h-0">
+            <div className="flex order-1 min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-muted/40 shadow-sm sm:rounded-2xl lg:min-h-0">
               <MarketplaceMap
                 restaurants={visibleRestaurants.map((result) => result.restaurant)}
                 userLocation={location}
@@ -1253,7 +1277,18 @@ export default function Landing() {
                 <div className="space-y-1.5"><label htmlFor="marketplace-customer-name" className="text-xs font-medium">Ton nom *</label><Input id="marketplace-customer-name" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Nom complet" /></div>
                 <div className="space-y-1.5"><label htmlFor="marketplace-customer-phone" className="text-xs font-medium">Téléphone *</label><Input id="marketplace-customer-phone" autoComplete="tel" inputMode="tel" value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="+237 6…" /></div>
               </div>
-              {orderMode === "delivery" && <div className="space-y-1.5"><label htmlFor="marketplace-delivery-address" className="text-xs font-medium">Adresse de livraison *</label><Input id="marketplace-delivery-address" autoComplete="street-address" value={deliveryAddress} onChange={(event) => setDeliveryAddress(event.target.value)} placeholder="Quartier, rue, repère" /></div>}
+              {orderMode === "delivery" && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="marketplace-delivery-address" className="text-xs font-medium">Adresse de livraison *</label>
+                    <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => void fillDeliveryAddressFromLocation()} disabled={!location}>
+                      <LocateFixed className="mr-1 size-3.5" /> Ma position
+                    </Button>
+                  </div>
+                  <Input id="marketplace-delivery-address" autoComplete="street-address" value={deliveryAddress} onChange={(event) => { setDeliveryAddress(event.target.value); setDeliveryAddressFromGps(false); }} placeholder="Quartier, rue, repère ou position GPS" />
+                  {deliveryAddressFromGps && <p className="text-[11px] text-muted-foreground">Position GPS récupérée. Complète si besoin.</p>}
+                </div>
+              )}
               <div className="space-y-1.5"><label htmlFor="marketplace-order-note" className="text-xs font-medium">Précision pour le restaurant (facultatif)</label><Input id="marketplace-order-note" value={deliveryNote} onChange={(event) => setDeliveryNote(event.target.value)} placeholder="Repère, cuisson, consigne…" /></div>
 
               <div className="space-y-2">
@@ -1377,30 +1412,15 @@ export default function Landing() {
         </SheetContent>
       </Sheet>
 
-      <nav
-        aria-label="Navigation du marketplace"
-        className="fixed inset-x-0 bottom-0 z-40 border-t bg-background/95 px-4 pt-2 shadow-[0_-6px_24px_rgba(0,0,0,0.08)] backdrop-blur lg:hidden"
-        style={{ paddingBottom: "max(env(safe-area-inset-bottom), 0.75rem)" }}
+      <button
+        type="button"
+        onClick={() => setRestaurantDrawerOpen((value) => !value)}
+        aria-label="Afficher les restaurants"
+        className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 -translate-x-1/2 rounded-full bg-primary px-5 py-3 text-sm font-semibold text-primary-foreground shadow-xl lg:hidden"
       >
-        <div className="mx-auto grid max-w-lg grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => setRestaurantDrawerOpen(false)}
-            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${!restaurantDrawerOpen ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
-          >
-            <MapPin className="size-4" />
-            Carte
-          </button>
-          <button
-            type="button"
-            onClick={() => setRestaurantDrawerOpen(true)}
-            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${restaurantDrawerOpen ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
-          >
-            <Store className="size-4" />
-            Restaurants ({visibleRestaurants.length})
-          </button>
-        </div>
-      </nav>
+        <Store className="mr-2 inline size-4" />
+        Restaurants ({visibleRestaurants.length})
+      </button>
     </div>
   );
 }

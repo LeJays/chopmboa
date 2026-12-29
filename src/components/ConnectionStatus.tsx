@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
+import { useAuth } from "@/hooks/use-auth";
+import { useStaffContext } from "@/hooks/use-staff-context";
 import { announceOrderSynced, listOfflineOrders, OFFLINE_QUEUE_EVENT, removeOfflineOrder, updateOfflineOrder, type OfflineOrder } from "@/lib/offline-orders";
 import { isTemporaryConnectionError, requestAction } from "@/lib/neon-actions";
 
@@ -14,6 +16,15 @@ export function ConnectionStatus() {
   const [syncing, setSyncing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const syncingRef = useRef(false);
+  const { user } = useAuth();
+  const { context: staffContext } = useStaffContext();
+  const allowed =
+    !!user &&
+    (user.role === "owner" ||
+      user.role === "super_admin" ||
+      user.isSuperAdmin === true ||
+      staffContext?.role === "manager" ||
+      staffContext?.role === "owner");
 
   const refreshQueue = useCallback(() => {
     void listOfflineOrders().then(setQueue).catch((error) => console.warn("File hors ligne inaccessible", error));
@@ -78,6 +89,7 @@ export function ConnectionStatus() {
   }, [syncQueue]);
 
   useEffect(() => {
+    if (!allowed) return;
     const onOnline = () => { setOnline(true); void checkDatabase(); };
     const onOffline = () => { setOnline(false); setDatabase("unavailable"); };
     window.addEventListener("online", onOnline);
@@ -96,7 +108,7 @@ export function ConnectionStatus() {
       window.removeEventListener("offline", onOffline);
       window.removeEventListener(OFFLINE_QUEUE_EVENT, onQueueChanged);
     };
-  }, [checkDatabase, database, refreshQueue, syncQueue]);
+  }, [allowed, checkDatabase, database, refreshQueue, syncQueue]);
 
   const retry = async (order: OfflineOrder) => {
     await updateOfflineOrder({ ...order, status: "queued", error: undefined });
@@ -105,6 +117,8 @@ export function ConnectionStatus() {
   const pendingCount = queue.length;
   const tone = !online || database === "unavailable" ? "border-red-300 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200" : pendingCount || syncing ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200" : "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200";
   const label = !online ? "Hors connexion" : database === "checking" ? "Vérification de la base…" : database === "unavailable" ? "Base indisponible" : syncing ? "Synchronisation…" : pendingCount ? `${pendingCount} commande(s) à synchroniser` : "Connecté à la base";
+
+  if (!allowed) return null;
 
   return <div className={`fixed right-3 z-[80] max-w-[calc(100vw-1.5rem)] ${isMarketplace ? "bottom-24 lg:bottom-3" : "bottom-3"}`}>
     <button type="button" className={`rounded-full border px-3 py-2 text-xs font-semibold shadow-lg ${tone}`} onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
