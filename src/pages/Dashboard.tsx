@@ -375,7 +375,7 @@ export default function Dashboard() {
   if (!restaurantsPoll.hasLoaded && restaurants.length === 0) {
     return (
       <main className="min-h-screen bg-background px-4 py-10">
-        <div className="mx-auto max-w-5xl space-y-5">
+        <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 sm:px-6 lg:px-8">
           <Skeleton className="h-8 w-48" />
           <div className="grid gap-3 sm:grid-cols-4">
             {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-24" />)}
@@ -391,7 +391,7 @@ export default function Dashboard() {
     return (
       <main className="min-h-screen bg-background">
         <header className="border-b border-border/50">
-          <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
+          <div className="mx-auto flex h-14 w-full max-w-[1600px] items-center justify-between px-4 sm:px-6 lg:px-8">
             <a href="/dashboard" className="flex items-center gap-2">
               <img src={logo} alt="ChopMboa" className="size-7 rounded-lg" />
               <span className="text-sm font-bold">ChopMboa</span>

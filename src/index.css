@@ -122,10 +122,26 @@
   * {
     @apply border-border outline-ring/50;
   }
+  html,
+  body,
+  #root {
+    width: 100%;
+  }
+  html {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
   body {
     @apply bg-background text-foreground antialiased;
+    min-height: 100vh;
+    min-height: 100dvh;
+    margin: 0;
     font-family: "Inter", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  #root {
+    min-height: 100vh;
+    min-height: 100dvh;
   }
   h1, h2, h3, h4 {
     letter-spacing: -0.025em;
@@ -133,6 +149,14 @@
   button:not([disabled]),
   [role="button"]:not([disabled]) {
     cursor: pointer;
+  }
+}
+
+@layer utilities {
+  /* Use the visible mobile viewport when browser chrome expands or collapses. */
+  .min-h-screen {
+    min-height: 100vh;
+    min-height: 100dvh;
   }
 }
 

@@ -274,27 +274,44 @@ export function MarketplaceMap({
     const map = mapRef.current;
     if (!map || !ready) return;
     const sourceId = "marketplace-selected-route";
+    const casingId = "marketplace-selected-route-casing";
+    const lineId = "marketplace-selected-route-line";
     if (!map.getSource(sourceId)) {
       map.addSource(sourceId, {
         type: "geojson",
         data: { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } },
       });
+    }
+    // MapLibre has no line outline: the white border is a thicker line below.
+    if (!map.getLayer(casingId)) {
       map.addLayer({
-        id: "marketplace-selected-route-line",
+        id: casingId,
+        type: "line",
+        source: sourceId,
+        paint: {
+          "line-color": "#ffffff",
+          "line-width": 9,
+          "line-opacity": 0.95,
+        },
+        layout: { "line-cap": "round", "line-join": "round" },
+      });
+    }
+    if (!map.getLayer(lineId)) {
+      map.addLayer({
+        id: lineId,
         type: "line",
         source: sourceId,
         paint: {
           "line-color": "#ea580c",
           "line-width": 5,
-          "line-opacity": 0.9,
-          "line-outline-color": "#ffffff",
-          "line-outline-width": 2,
+          "line-opacity": 0.95,
         },
         layout: { "line-cap": "round", "line-join": "round" },
       });
     }
 
-    const source = map.getSource(sourceId) as GeoJSONSource;
+    const source = map.getSource(sourceId) as GeoJSONSource | undefined;
+    if (!source) return;
     const clearRoute = () => source.setData({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } });
     if (!selectedCoordinates || !userLocation) {
       clearRoute();
@@ -313,19 +330,27 @@ export function MarketplaceMap({
     void fetch(`https://router.project-osrm.org/route/v1/driving/${origin};${destination}?overview=full&geometries=geojson`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("Itinéraire indisponible");
-        return response.json() as Promise<{ code?: string; routes?: Array<{ distance: number; duration: number; geometry: { coordinates: [number, number][] } }> }>;
+        return response.json() as Promise<{ code?: string; routes?: Array<{ distance: number; duration: number; geometry: { type?: string; coordinates: [number, number][] } }> }>;
       })
       .then((result) => {
         const route = result.routes?.[0];
-        if (result.code !== "Ok" || !route) throw new Error("Itinéraire indisponible");
-        source.setData({ type: "Feature", properties: {}, geometry: route.geometry });
+        const coordinates = route?.geometry?.coordinates;
+        if (result.code !== "Ok" || !route || !Array.isArray(coordinates) || coordinates.length < 2) {
+          throw new Error("Itinéraire indisponible");
+        }
+        source.setData({
+          type: "Feature",
+          properties: {},
+          geometry: { type: "LineString", coordinates },
+        });
         setRouteSummary({ distanceKm: route.distance / 1000, durationMin: Math.max(1, Math.round(route.duration / 60)) });
         const bounds = new LngLatBounds();
-        route.geometry.coordinates.forEach((point) => bounds.extend(point));
+        coordinates.forEach((point) => bounds.extend(point));
         map.fitBounds(bounds, { padding: { top: 100, right: 70, bottom: 100, left: 70 }, maxZoom: 15, duration: 650 });
       })
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") return;
+        console.warn("Itinéraire indisponible", error);
         clearRoute();
         setRouteError(true);
       })
@@ -337,7 +362,7 @@ export function MarketplaceMap({
   }, [ready, selectedRestaurantId, selectedCoordinates?.[0], selectedCoordinates?.[1], userLocation?.latitude.toFixed(3), userLocation?.longitude.toFixed(3)]);
 
   return (
-    <div className="relative h-full min-h-[440px] w-full">
+    <div className="relative h-full min-h-0 w-full">
       <div ref={containerRef} className="h-full w-full" />
       {selectedRestaurant && selectedCoordinates && (
         <div className="absolute left-3 right-3 top-3 z-10 flex items-center gap-3 rounded-2xl border bg-background/95 p-3 shadow-lg backdrop-blur sm:left-4 sm:right-auto sm:min-w-72">

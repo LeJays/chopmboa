@@ -257,7 +257,7 @@ export default function RestaurantSettings() {
     <div className="min-h-screen bg-background pb-16">
       {/* Top Header */}
       <div className="sticky top-0 z-20 border-b border-border/60 bg-background/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-5xl flex-col justify-between gap-4 px-4 py-3 sm:flex-row sm:items-center sm:px-6">
+        <div className="mx-auto flex w-full max-w-[1600px] flex-col justify-between gap-4 px-4 py-3 sm:flex-row sm:items-center sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
             <Button
               variant="ghost"
@@ -311,7 +311,7 @@ export default function RestaurantSettings() {
         </div>
       </div>
 
-      <div className="mx-auto max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-6 sm:px-6 lg:px-8">
         {loading ? (
           <div className="flex flex-col items-center justify-center py-20">
             <Loader2 className="size-8 animate-spin text-primary" />

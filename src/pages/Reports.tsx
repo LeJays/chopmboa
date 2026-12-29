@@ -192,7 +192,7 @@ export function Reports() {
     <div className="min-h-screen bg-background pb-16 text-foreground">
       {/* Header */}
       <header className="sticky top-0 z-30 border-b border-border/60 bg-background/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3 sm:px-6">
+        <div className="mx-auto flex w-full max-w-[1600px] items-center justify-between px-4 py-3 sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
             <Button
               variant="ghost"
@@ -253,7 +253,7 @@ export function Reports() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl space-y-5 px-4 pt-6 sm:px-6">
+      <main className="mx-auto w-full max-w-[1600px] space-y-5 px-4 pt-6 sm:px-6 lg:px-8">
         {/* Loading skeleton */}
         {isLoading && (
           <div className="space-y-6">

@@ -195,6 +195,11 @@ export default function Landing() {
       return;
     }
 
+    if (!window.isSecureContext) {
+      setLocationMessage("La localisation nécessite une connexion HTTPS. Ouvrez ChopMboa avec son adresse sécurisée, puis réessayez.");
+      return;
+    }
+
     if (locationRequestInFlight.current) return;
     locationRequestInFlight.current = true;
     if (startTracking) {
@@ -228,7 +233,7 @@ export default function Landing() {
             : "Position indisponible pour le moment. Saisissez votre ville ou réessayez.",
         );
       },
-      { enableHighAccuracy: true, maximumAge: 0, timeout: 10_000 },
+      { enableHighAccuracy: false, maximumAge: 15_000, timeout: 20_000 },
     );
   }, []);
 
@@ -275,12 +280,24 @@ export default function Landing() {
 
   useEffect(() => {
     if (!locationTracking) return;
-    const intervalId = window.setInterval(() => {
-      const mapVisible = mobileView === "map" || window.matchMedia("(min-width: 1024px)").matches;
-      if (document.visibilityState === "visible" && mapVisible) locateUser();
-    }, 2_000);
-    return () => window.clearInterval(intervalId);
-  }, [locationTracking, locateUser, mobileView]);
+    const mapVisible = mobileView === "map" || window.matchMedia("(min-width: 1024px)").matches;
+    if (!mapVisible || !navigator.geolocation) return;
+
+    const watchId = navigator.geolocation.watchPosition(
+      ({ coords }) => {
+        setLocation({ latitude: coords.latitude, longitude: coords.longitude });
+        setLocationMessage(null);
+      },
+      (error) => {
+        if (error.code === error.PERMISSION_DENIED) {
+          setLocationTracking(false);
+          setLocationMessage("La permission de localisation a été bloquée. Autorisez la position dans les réglages du navigateur, puis réessayez.");
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 2_000, timeout: 20_000 },
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [locationTracking, mobileView]);
 
   const nearbyRestaurants = useMemo(() => {
     const cityQuery = normalize(city.trim());
@@ -476,9 +493,9 @@ export default function Landing() {
   const activeRestaurant = menuRestaurant;
 
   return (
-    <div className="min-h-screen bg-[#faf9f6] pb-20 text-foreground lg:pb-0">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#faf9f6] text-foreground">
       <header className="sticky top-0 z-40 border-b border-border/60 bg-background/95 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-3 sm:h-16 sm:px-6">
+        <div className="mx-auto flex h-14 w-full max-w-[1600px] shrink-0 items-center justify-between gap-3 px-3 sm:h-16 sm:px-6 lg:px-8">
           <a href="/" aria-label="ChopMboa, accueil" className="flex items-center gap-2.5">
             <img src={logo} alt="" className="size-8 rounded-xl sm:size-9" />
             <span className="text-base font-bold tracking-tight sm:text-lg">ChopMboa</span>
@@ -532,26 +549,18 @@ export default function Landing() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-3 pb-12 pt-3 sm:px-6 sm:pb-16 sm:pt-8">
-        <section className="relative overflow-visible rounded-2xl bg-[#17231b] px-3 py-3 text-white shadow-lg shadow-black/10 sm:rounded-3xl sm:px-10 sm:py-10">
+      <main className="mx-auto flex w-full min-h-0 max-w-[1600px] flex-1 flex-col overflow-hidden px-2 pb-[calc(4.5rem+env(safe-area-inset-bottom))] pt-2 sm:px-4 lg:px-6 lg:pb-3 lg:pt-3">
+        <section className="relative shrink-0 overflow-visible rounded-xl bg-[#17231b] px-3 py-2 text-white shadow-lg shadow-black/10 sm:rounded-2xl sm:px-4 sm:py-3">
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
             <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
             <div className="absolute -bottom-40 left-1/3 size-72 rounded-full bg-orange-500/10 blur-3xl" />
           </div>
-          <div className="relative z-10 max-w-4xl">
-            <div className="mb-2 hidden items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[11px] font-medium text-white/85 sm:mb-4 sm:inline-flex sm:py-1.5 sm:text-xs">
-              <Utensils className="size-3 text-primary sm:size-3.5" />
-              Les bonnes tables autour de vous
-            </div>
-            <h1 className="max-w-2xl text-lg font-bold leading-tight tracking-tight sm:text-5xl">
+          <div className="relative z-10 w-full">
+            <h1 className="hidden text-sm font-bold leading-tight tracking-tight sm:block sm:text-base">
               Qu’est-ce qui vous ferait plaisir aujourd’hui ?
             </h1>
-            <p className="mt-1.5 hidden max-w-xl text-xs leading-relaxed text-white/70 sm:mt-3 sm:block sm:text-base">
-              Trouvez un plat et découvrez les restaurants qui le préparent près
-              de vous. Explorez librement, sans créer de compte.
-            </p>
 
-            <div className="relative mt-2 max-w-3xl sm:mt-6">
+            <div className="relative w-full">
               <div className="flex items-center gap-2 rounded-2xl bg-white p-1.5 pl-3 shadow-lg shadow-black/20 sm:gap-3 sm:p-2 sm:pl-4">
                 <Search className="size-5 shrink-0 text-muted-foreground" />
                 <Input
@@ -639,7 +648,7 @@ export default function Landing() {
               )}
             </div>
 
-            <div className="relative z-10 mt-2 flex flex-col gap-2 sm:mt-4 sm:flex-row sm:items-center">
+            <div className="relative z-10 mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
               <div className="flex min-h-7 items-center gap-2 text-[11px] text-white/80 sm:min-h-9 sm:text-sm">
                 <MapPin className="size-4 shrink-0 text-primary" />
                 {locationLoading ? (
@@ -689,8 +698,8 @@ export default function Landing() {
           </div>
         </section>
 
-        <section className="mt-5 sm:mt-8">
-          <div className="mb-3 flex flex-wrap items-end justify-between gap-2 sm:mb-4 sm:gap-3">
+        <section className="mt-2 flex min-h-0 flex-1 flex-col overflow-hidden sm:mt-3">
+          <div className="mb-2 flex shrink-0 flex-wrap items-end justify-between gap-2 sm:mb-3 sm:gap-3">
             <div>
               <p className="hidden text-xs font-semibold uppercase tracking-[0.16em] text-primary sm:block">
                 Le marketplace
@@ -727,7 +736,7 @@ export default function Landing() {
             </div>
           </div>
 
-          <div className="mb-3 flex gap-2 overflow-x-auto pb-1 sm:mb-4" role="group" aria-label="Filtrer les restaurants">
+          <div className="mb-2 flex shrink-0 gap-2 overflow-x-auto pb-1 sm:mb-3" role="group" aria-label="Filtrer les restaurants">
             {([
               ["all", "Tout"],
               ["open", "Commandes ouvertes"],
@@ -763,8 +772,8 @@ export default function Landing() {
             </div>
           )}
 
-          <div className="grid gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)]">
-            <div className={`${mobileView === "map" ? "block" : "hidden"} order-1 h-[min(76dvh,820px)] min-h-[500px] overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:sticky lg:top-20 lg:block lg:h-[calc(100vh-6rem)] lg:min-h-[620px]`}>
+          <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-2 overflow-hidden lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)] lg:gap-4">
+            <div className={`${mobileView === "map" ? "flex" : "hidden"} order-1 min-h-[240px] min-w-0 flex-col overflow-hidden rounded-2xl border bg-muted/40 shadow-sm sm:min-h-[320px] lg:flex lg:min-h-0`}>
               <MarketplaceMap
                 restaurants={visibleRestaurants.map((result) => result.restaurant)}
                 userLocation={location}
@@ -776,7 +785,7 @@ export default function Landing() {
               />
             </div>
 
-            <div className={`${mobileView === "list" ? "block" : "hidden"} order-2 min-w-0 lg:block`}>
+            <div className={`${mobileView === "list" ? "block" : "hidden"} order-2 min-h-0 min-w-0 overflow-y-auto lg:block`}>
               {loading && restaurants.length === 0 ? (
                 <div className="grid gap-3">
                   {[0, 1, 2].map((item) => (
@@ -938,8 +947,8 @@ export default function Landing() {
         </section>
       </main>
 
-      <footer className="border-t bg-background">
-        <div className="mx-auto flex max-w-7xl flex-col gap-3 px-4 py-6 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
+      <footer className="hidden border-t bg-background">
+        <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-3 px-4 py-6 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
           <a href="/" className="flex items-center gap-2 font-semibold text-foreground">
             <img src={logo} alt="" className="size-6 rounded-md" />
             ChopMboa
