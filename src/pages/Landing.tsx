@@ -43,6 +43,19 @@ import { toast } from "sonner";
 import logo from "@/assets/logo.svg";
 import { MarketplaceMap } from "@/components/MarketplaceMap";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import {
   CustomerAccountDialog,
   CustomerOrdersDialog,
 } from "@/components/CustomerAccountDialog";
@@ -50,6 +63,7 @@ import {
 interface Coordinates {
   latitude: number;
   longitude: number;
+  accuracy?: number;
 }
 
 interface DishSuggestion {
@@ -127,14 +141,17 @@ export default function Landing() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [location, setLocation] = useState<Coordinates | null>(null);
+  const [locationFocusVersion, setLocationFocusVersion] = useState(0);
   const [locationLoading, setLocationLoading] = useState(false);
   const [locationTracking, setLocationTracking] = useState(false);
+  const [geocodingCity, setGeocodingCity] = useState(false);
   const [locationMessage, setLocationMessage] = useState<string | null>(null);
   const [city, setCity] = useState("");
   const [query, setQuery] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
   const [showAllRestaurants, setShowAllRestaurants] = useState(false);
   const [mobileView, setMobileView] = useState<"map" | "list">("map");
+  const [restaurantDrawerOpen, setRestaurantDrawerOpen] = useState(false);
   const [selectedRestaurantId, setSelectedRestaurantId] = useState<
     string | null
   >(null);
@@ -160,11 +177,12 @@ export default function Landing() {
   const [reviewPending, setReviewPending] = useState(false);
   const [customer, setCustomer] = useState<CustomerSession | null>(null);
   const [accountDialogOpen, setAccountDialogOpen] = useState(false);
-  const [accountDialogMode, setAccountDialogMode] = useState<"signup" | "login">("login");
+  const [accountFromOrder, setAccountFromOrder] = useState(false);
   const [ordersDialogOpen, setOrdersDialogOpen] = useState(false);
   const createOrder = useAction(api.orders.create);
   const searchRef = useRef<HTMLInputElement>(null);
   const locationRequestInFlight = useRef(false);
+  const LOCATION_AUTHORIZED_KEY = "chopmboa_location_authorized";
 
   const openRestaurantFromMap = useCallback((id: string) => {
     setSelectedRestaurantId(id);
@@ -185,6 +203,39 @@ export default function Landing() {
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const autoLocate = useCallback(() => {
+    if (!navigator.geolocation || !window.isSecureContext) return;
+    if (locationRequestInFlight.current) return;
+    locationRequestInFlight.current = true;
+    setLocationLoading(true);
+    setLocationMessage(null);
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        setLocation({ latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy });
+        setCity("");
+        setShowAllRestaurants(false);
+        setLocationTracking(true);
+        setLocationFocusVersion((version) => version + 1);
+        try { window.localStorage.setItem(LOCATION_AUTHORIZED_KEY, "1"); } catch { /* ignore */ }
+        locationRequestInFlight.current = false;
+        setLocationLoading(false);
+        setLocationMessage(null);
+      },
+      (error) => {
+        locationRequestInFlight.current = false;
+        setLocationLoading(false);
+        if (error.code === error.PERMISSION_DENIED) {
+          try { window.localStorage.removeItem(LOCATION_AUTHORIZED_KEY); } catch { /* ignore */ }
+          setLocationTracking(false);
+          setLocationMessage("Position non autorisée. Saisissez votre ville ou autorisez la localisation pour voir les restaurants proches.");
+        } else {
+          setLocationMessage("Position indisponible pour le moment. Saisissez votre ville ou réessayez.");
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30_000 },
+    );
   }, []);
 
   const locateUser = useCallback((startTracking = false) => {
@@ -211,11 +262,14 @@ export default function Landing() {
         setLocation({
           latitude: coords.latitude,
           longitude: coords.longitude,
+          accuracy: coords.accuracy,
         });
         if (startTracking) {
           setCity("");
           setShowAllRestaurants(false);
           setLocationTracking(true);
+          setLocationFocusVersion((version) => version + 1);
+          try { window.localStorage.setItem(LOCATION_AUTHORIZED_KEY, "1"); } catch { /* ignore */ }
         }
         locationRequestInFlight.current = false;
         if (startTracking) {
@@ -226,16 +280,47 @@ export default function Landing() {
       (error) => {
         locationRequestInFlight.current = false;
         if (startTracking) setLocationLoading(false);
-        if (error.code === error.PERMISSION_DENIED) setLocationTracking(false);
+        if (error.code === error.PERMISSION_DENIED) {
+          try { window.localStorage.removeItem(LOCATION_AUTHORIZED_KEY); } catch { /* ignore */ }
+          setLocationTracking(false);
+        }
         setLocationMessage(
           error.code === error.PERMISSION_DENIED
             ? "Position non autorisée. Saisissez votre ville ou autorisez la localisation pour voir les restaurants proches."
             : "Position indisponible pour le moment. Saisissez votre ville ou réessayez.",
         );
       },
-      { enableHighAccuracy: false, maximumAge: 15_000, timeout: 20_000 },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30_000 },
     );
   }, []);
+
+  const geocodeCity = useCallback(async () => {
+    const trimmed = city.trim();
+    if (!trimmed) return;
+    setGeocodingCity(true);
+    setLocationMessage(null);
+    try {
+      const response = await fetch(
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(trimmed + ", Cameroun")}&format=json&limit=1`,
+        { headers: { "Accept-Language": "fr" } },
+      );
+      if (!response.ok) throw new Error("Géocodage indisponible");
+      const results = (await response.json()) as Array<{ lat: string; lon: string; display_name: string }>;
+      if (!results.length) {
+        setLocationMessage(`Ville « ${trimmed} » introuvable. Essayez un autre nom.`);
+        return;
+      }
+      const { lat, lon } = results[0];
+      setLocation({ latitude: Number(lat), longitude: Number(lon), accuracy: 5000 });
+      setLocationTracking(false);
+      setLocationFocusVersion((version) => version + 1);
+      setLocationMessage(`Position définie sur ${results[0].display_name.split(",")[0]}.`);
+    } catch {
+      setLocationMessage("Impossible de localiser cette ville pour le moment. Réessayez.");
+    } finally {
+      setGeocodingCity(false);
+    }
+  }, [city]);
 
   const selectMapRestaurant = useCallback((id: string) => {
     setSelectedRestaurantId(id);
@@ -252,6 +337,42 @@ export default function Landing() {
   useEffect(() => {
     void loadMarketplace();
   }, [loadMarketplace]);
+
+  // Localisation automatique dès que la permission est déjà accordée (sans clic).
+  useEffect(() => {
+    let permission: PermissionStatus | null = null;
+    const trySilent = () => {
+      try {
+        if (window.localStorage.getItem(LOCATION_AUTHORIZED_KEY) === "1") autoLocate();
+      } catch { /* ignore */ }
+    };
+    const handleState = (state: PermissionState) => {
+      if (state === "granted") {
+        autoLocate();
+      } else if (state === "denied") {
+        try { window.localStorage.removeItem(LOCATION_AUTHORIZED_KEY); } catch { /* ignore */ }
+        setLocationTracking(false);
+        setLocationMessage("Position non autorisée. Saisissez votre ville ou autorisez la localisation pour voir les restaurants proches.");
+      }
+      // "prompt" : on garde le bouton (clic obligatoire pour demander la permission).
+    };
+
+    (async () => {
+      if (navigator.permissions && typeof navigator.permissions.query === "function") {
+        try {
+          permission = await navigator.permissions.query({ name: "geolocation" as PermissionName });
+          handleState(permission.state);
+          permission.onchange = () => { if (permission) handleState(permission.state); };
+          return;
+        } catch { /* repli ci-dessous */ }
+      }
+      trySilent();
+    })();
+
+    return () => {
+      if (permission) permission.onchange = null;
+    };
+  }, [autoLocate]);
 
   useEffect(() => {
     let active = true;
@@ -285,7 +406,7 @@ export default function Landing() {
 
     const watchId = navigator.geolocation.watchPosition(
       ({ coords }) => {
-        setLocation({ latitude: coords.latitude, longitude: coords.longitude });
+        setLocation({ latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy });
         setLocationMessage(null);
       },
       (error) => {
@@ -294,7 +415,7 @@ export default function Landing() {
           setLocationMessage("La permission de localisation a été bloquée. Autorisez la position dans les réglages du navigateur, puis réessayez.");
         }
       },
-      { enableHighAccuracy: true, maximumAge: 2_000, timeout: 20_000 },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30_000 },
     );
     return () => navigator.geolocation.clearWatch(watchId);
   }, [locationTracking, mobileView]);
@@ -490,302 +611,8 @@ export default function Landing() {
     searchRef.current?.focus();
   };
 
-  const activeRestaurant = menuRestaurant;
-
-  return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#faf9f6] text-foreground">
-      <header className="sticky top-0 z-40 border-b border-border/60 bg-background/95 backdrop-blur">
-        <div className="mx-auto flex h-14 w-full max-w-[1600px] shrink-0 items-center justify-between gap-3 px-3 sm:h-16 sm:px-6 lg:px-8">
-          <a href="/" aria-label="ChopMboa, accueil" className="flex items-center gap-2.5">
-            <img src={logo} alt="" className="size-8 rounded-xl sm:size-9" />
-            <span className="text-base font-bold tracking-tight sm:text-lg">ChopMboa</span>
-          </a>
-          <div className="flex items-center gap-2">
-            {customer ? (
-              <>
-                <span className="hidden text-sm text-muted-foreground md:inline">
-                  Bonjour {customer.name.split(" ")[0]}
-                </span>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setOrdersDialogOpen(true)}>
-                  <PackageCheck className="size-4" />
-                  <span className="hidden sm:inline">Mes commandes</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Se déconnecter"
-                  title="Se déconnecter"
-                  onClick={() => void handleCustomerSignOut()}
-                >
-                  <LogOut className="size-4" />
-                </Button>
-              </>
-            ) : (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => { setAccountDialogMode("login"); setAccountDialogOpen(true); }}
-              >
-                <User className="size-4" />
-                <span className="hidden sm:inline">Se connecter</span>
-              </Button>
-            )}
-            <span className="hidden text-sm text-muted-foreground lg:inline">
-              Vous êtes restaurateur ?
-            </span>
-            <Button asChild variant="ghost" size="sm" className="hidden lg:inline-flex">
-              <a href="/restaurateurs">Découvrir la solution</a>
-            </Button>
-            <Button asChild size="sm" className="hidden h-8 px-3 sm:h-9 sm:px-4 lg:inline-flex">
-              <a href="/auth?mode=signin&returnTo=%2Fdashboard">
-                <span className="sm:hidden">Pro</span>
-                <span className="hidden sm:inline">Connexion pro</span>
-                <ArrowRight className="size-4" />
-              </a>
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto flex w-full min-h-0 max-w-[1600px] flex-1 flex-col overflow-hidden px-2 pb-[calc(4.5rem+env(safe-area-inset-bottom))] pt-2 sm:px-4 lg:px-6 lg:pb-3 lg:pt-3">
-        <section className="relative shrink-0 overflow-visible rounded-xl bg-[#17231b] px-3 py-2 text-white shadow-lg shadow-black/10 sm:rounded-2xl sm:px-4 sm:py-3">
-          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
-            <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
-            <div className="absolute -bottom-40 left-1/3 size-72 rounded-full bg-orange-500/10 blur-3xl" />
-          </div>
-          <div className="relative z-10 w-full">
-            <h1 className="hidden text-sm font-bold leading-tight tracking-tight sm:block sm:text-base">
-              Qu’est-ce qui vous ferait plaisir aujourd’hui ?
-            </h1>
-
-            <div className="relative w-full">
-              <div className="flex items-center gap-2 rounded-2xl bg-white p-1.5 pl-3 shadow-lg shadow-black/20 sm:gap-3 sm:p-2 sm:pl-4">
-                <Search className="size-5 shrink-0 text-muted-foreground" />
-                <Input
-                  ref={searchRef}
-                  value={query}
-                  onChange={(event) => {
-                    setQuery(event.target.value);
-                    setSelectedRestaurantId(null);
-                  }}
-                  onFocus={() => setSearchFocused(true)}
-                  onBlur={() => setSearchFocused(false)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape") setSearchFocused(false);
-                  }}
-                  placeholder="Un plat, un restaurant… (ex. ndolé)"
-                  aria-label="Rechercher un plat ou un restaurant"
-                  aria-expanded={searchFocused}
-                  className="h-10 border-0 bg-transparent px-0 text-sm text-foreground shadow-none focus-visible:border-0 focus-visible:ring-0 sm:h-11 sm:text-base"
-                />
-                {query && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    aria-label="Effacer la recherche"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={resetSearch}
-                  >
-                    <X className="size-4" />
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  className="h-9 shrink-0 rounded-xl px-2.5 text-xs sm:h-11 sm:px-4 sm:text-sm"
-                  onClick={() => {
-                    setMobileView("list");
-                    setSearchFocused(false);
-                    searchRef.current?.blur();
-                  }}
-                >
-                  Rechercher
-                </Button>
-              </div>
-
-              {searchFocused && suggestions.length > 0 && (
-                <div
-                  role="listbox"
-                  aria-label="Plats disponibles à proximité"
-                  className="absolute left-0 right-0 top-full z-30 mt-2 overflow-hidden rounded-2xl border bg-background p-2 text-foreground shadow-xl"
-                >
-                  <p className="px-3 pb-1 pt-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    {query.trim()
-                      ? "Plats disponibles"
-                      : location
-                        ? "Plats disponibles près de vous"
-                        : "Suggestions de plats"}
-                  </p>
-                  {suggestions.map((suggestion) => (
-                    <button
-                      key={`${suggestion.restaurant.id}-${suggestion.item.id}`}
-                      type="button"
-                      role="option"
-                      aria-selected={false}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => selectSuggestion(suggestion)}
-                      className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-muted"
-                    >
-                      <span className="min-w-0">
-                        <span className="block truncate text-sm font-semibold">
-                          {suggestion.item.name}
-                        </span>
-                        <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                          {suggestion.restaurant.name}
-                          {suggestion.distance != null
-                            ? ` · ${suggestion.distance.toFixed(1)} km`
-                            : ""}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-sm font-semibold">
-                        {formatFcfa(suggestion.item.priceFcfa)}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="relative z-10 mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-              <div className="flex min-h-7 items-center gap-2 text-[11px] text-white/80 sm:min-h-9 sm:text-sm">
-                <MapPin className="size-4 shrink-0 text-primary" />
-                {locationLoading ? (
-                  <span>Recherche de votre position…</span>
-                ) : location ? (
-                  <span>Restaurants à moins de {NEARBY_RADIUS_KM} km</span>
-                ) : (
-                  <span>
-                    {locationMessage ?? "Activez la position pour voir les restaurants proches."}
-                  </span>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 sm:ml-2">
-                {!location && (
-                  <label className="sr-only" htmlFor="marketplace-city">
-                    Votre ville ou quartier
-                  </label>
-                )}
-                {!location && (
-                  <Input
-                    id="marketplace-city"
-                    value={city}
-                    onChange={(event) => setCity(event.target.value)}
-                    placeholder="Ville ou quartier"
-                    className="h-9 w-44 border-white/20 bg-white/10 text-sm text-white placeholder:text-white/55 focus-visible:border-white/40 focus-visible:ring-white/20"
-                  />
-                )}
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={locationLoading}
-                  onClick={() => locateUser(true)}
-                  className="h-9"
-                >
-                  <LocateFixed className="size-4" />
-                  {locationLoading
-                    ? "Localisation…"
-                    : locationTracking
-                      ? "Actualiser ma position · suivi actif"
-                      : location
-                        ? "Actualiser ma position"
-                        : "Me localiser"}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section className="mt-2 flex min-h-0 flex-1 flex-col overflow-hidden sm:mt-3">
-          <div className="mb-2 flex shrink-0 flex-wrap items-end justify-between gap-2 sm:mb-3 sm:gap-3">
-            <div>
-              <p className="hidden text-xs font-semibold uppercase tracking-[0.16em] text-primary sm:block">
-                Le marketplace
-              </p>
-              <h2 className="text-lg font-bold tracking-tight sm:mt-1 sm:text-2xl">
-                {query.trim()
-                  ? `Résultats pour « ${query.trim()} »`
-                  : city.trim()
-                    ? `Restaurants à ${city.trim()}`
-                    : location
-                      ? "Restaurants près de vous"
-                      : "Restaurants à découvrir"}
-              </h2>
-              <p className="mt-0.5 text-xs text-muted-foreground sm:mt-1 sm:text-sm">
-                {loading
-                  ? "Chargement des restaurants et des menus…"
-                  : `${visibleRestaurants.length} restaurant${visibleRestaurants.length > 1 ? "s" : ""} trouvé${visibleRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              {location && !city.trim() && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-8"
-                  onClick={() => setShowAllRestaurants((value) => !value)}
-                >
-                  {showAllRestaurants
-                    ? "Restaurants proches"
-                    : "Voir tout le marché"}
-                </Button>
-              )}
-            </div>
-          </div>
-
-          <div className="mb-2 flex shrink-0 gap-2 overflow-x-auto pb-1 sm:mb-3" role="group" aria-label="Filtrer les restaurants">
-            {([
-              ["all", "Tout"],
-              ["open", "Commandes ouvertes"],
-              ["delivery", "Livraison"],
-              ["pickup", "Retrait"],
-            ] as const).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={marketplaceMode === value}
-                onClick={() => setMarketplaceMode(value)}
-                className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${marketplaceMode === value ? "border-primary bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:border-primary/40 hover:text-foreground"}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {loadError && (
-            <div
-              role="alert"
-              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm"
-            >
-              <span>{loadError}</span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => void loadMarketplace()}
-              >
-                Réessayer
-              </Button>
-            </div>
-          )}
-
-          <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-2 overflow-hidden lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)] lg:gap-4">
-            <div className={`${mobileView === "map" ? "flex" : "hidden"} order-1 min-h-[240px] min-w-0 flex-col overflow-hidden rounded-2xl border bg-muted/40 shadow-sm sm:min-h-[320px] lg:flex lg:min-h-0`}>
-              <MarketplaceMap
-                restaurants={visibleRestaurants.map((result) => result.restaurant)}
-                userLocation={location}
-                selectedRestaurantId={selectedRestaurantId}
-                selectionVersion={mapSelectionVersion}
-                onSelectRestaurant={selectMapRestaurant}
-                onOpenRestaurant={openRestaurantFromMap}
-                onRequestLocation={() => locateUser(true)}
-              />
-            </div>
-
-            <div className={`${mobileView === "list" ? "block" : "hidden"} order-2 min-h-0 min-w-0 overflow-y-auto lg:block`}>
+  const restaurantListContent = (
+    <>
               {loading && restaurants.length === 0 ? (
                 <div className="grid gap-3">
                   {[0, 1, 2].map((item) => (
@@ -942,6 +769,360 @@ export default function Landing() {
                   </div>
                 )
               )}
+    </>
+  );
+
+  const activeRestaurant = menuRestaurant;
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#faf9f6] text-foreground">
+      <header className="sticky top-0 z-40 border-b border-border/60 bg-background/95 backdrop-blur">
+        <div className="mx-auto flex h-14 w-full max-w-[1600px] shrink-0 items-center justify-between gap-3 px-3 sm:h-16 sm:px-6 lg:px-8">
+          <a href="/" aria-label="ChopMboa, accueil" className="flex items-center gap-2.5">
+            <img src={logo} alt="" className="size-8 rounded-xl sm:size-9" />
+            <span className="text-base font-bold tracking-tight sm:text-lg">ChopMboa</span>
+          </a>
+          <div className="flex items-center gap-2">
+            {customer ? (
+              <>
+                <span className="hidden text-sm text-muted-foreground md:inline">
+                  Bonjour {customer.name.split(" ")[0]}
+                </span>
+                <Button type="button" variant="ghost" size="sm" onClick={() => setOrdersDialogOpen(true)}>
+                  <PackageCheck className="size-4" />
+                  <span className="hidden sm:inline">Mes commandes</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Se déconnecter"
+                  title="Se déconnecter"
+                  onClick={() => void handleCustomerSignOut()}
+                >
+                  <LogOut className="size-4" />
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => { setAccountFromOrder(false); setAccountDialogOpen(true); }}
+              >
+                <User className="size-4" />
+                <span className="hidden sm:inline">Se connecter</span>
+              </Button>
+            )}
+            <span className="hidden text-sm text-muted-foreground lg:inline">
+              Vous êtes restaurateur ?
+            </span>
+            <Button asChild variant="ghost" size="sm" className="hidden lg:inline-flex">
+              <a href="/restaurateurs">Découvrir la solution</a>
+            </Button>
+            <Button asChild size="sm" className="hidden h-8 px-3 sm:h-9 sm:px-4 lg:inline-flex">
+              <a href="/auth?mode=signin&returnTo=%2Fdashboard">
+                <span className="sm:hidden">Pro</span>
+                <span className="hidden sm:inline">Connexion pro</span>
+                <ArrowRight className="size-4" />
+              </a>
+            </Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto flex w-full min-h-0 max-w-[1600px] flex-1 flex-col overflow-hidden px-2 pb-[calc(4.5rem+env(safe-area-inset-bottom))] pt-2 sm:px-4 lg:px-6 lg:pb-3 lg:pt-3">
+        <section className="relative shrink-0 overflow-visible rounded-xl bg-[#17231b] px-3 py-2 text-white shadow-lg shadow-black/10 sm:rounded-2xl sm:px-4 sm:py-3">
+          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
+            <div className="absolute -right-16 -top-24 size-72 rounded-full bg-primary/20 blur-3xl" />
+            <div className="absolute -bottom-40 left-1/3 size-72 rounded-full bg-orange-500/10 blur-3xl" />
+          </div>
+          <div className="relative z-10 w-full">
+            <h1 className="hidden text-sm font-bold leading-tight tracking-tight sm:block sm:text-base">
+              Qu’est-ce qui vous ferait plaisir aujourd’hui ?
+            </h1>
+
+            <div className="relative w-full">
+              <div className="flex items-center gap-2 rounded-2xl bg-white p-1.5 pl-3 shadow-lg shadow-black/20 sm:gap-3 sm:p-2 sm:pl-4">
+                <Search className="size-5 shrink-0 text-muted-foreground" />
+                <Input
+                  ref={searchRef}
+                  value={query}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setSelectedRestaurantId(null);
+                  }}
+                  onFocus={() => setSearchFocused(true)}
+                  onBlur={() => setSearchFocused(false)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") setSearchFocused(false);
+                  }}
+                  placeholder="Un plat, un restaurant… (ex. ndolé)"
+                  aria-label="Rechercher un plat ou un restaurant"
+                  aria-expanded={searchFocused}
+                  className="h-10 border-0 bg-transparent px-0 text-sm text-foreground shadow-none focus-visible:border-0 focus-visible:ring-0 sm:h-11 sm:text-base"
+                />
+                {query && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label="Effacer la recherche"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={resetSearch}
+                  >
+                    <X className="size-4" />
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  className="h-9 shrink-0 rounded-xl px-2.5 text-xs sm:h-11 sm:px-4 sm:text-sm"
+                  onClick={() => {
+                    setMobileView("list");
+                    setSearchFocused(false);
+                    searchRef.current?.blur();
+                  }}
+                >
+                  Rechercher
+                </Button>
+              </div>
+
+              {searchFocused && suggestions.length > 0 && (
+                <div
+                  role="listbox"
+                  aria-label="Plats disponibles à proximité"
+                  className="absolute left-0 right-0 top-full z-30 mt-2 overflow-hidden rounded-2xl border bg-background p-2 text-foreground shadow-xl"
+                >
+                  <p className="px-3 pb-1 pt-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {query.trim()
+                      ? "Plats disponibles"
+                      : location
+                        ? "Plats disponibles près de vous"
+                        : "Suggestions de plats"}
+                  </p>
+                  {suggestions.map((suggestion) => (
+                    <button
+                      key={`${suggestion.restaurant.id}-${suggestion.item.id}`}
+                      type="button"
+                      role="option"
+                      aria-selected={false}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => selectSuggestion(suggestion)}
+                      className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-muted"
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold">
+                          {suggestion.item.name}
+                        </span>
+                        <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                          {suggestion.restaurant.name}
+                          {suggestion.distance != null
+                            ? ` · ${suggestion.distance.toFixed(1)} km`
+                            : ""}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-sm font-semibold">
+                        {formatFcfa(suggestion.item.priceFcfa)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="relative z-10 mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+              <div className="flex min-h-7 items-center gap-2 text-[11px] text-white/80 sm:min-h-9 sm:text-sm">
+                <MapPin className="size-4 shrink-0 text-primary" />
+                {locationLoading ? (
+                  <span>Recherche de votre position…</span>
+                ) : location ? (
+                  <>
+                    <span className="sm:hidden">
+                      GPS ±{Math.round((location.accuracy ?? 0) / 1000)} km{(location.accuracy ?? 0) > 1000 ? " · approx." : ""}
+                    </span>
+                    <span className="hidden sm:inline">
+                      GPS · précision estimée ±{Math.round(location.accuracy ?? 0)} m · restaurants à moins de {NEARBY_RADIUS_KM} km{(location.accuracy ?? 0) > 1000 ? " · Position approximative : activez le GPS précis dans les réglages du navigateur" : ""}
+                    </span>
+                  </>
+                ) : (
+                  <span>
+                    {locationMessage ?? "Activez la position pour voir les restaurants proches."}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 sm:ml-2">
+                {!location && (
+                  <label className="sr-only" htmlFor="marketplace-city">
+                    Votre ville ou quartier
+                  </label>
+                )}
+                {!location && (
+                  <>
+                    <Input
+                      id="marketplace-city"
+                      value={city}
+                      onChange={(event) => setCity(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === "Enter") void geocodeCity(); }}
+                      placeholder="Ville ou quartier"
+                      className="h-9 w-44 border-white/20 bg-white/10 text-sm text-white placeholder:text-white/55 focus-visible:border-white/40 focus-visible:ring-white/20"
+                    />
+                    {city.trim() && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={geocodingCity}
+                        onClick={() => void geocodeCity()}
+                        className="h-9"
+                      >
+                        <span className="hidden sm:inline">{geocodingCity ? "Recherche…" : "Utiliser cette ville"}</span>
+                        <span className="sm:hidden">{geocodingCity ? "…" : "OK"}</span>
+                      </Button>
+                    )}
+                  </>
+                )}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={locationLoading}
+                  onClick={() => locateUser(true)}
+                  className="h-9"
+                >
+                  <LocateFixed className="size-4" />
+                  <span className="hidden sm:inline">
+                    {locationLoading
+                      ? "Localisation…"
+                      : locationTracking
+                        ? "Actualiser ma position · suivi actif"
+                        : location
+                          ? "Actualiser ma position"
+                          : "Me localiser"}
+                  </span>
+                </Button>
+                {location && (location.accuracy ?? 0) > 1000 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => { setLocation(null); setLocationTracking(false); }}
+                    className="h-9 text-white/80 hover:text-white"
+                  >
+                    <MapPin className="size-4 sm:hidden" />
+                    <span className="hidden sm:inline">Saisir ma ville</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="mt-2 flex min-h-0 flex-1 flex-col overflow-hidden sm:mt-3">
+          <div className="mb-2 flex shrink-0 flex-wrap items-end justify-between gap-2 sm:mb-3 sm:gap-3">
+            <div>
+              <p className="hidden text-xs font-semibold uppercase tracking-[0.16em] text-primary sm:block">
+                Le marketplace
+              </p>
+              <h2 className="text-lg font-bold tracking-tight sm:mt-1 sm:text-2xl">
+                {query.trim()
+                  ? `Résultats pour « ${query.trim()} »`
+                  : city.trim()
+                    ? `Restaurants à ${city.trim()}`
+                    : location
+                      ? "Restaurants près de vous"
+                      : "Restaurants à découvrir"}
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground sm:mt-1 sm:text-sm">
+                {loading
+                  ? "Chargement des restaurants et des menus…"
+                  : `${visibleRestaurants.length} restaurant${visibleRestaurants.length > 1 ? "s" : ""} trouvé${visibleRestaurants.length > 1 ? "s" : ""}${location && !showAllRestaurants && !city.trim() ? ` dans un rayon de ${NEARBY_RADIUS_KM} km` : ""}`}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              {location && !city.trim() && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8"
+                  onClick={() => setShowAllRestaurants((value) => !value)}
+                >
+                  {showAllRestaurants
+                    ? "Restaurants proches"
+                    : "Voir tout le marché"}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className="mb-2 flex shrink-0 items-center gap-2 sm:mb-3" role="group" aria-label="Filtrer les restaurants">
+            <div className="sm:hidden">
+              <Select value={marketplaceMode} onValueChange={(value) => setMarketplaceMode(value as MarketplaceMode)}>
+                <SelectTrigger size="sm" className="h-8 w-36 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Tout</SelectItem>
+                  <SelectItem value="open">Commandes ouvertes</SelectItem>
+                  <SelectItem value="delivery">Livraison</SelectItem>
+                  <SelectItem value="pickup">Retrait</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="hidden shrink-0 gap-2 overflow-x-auto pb-1 sm:flex" role="group" aria-label="Filtrer les restaurants">
+              {([
+                ["all", "Tout"],
+                ["open", "Commandes ouvertes"],
+                ["delivery", "Livraison"],
+                ["pickup", "Retrait"],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={marketplaceMode === value}
+                  onClick={() => setMarketplaceMode(value)}
+                  className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${marketplaceMode === value ? "border-primary bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:border-primary/40 hover:text-foreground"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {loadError && (
+            <div
+              role="alert"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm"
+            >
+              <span>{loadError}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void loadMarketplace()}
+              >
+                Réessayer
+              </Button>
+            </div>
+          )}
+
+          <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-2 overflow-hidden lg:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)] lg:gap-4">
+            <div className="flex order-1 min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border bg-muted/40 shadow-sm lg:min-h-0">
+              <MarketplaceMap
+                restaurants={visibleRestaurants.map((result) => result.restaurant)}
+                userLocation={location}
+                locationLoading={locationLoading}
+                locationFocusVersion={locationFocusVersion}
+                selectedRestaurantId={selectedRestaurantId}
+                selectionVersion={mapSelectionVersion}
+                onSelectRestaurant={selectMapRestaurant}
+                onOpenRestaurant={openRestaurantFromMap}
+                onRequestLocation={() => locateUser(true)}
+              />
+            </div>
+
+            <div className="hidden min-h-0 min-w-0 overflow-y-auto lg:block">
+              {restaurantListContent}
             </div>
           </div>
         </section>
@@ -1143,7 +1324,7 @@ export default function Landing() {
                     className="w-full"
                     onClick={() => {
                       setOrderDialogOpen(false);
-                      setAccountDialogMode("signup");
+                      setAccountFromOrder(true);
                       setAccountDialogOpen(true);
                     }}
                   >
@@ -1171,17 +1352,30 @@ export default function Landing() {
 
       <CustomerAccountDialog
         open={accountDialogOpen}
-        onOpenChange={setAccountDialogOpen}
-        mode={accountDialogMode}
-        prefill={accountDialogMode === "signup" && placedOrder
+        onOpenChange={(value) => {
+          setAccountDialogOpen(value);
+          if (!value) setAccountFromOrder(false);
+        }}
+        prefill={accountFromOrder && placedOrder
           ? { fullName: customerName, phone: customerPhone, orderId: placedOrder.id }
           : undefined}
         onAuthenticated={(nextCustomer) => {
           setCustomer(nextCustomer);
-          if (accountDialogMode === "signup" && placedOrder) setOrderDialogOpen(true);
+          if (placedOrder) setOrderDialogOpen(true);
         }}
       />
       <CustomerOrdersDialog open={ordersDialogOpen} onOpenChange={setOrdersDialogOpen} />
+
+      <Sheet open={restaurantDrawerOpen} onOpenChange={setRestaurantDrawerOpen}>
+        <SheetContent side="bottom" className="max-h-[80vh] overflow-y-auto rounded-t-2xl lg:hidden">
+          <SheetHeader>
+            <SheetTitle>Restaurants ({visibleRestaurants.length})</SheetTitle>
+          </SheetHeader>
+          <div className="px-4 pb-4">
+            {restaurantListContent}
+          </div>
+        </SheetContent>
+      </Sheet>
 
       <nav
         aria-label="Navigation du marketplace"
@@ -1191,18 +1385,16 @@ export default function Landing() {
         <div className="mx-auto grid max-w-lg grid-cols-2 gap-2">
           <button
             type="button"
-            aria-pressed={mobileView === "map"}
-            onClick={() => setMobileView("map")}
-            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${mobileView === "map" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
+            onClick={() => setRestaurantDrawerOpen(false)}
+            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${!restaurantDrawerOpen ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
           >
             <MapPin className="size-4" />
             Carte
           </button>
           <button
             type="button"
-            aria-pressed={mobileView === "list"}
-            onClick={() => setMobileView("list")}
-            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${mobileView === "list" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
+            onClick={() => setRestaurantDrawerOpen(true)}
+            className={`flex h-11 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors ${restaurantDrawerOpen ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}
           >
             <Store className="size-4" />
             Restaurants ({visibleRestaurants.length})

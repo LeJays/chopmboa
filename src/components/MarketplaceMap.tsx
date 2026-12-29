@@ -14,11 +14,14 @@ import { MAP_ATTRIBUTION, MAP_STYLE_URL } from "@/lib/maplibre";
 interface Coordinates {
   latitude: number;
   longitude: number;
+  accuracy?: number;
 }
 
 interface MarketplaceMapProps {
   restaurants: MarketplaceRestaurant[];
   userLocation: Coordinates | null;
+  locationLoading?: boolean;
+  locationFocusVersion: number;
   selectedRestaurantId: string | null;
   selectionVersion: number;
   onSelectRestaurant: (id: string) => void;
@@ -41,6 +44,8 @@ function restaurantCoordinates(
 export function MarketplaceMap({
   restaurants,
   userLocation,
+  locationLoading = false,
+  locationFocusVersion,
   selectedRestaurantId,
   selectionVersion,
   onSelectRestaurant,
@@ -49,6 +54,8 @@ export function MarketplaceMap({
 }: MarketplaceMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
+  const userLocationRef = useRef(userLocation);
+  userLocationRef.current = userLocation;
   const markersRef = useRef<Marker[]>([]);
   const fitKeyRef = useRef<string | null>(null);
   const lastFocusedRestaurantRef = useRef<{ id: string; version: number } | null>(null);
@@ -106,7 +113,61 @@ export function MarketplaceMap({
 
   useEffect(() => {
     const map = mapRef.current;
+    const currentLocation = userLocationRef.current;
+    if (!map || !ready || !currentLocation || locationFocusVersion < 1) return;
+    map.easeTo({
+      center: [currentLocation.longitude, currentLocation.latitude],
+      zoom: Math.max(map.getZoom(), 15),
+      duration: 550,
+    });
+  }, [ready, locationFocusVersion]);
+
+  useEffect(() => {
+    const map = mapRef.current;
     if (!map || !ready) return;
+
+    const accuracySourceId = "marketplace-user-accuracy";
+    if (!map.getSource(accuracySourceId)) {
+      map.addSource(accuracySourceId, {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+      map.addLayer({
+        id: "marketplace-user-accuracy-fill",
+        type: "fill",
+        source: accuracySourceId,
+        paint: { "fill-color": "#2563eb", "fill-opacity": 0.1 },
+      });
+      map.addLayer({
+        id: "marketplace-user-accuracy-outline",
+        type: "line",
+        source: accuracySourceId,
+        paint: { "line-color": "#2563eb", "line-opacity": 0.35, "line-width": 1.5 },
+      });
+    }
+    const accuracySource = map.getSource(accuracySourceId) as GeoJSONSource;
+    if (userLocation && userLocation.accuracy != null && Number.isFinite(userLocation.accuracy)) {
+      const earthRadiusMeters = 6_371_000;
+      const angularRadius = Math.max(userLocation.accuracy, 5) / earthRadiusMeters;
+      const latitudeRadians = (userLocation.latitude * Math.PI) / 180;
+      const longitudeScale = Math.max(Math.cos(latitudeRadians), 0.01);
+      const ring = Array.from({ length: 65 }, (_, index) => {
+        const angle = (index / 64) * Math.PI * 2;
+        const latitude = userLocation.latitude + (angularRadius * Math.sin(angle) * 180) / Math.PI;
+        const longitude = userLocation.longitude + (angularRadius * Math.cos(angle) * 180) / (Math.PI * longitudeScale);
+        return [longitude, latitude];
+      });
+      accuracySource.setData({
+        type: "FeatureCollection",
+        features: [{
+          type: "Feature",
+          properties: {},
+          geometry: { type: "Polygon", coordinates: [ring] },
+        }],
+      });
+    } else {
+      accuracySource.setData({ type: "FeatureCollection", features: [] });
+    }
 
     markersRef.current.forEach((marker) => marker.remove());
     markersRef.current = [];
@@ -158,8 +219,9 @@ export function MarketplaceMap({
         userLocation.latitude,
       ];
       const element = document.createElement("div");
-      element.setAttribute("aria-label", "Votre position");
-      element.title = "Votre position";
+      const accuracy = Math.round(userLocation.accuracy ?? 0);
+      element.setAttribute("aria-label", `Votre position, précision estimée à ${accuracy} mètres`);
+      element.title = `Votre position · précision estimée ±${accuracy} m`;
       Object.assign(element.style, {
         width: "18px",
         height: "18px",
@@ -179,7 +241,9 @@ export function MarketplaceMap({
     const fitKey = `${userLocation ? "with-user" : "without-user"}:${restaurants.map((restaurant) => restaurant.id).join(",")}`;
     if (points.length > 0 && fitKeyRef.current !== fitKey) {
       fitKeyRef.current = fitKey;
-      if (points.length === 1) {
+      if (userLocation && locationFocusVersion > 0 && !selectedRestaurantId) {
+        map.easeTo({ center: [userLocation.longitude, userLocation.latitude], zoom: 15, duration: 550 });
+      } else if (points.length === 1) {
         map.easeTo({ center: points[0], zoom: 14, duration: 500 });
       } else {
         const bounds = new LngLatBounds();
@@ -359,7 +423,7 @@ export function MarketplaceMap({
       });
 
     return () => controller.abort();
-  }, [ready, selectedRestaurantId, selectedCoordinates?.[0], selectedCoordinates?.[1], userLocation?.latitude.toFixed(3), userLocation?.longitude.toFixed(3)]);
+  }, [ready, selectedRestaurantId, selectedCoordinates?.[0], selectedCoordinates?.[1], userLocation?.latitude?.toFixed(3), userLocation?.longitude?.toFixed(3)]);
 
   return (
     <div className="relative h-full min-h-0 w-full">
@@ -372,18 +436,22 @@ export function MarketplaceMap({
           <div className="min-w-0 flex-1">
             <p className="truncate text-sm font-semibold">{selectedRestaurant.name}</p>
             <p className="text-xs text-muted-foreground">
-              {!userLocation
-                ? "Activez votre position pour calculer le trajet"
-                : routeLoading
-                  ? "Calcul de l’itinéraire…"
-                  : routeSummary
-                    ? `${routeSummary.distanceKm.toFixed(1)} km · environ ${routeSummary.durationMin} min`
-                    : routeError
-                      ? "Trajet indisponible pour le moment"
-                      : "Votre itinéraire"}
+              {locationLoading
+                ? "Localisation en cours…"
+                : !userLocation
+                  ? "Activez votre position pour calculer le trajet"
+                  : routeLoading
+                    ? "Calcul de l’itinéraire…"
+                    : routeSummary
+                      ? `${routeSummary.distanceKm.toFixed(1)} km · environ ${routeSummary.durationMin} min`
+                      : routeError
+                        ? "Trajet indisponible pour le moment"
+                        : "Votre itinéraire"}
             </p>
           </div>
-          {!userLocation ? (
+          {locationLoading ? (
+            <span className="shrink-0 rounded-xl bg-muted px-3 py-2 text-xs font-semibold text-muted-foreground">Localisation…</span>
+          ) : !userLocation ? (
             <button type="button" onClick={onRequestLocation} className="shrink-0 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground">Activer</button>
           ) : directionsUrl ? (
             <a href={directionsUrl} target="_blank" rel="noreferrer" className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground">
@@ -401,7 +469,7 @@ export function MarketplaceMap({
           <>
             <span className="mx-1 h-3 border-l" />
             <span className="size-2.5 rounded-full bg-blue-600 ring-2 ring-blue-600/20" />
-            Votre position
+            GPS ±{Math.round(userLocation.accuracy ?? 0)} m
           </>
         )}
       </div>

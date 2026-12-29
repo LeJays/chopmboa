@@ -42,7 +42,6 @@ function phoneDigits(value: string) {
 export interface CustomerAccountDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  mode: "signup" | "login";
   prefill?: { fullName?: string; phone?: string; orderId?: string };
   onAuthenticated: (customer: CustomerSession) => void;
 }
@@ -50,7 +49,6 @@ export interface CustomerAccountDialogProps {
 export function CustomerAccountDialog({
   open,
   onOpenChange,
-  mode,
   prefill,
   onAuthenticated,
 }: CustomerAccountDialogProps) {
@@ -59,10 +57,6 @@ export function CustomerAccountDialog({
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [remember, setRemember] = useState(true);
-  const [loginMethod, setLoginMethod] = useState<"email" | "phone">("email");
-  const [loginEmail, setLoginEmail] = useState("");
-  const [loginName, setLoginName] = useState("");
-  const [loginPhone, setLoginPhone] = useState("");
   const [otp, setOtp] = useState("");
   const [otpEmail, setOtpEmail] = useState("");
   const [otpName, setOtpName] = useState<string | undefined>(undefined);
@@ -78,10 +72,6 @@ export function CustomerAccountDialog({
     setPhone(prefill?.phone ?? "");
     setEmail("");
     setRemember(true);
-    setLoginMethod("email");
-    setLoginEmail("");
-    setLoginName("");
-    setLoginPhone("");
     setOtp("");
     setOtpEmail("");
     setOtpName(undefined);
@@ -89,7 +79,7 @@ export function CustomerAccountDialog({
     setOtpMessage("");
     setError(null);
     setPending(false);
-  }, [open, mode, prefill?.fullName, prefill?.phone, prefill?.orderId]);
+  }, [open, prefill?.fullName, prefill?.phone, prefill?.orderId]);
 
   const requestSignup = async () => {
     const result = await apiClient.customerSignupRequest({
@@ -106,46 +96,15 @@ export function CustomerAccountDialog({
     setOtp("");
   };
 
-  const requestLogin = async () => {
-    if (loginMethod === "email") {
-      const result = await apiClient.customerLoginRequest({
-        email: loginEmail.trim(),
-        remember,
-      });
-      setOtpEmail(loginEmail.trim().toLowerCase());
-      setOtpName(undefined);
-      setOtpPhone(undefined);
-      setOtpMessage(result.message);
-    } else {
-      const result = await apiClient.customerLoginRequest({
-        fullName: loginName.trim(),
-        phone: loginPhone.trim(),
-        remember,
-      });
-      setOtpEmail("");
-      setOtpName(loginName.trim());
-      setOtpPhone(loginPhone.trim());
-      setOtpMessage(result.message);
-    }
-    setOtp("");
-  };
-
   const handleFormSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError(null);
-    if (mode === "signup") {
-      if (fullName.trim().length < 2) return setError("Indiquez votre nom complet.");
-      if (phoneDigits(phone).length < 8) return setError("Entrez un numéro de téléphone valide.");
-      if (!looksLikeEmail(email)) return setError("Entrez une adresse email valide.");
-    } else if (loginMethod === "email") {
-      if (!looksLikeEmail(loginEmail)) return setError("Entrez une adresse email valide.");
-    } else if (loginName.trim().length < 2 || phoneDigits(loginPhone).length < 8) {
-      return setError("Indiquez votre nom complet et votre numéro de téléphone.");
-    }
+    if (fullName.trim().length < 2) return setError("Indiquez votre nom complet.");
+    if (phoneDigits(phone).length < 8) return setError("Entrez un numéro de téléphone valide.");
+    if (!looksLikeEmail(email)) return setError("Entrez une adresse email valide.");
     setPending(true);
     try {
-      if (mode === "signup") await requestSignup();
-      else await requestLogin();
+      await requestSignup();
       setStep("otp");
     } catch (err) {
       setError(err instanceof Error ? err.message : "La demande a échoué.");
@@ -158,8 +117,7 @@ export function CustomerAccountDialog({
     setError(null);
     setPending(true);
     try {
-      if (mode === "signup") await requestSignup();
-      else await requestLogin();
+      await requestSignup();
       toast.success("Un nouveau code à 6 chiffres vient d’être envoyé.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "La demande a échoué.");
@@ -196,131 +154,65 @@ export function CustomerAccountDialog({
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>
-            {step === "otp"
-              ? "Entrez le code reçu"
-              : mode === "signup"
-                ? "Créer mon compte"
-                : "Se connecter"}
+            {step === "otp" ? "Entrez le code reçu" : "Mon compte"}
           </DialogTitle>
           <DialogDescription>
             {step === "otp"
               ? "Sans mot de passe : le code reçu par email suffit."
-              : mode === "signup"
-                ? "Un code à 6 chiffres sera envoyé à votre email. Aucun mot de passe à retenir."
-                : "Pas de mot de passe : un code à 6 chiffres sera envoyé à l’email du compte."}
+              : "Indiquez votre nom, votre téléphone et votre email. Un code à 6 chiffres sera envoyé à votre email. Aucun mot de passe à retenir."}
           </DialogDescription>
         </DialogHeader>
 
         {step === "form" ? (
           <form onSubmit={handleFormSubmit} className="space-y-4">
-            {mode === "signup" ? (
-              <>
-                {prefill?.orderId && (
-                  <p className="rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
-                    Votre commande sera rattachée à votre compte.
-                  </p>
-                )}
-                <div className="space-y-1.5">
-                  <Label htmlFor="customer-fullname" className="text-xs">Nom complet</Label>
-                  <Input
-                    id="customer-fullname"
-                    autoComplete="name"
-                    value={fullName}
-                    onChange={(event) => setFullName(event.target.value)}
-                    placeholder="Nom complet"
-                    disabled={pending}
-                    required
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="customer-phone" className="text-xs">Téléphone</Label>
-                  <Input
-                    id="customer-phone"
-                    autoComplete="tel"
-                    inputMode="tel"
-                    value={phone}
-                    onChange={(event) => setPhone(event.target.value)}
-                    placeholder="+237 6…"
-                    disabled={pending}
-                    required
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="customer-email" className="text-xs">Email</Label>
-                  <Input
-                    id="customer-email"
-                    type="email"
-                    autoComplete="email"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                    placeholder="vous@exemple.com"
-                    disabled={pending}
-                    required
-                  />
-                  <p className="text-[11px] text-muted-foreground">
-                    Le code de vérification part à cette adresse.
-                  </p>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="grid grid-cols-2 gap-2 rounded-xl bg-muted/50 p-1">
-                  {(["email", "phone"] as const).map((value) => (
-                    <button
-                      key={value}
-                      type="button"
-                      onClick={() => setLoginMethod(value)}
-                      className={`rounded-lg px-3 py-2 text-sm font-semibold ${loginMethod === value ? "bg-background shadow-sm" : "text-muted-foreground"}`}
-                    >
-                      {value === "email" ? "Par email" : "Nom + téléphone"}
-                    </button>
-                  ))}
-                </div>
-                {loginMethod === "email" ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="customer-login-email" className="text-xs">Email</Label>
-                    <Input
-                      id="customer-login-email"
-                      type="email"
-                      autoComplete="email"
-                      value={loginEmail}
-                      onChange={(event) => setLoginEmail(event.target.value)}
-                      placeholder="vous@exemple.com"
-                      disabled={pending}
-                      required
-                    />
-                  </div>
-                ) : (
-                  <>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="customer-login-name" className="text-xs">Nom complet</Label>
-                      <Input
-                        id="customer-login-name"
-                        autoComplete="name"
-                        value={loginName}
-                        onChange={(event) => setLoginName(event.target.value)}
-                        placeholder="Le nom utilisé à la commande"
-                        disabled={pending}
-                        required
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="customer-login-phone" className="text-xs">Téléphone</Label>
-                      <Input
-                        id="customer-login-phone"
-                        autoComplete="tel"
-                        inputMode="tel"
-                        value={loginPhone}
-                        onChange={(event) => setLoginPhone(event.target.value)}
-                        placeholder="+237 6…"
-                        disabled={pending}
-                        required
-                      />
-                    </div>
-                  </>
-                )}
-              </>
-            )}
+            <>
+              {prefill?.orderId && (
+                <p className="rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+                  Votre commande sera rattachée à votre compte.
+                </p>
+              )}
+              <div className="space-y-1.5">
+                <Label htmlFor="customer-fullname" className="text-xs">Nom complet</Label>
+                <Input
+                  id="customer-fullname"
+                  autoComplete="name"
+                  value={fullName}
+                  onChange={(event) => setFullName(event.target.value)}
+                  placeholder="Nom complet"
+                  disabled={pending}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="customer-phone" className="text-xs">Téléphone</Label>
+                <Input
+                  id="customer-phone"
+                  autoComplete="tel"
+                  inputMode="tel"
+                  value={phone}
+                  onChange={(event) => setPhone(event.target.value)}
+                  placeholder="+237 6…"
+                  disabled={pending}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="customer-email" className="text-xs">Email</Label>
+                <Input
+                  id="customer-email"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  placeholder="vous@exemple.com"
+                  disabled={pending}
+                  required
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  Le code de vérification part à cette adresse.
+                </p>
+              </div>
+            </>
 
             <label htmlFor="customer-remember" className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3">
               <Checkbox
@@ -345,7 +237,7 @@ export function CustomerAccountDialog({
               {pending ? <Loader2 className="size-4 animate-spin" /> : (
                 <>
                   <MailCheck className="mr-2 size-4" />
-                  {mode === "signup" ? "Recevoir le code" : "Recevoir le code de connexion"}
+                  Recevoir le code
                 </>
               )}
             </Button>
