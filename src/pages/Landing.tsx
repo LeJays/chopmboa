@@ -6,6 +6,7 @@ import {
   CircleCheck,
   LocateFixed,
   Loader2,
+  LogOut,
   Minus,
   MapPin,
   Navigation,
@@ -17,6 +18,7 @@ import {
   Star,
   Store,
   Truck,
+  User,
   Utensils,
   X,
 } from "lucide-react";
@@ -31,6 +33,7 @@ import {
 import { Input } from "@/components/ui/input";
 import {
   apiClient,
+  type CustomerSession,
   type MarketplaceMenuItem,
   type MarketplaceRestaurant,
 } from "@/lib/api-client";
@@ -39,6 +42,10 @@ import { api, useAction } from "@/lib/neon-actions";
 import { toast } from "sonner";
 import logo from "@/assets/logo.svg";
 import { MarketplaceMap } from "@/components/MarketplaceMap";
+import {
+  CustomerAccountDialog,
+  CustomerOrdersDialog,
+} from "@/components/CustomerAccountDialog";
 
 interface Coordinates {
   latitude: number;
@@ -151,6 +158,10 @@ export default function Landing() {
   const [reviewRating, setReviewRating] = useState(0);
   const [reviewComment, setReviewComment] = useState("");
   const [reviewPending, setReviewPending] = useState(false);
+  const [customer, setCustomer] = useState<CustomerSession | null>(null);
+  const [accountDialogOpen, setAccountDialogOpen] = useState(false);
+  const [accountDialogMode, setAccountDialogMode] = useState<"signup" | "login">("login");
+  const [ordersDialogOpen, setOrdersDialogOpen] = useState(false);
   const createOrder = useAction(api.orders.create);
   const searchRef = useRef<HTMLInputElement>(null);
   const locationRequestInFlight = useRef(false);
@@ -236,6 +247,31 @@ export default function Landing() {
   useEffect(() => {
     void loadMarketplace();
   }, [loadMarketplace]);
+
+  useEffect(() => {
+    let active = true;
+    void apiClient.customerMe()
+      .then(({ customer: current }) => { if (active) setCustomer(current); })
+      .catch(() => { /* visiteur sans compte client */ });
+    return () => { active = false; };
+  }, []);
+
+  // Un client connecté retrouve son nom et son téléphone dans le formulaire de commande.
+  useEffect(() => {
+    if (!customer) return;
+    setCustomerName((current) => current || customer.name || "");
+    setCustomerPhone((current) => current || customer.phone || "");
+  }, [customer]);
+
+  const handleCustomerSignOut = async () => {
+    try {
+      await apiClient.customerSignOut();
+      setCustomer(null);
+      toast.success("Vous êtes déconnecté.");
+    } catch {
+      toast.error("La déconnexion a échoué. Réessayez.");
+    }
+  };
 
   useEffect(() => {
     if (!locationTracking) return;
@@ -448,6 +484,37 @@ export default function Landing() {
             <span className="text-base font-bold tracking-tight sm:text-lg">ChopMboa</span>
           </a>
           <div className="flex items-center gap-2">
+            {customer ? (
+              <>
+                <span className="hidden text-sm text-muted-foreground md:inline">
+                  Bonjour {customer.name.split(" ")[0]}
+                </span>
+                <Button type="button" variant="ghost" size="sm" onClick={() => setOrdersDialogOpen(true)}>
+                  <PackageCheck className="size-4" />
+                  <span className="hidden sm:inline">Mes commandes</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Se déconnecter"
+                  title="Se déconnecter"
+                  onClick={() => void handleCustomerSignOut()}
+                >
+                  <LogOut className="size-4" />
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => { setAccountDialogMode("login"); setAccountDialogOpen(true); }}
+              >
+                <User className="size-4" />
+                <span className="hidden sm:inline">Se connecter</span>
+              </Button>
+            )}
             <span className="hidden text-sm text-muted-foreground lg:inline">
               Vous êtes restaurateur ?
             </span>
@@ -1052,6 +1119,29 @@ export default function Landing() {
               ) : (
                 <div className="rounded-xl bg-muted/50 p-3 text-center text-xs text-muted-foreground">{orderStatus === "cancelled" ? "Cette commande a été annulée." : "Tu pourras noter le restaurant une fois la commande livrée ou retirée."}</div>
               )}
+              {customer ? (
+                <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-center text-xs text-muted-foreground">
+                  Commande liée à votre compte. Retrouvez-la dans « Mes commandes ».
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-xl border p-4 text-center">
+                  <p className="font-semibold">Retrouvez vos commandes</p>
+                  <p className="text-xs text-muted-foreground">
+                    Créez votre compte en une minute : un code à 6 chiffres part par email. Sans compte, cette commande reste valide.
+                  </p>
+                  <Button
+                    type="button"
+                    className="w-full"
+                    onClick={() => {
+                      setOrderDialogOpen(false);
+                      setAccountDialogMode("signup");
+                      setAccountDialogOpen(true);
+                    }}
+                  >
+                    <User className="mr-2 size-4" /> Créer mon compte pour retrouver mes commandes
+                  </Button>
+                </div>
+              )}
               <Button type="button" variant="outline" className="w-full" onClick={() => setOrderDialogOpen(false)}>Continuer à explorer</Button>
             </>
           )}
@@ -1069,6 +1159,20 @@ export default function Landing() {
       {placedOrder && !orderDialogOpen && (
         <Button type="button" variant="secondary" className={`fixed right-3 z-50 rounded-full shadow-lg ${basketCount > 0 ? "bottom-[calc(10rem+env(safe-area-inset-bottom))] lg:bottom-20" : "bottom-[calc(5.25rem+env(safe-area-inset-bottom))] lg:bottom-4"}`} onClick={() => setOrderDialogOpen(true)}><PackageCheck className="mr-2 size-4" />Suivre {placedOrder.orderNumber}</Button>
       )}
+
+      <CustomerAccountDialog
+        open={accountDialogOpen}
+        onOpenChange={setAccountDialogOpen}
+        mode={accountDialogMode}
+        prefill={accountDialogMode === "signup" && placedOrder
+          ? { fullName: customerName, phone: customerPhone, orderId: placedOrder.id }
+          : undefined}
+        onAuthenticated={(nextCustomer) => {
+          setCustomer(nextCustomer);
+          if (accountDialogMode === "signup" && placedOrder) setOrderDialogOpen(true);
+        }}
+      />
+      <CustomerOrdersDialog open={ordersDialogOpen} onOpenChange={setOrdersDialogOpen} />
 
       <nav
         aria-label="Navigation du marketplace"

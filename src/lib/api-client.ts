@@ -6,6 +6,25 @@ export interface SessionUser {
   isSuperAdmin?: boolean;
 }
 
+export interface CustomerSession {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+}
+
+export interface CustomerOrderSummary {
+  id: string;
+  order_number: string;
+  status: string;
+  order_type: "delivery" | "takeout" | "dine_in";
+  total_fcfa: number;
+  payment_method: string;
+  restaurant_name: string;
+  created_at: string;
+  review: { rating: number; comment: string | null } | null;
+}
+
 export interface MarketplaceMenuItem {
   id: string;
   name: string;
@@ -123,6 +142,24 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  customerMe: () => request<{ customer: CustomerSession | null }>("/api/customer/me", undefined, true),
+  customerSignupRequest: (data: { fullName: string; phone: string; email: string; orderId?: string; remember: boolean }) =>
+    request<{ ok: true; message: string }>("/api/customer/signup/request", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  customerLoginRequest: (data: { email?: string; fullName?: string; phone?: string; remember: boolean }) =>
+    request<{ ok: true; message: string }>("/api/customer/login/request", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  customerVerify: (data: { email?: string; fullName?: string; phone?: string; code: string }) =>
+    request<{ ok: true; customer: CustomerSession }>("/api/customer/verify", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  customerOrders: () => request<CustomerOrderSummary[]>("/api/customer/orders", undefined, true),
+  customerSignOut: () => request<{ ok: true }>("/api/customer/signout", { method: "POST" }),
   signIn: (email: string, password: string) =>
     request<{ ok: true }>("/api/auth/signin", {
       method: "POST",

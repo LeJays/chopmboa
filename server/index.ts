@@ -366,7 +366,7 @@ export function createApp(
   /* ====================================================================
      JWT custom — Web Crypto API HMAC-SHA256
      ==================================================================== */
-  type TokenPayload = { sub: string; exp: number };
+  type TokenPayload = { sub: string; exp: number; scope?: "customer" };
 
   function encodeBase64Url(value: object): string {
     return btoa(JSON.stringify(value))
@@ -414,6 +414,132 @@ export function createApp(
     const maxAge = 60 * 60 * 24 * 7;
     return `chopmboa_session=${token}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=None; Secure`;
   }
+
+  /* ── Espace client (marketplace) ──────────────────────────────────────
+     Comptes clients sans mot de passe : code OTP à 6 chiffres par email,
+     session longue (30 jours) si « Rester connecté », sinon session courte.
+     Le cookie et le jeton sont séparés de la session pro. ──────────────── */
+  const CUSTOMER_COOKIE = "chopmboa_customer";
+  const CUSTOMER_SESSION_LONG_DAYS = 30;
+  const CUSTOMER_SESSION_SHORT_HOURS = 24;
+
+  function issueCustomerSessionHeader(token: string, remember: boolean): string {
+    const base = `${CUSTOMER_COOKIE}=${token}; Path=/; HttpOnly; SameSite=None; Secure`;
+    return remember ? `${base}; Max-Age=${60 * 60 * 24 * CUSTOMER_SESSION_LONG_DAYS}` : base;
+  }
+
+  const normalizeEmail = (value: string | null | undefined) => (value ?? "").trim().toLowerCase();
+  const isValidEmail = (value: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+  const isUuid = (value: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
+  // Numéro réduit aux chiffres, sans 00/237 ni 0 initial (format Cameroun).
+  function normalizePhoneDigits(raw: string | null | undefined): string {
+    let digits = (raw ?? "").replace(/\D/g, "");
+    if (digits.startsWith("00")) digits = digits.slice(2);
+    if (digits.startsWith("237")) digits = digits.slice(3);
+    if (digits.length === 10 && digits.startsWith("0")) digits = digits.slice(1);
+    return digits;
+  }
+
+  function normalizeName(value: string | null | undefined): string {
+    return (value ?? "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  async function findCustomerAccountByPhoneAndName(
+    phone: string,
+    name: string,
+  ): Promise<{ id: string; full_name: string; email: string | null; phone: string | null } | null> {
+    const digits = normalizePhoneDigits(phone);
+    if (digits.length < 8) return null;
+    const rows = await sql<{ id: string; full_name: string; email: string | null; phone: string | null }[]>(
+      `SELECT id, full_name, email, phone FROM users
+       WHERE is_active = true AND deleted_at IS NULL AND phone IS NOT NULL
+         AND right(regexp_replace(phone, '[^0-9]', '', 'g'), 9) = $1`,
+      [digits.slice(-9)],
+    );
+    const wanted = normalizeName(name);
+    return rows.find((row) => normalizeName(row.full_name) === wanted) ?? null;
+  }
+
+  // Commande invité (sans compte) dont le téléphone correspond à celui du client.
+  async function resolveGuestOrderForCustomer(orderId: string | null | undefined, phone: string): Promise<string | null> {
+    if (!orderId || !isUuid(orderId)) return null;
+    const digits = normalizePhoneDigits(phone);
+    if (digits.length < 8) return null;
+    const rows = await sql<{ id: string }[]>(
+      `SELECT id FROM orders
+       WHERE id = $1::uuid AND table_id IS NULL AND customer_id IS NULL
+         AND right(regexp_replace(COALESCE(customer_phone, ''), '[^0-9]', '', 'g'), 9) = $2
+       LIMIT 1`,
+      [orderId, digits.slice(-9)],
+    );
+    return rows[0]?.id ?? null;
+  }
+
+  type CustomerCodeRow = {
+    token_hash: string;
+    email: string;
+    purpose: string;
+    full_name: string | null;
+    phone: string | null;
+    order_id: string | null;
+    remember: boolean;
+    attempts: number;
+  };
+
+  async function sendCustomerCodeEmail(email: string, code: string): Promise<void> {
+    await deliverEmail({
+      to: email,
+      subject: "Votre code ChopMboa",
+      text: `Votre code ChopMboa est : ${code}\n\nIl est valable 10 minutes. Saisissez-le sur ChopMboa pour continuer. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.`,
+      html: `<p>Votre code ChopMboa :</p><p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:16px 0;">${code}</p><p>Il est valable 10 minutes. Saisissez-le sur ChopMboa pour continuer.</p><p>Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`,
+    });
+  }
+
+  async function issueCustomerLoginCode(params: {
+    email: string;
+    purpose: "signup" | "login";
+    fullName?: string | null;
+    phone?: string | null;
+    orderId?: string | null;
+    remember: boolean;
+  }): Promise<{ ok: true } | { error: string }> {
+    const email = normalizeEmail(params.email);
+    const recent = await sql<{ count: number }[]>(
+      `SELECT COUNT(*)::int AS count FROM customer_login_codes
+       WHERE lower(email) = $1 AND created_at > NOW() - INTERVAL '15 minutes'`,
+      [email],
+    );
+    if ((recent[0]?.count ?? 0) >= 3) return { ok: true };
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+    const codeHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${email}:${code}`));
+    const codeHashHex = Array.from(new Uint8Array(codeHash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    // Un seul code actif par email.
+    await sql(`UPDATE customer_login_codes SET used_at = NOW() WHERE lower(email) = $1 AND used_at IS NULL`, [email]);
+    await sql(
+      `INSERT INTO customer_login_codes (token_hash, email, purpose, full_name, phone, order_id, remember, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6::uuid, $7, NOW() + INTERVAL '10 minutes')`,
+      [codeHashHex, email, params.purpose, params.fullName?.trim() || null, params.phone?.trim() || null, params.orderId || null, params.remember],
+    );
+    try {
+      await sendCustomerCodeEmail(email, code);
+    } catch (error) {
+      console.error("Customer login code email delivery failed:", error);
+      await sql(`UPDATE customer_login_codes SET used_at = NOW() WHERE token_hash = $1 AND used_at IS NULL`, [codeHashHex]);
+      return { error: "Impossible d’envoyer le code par email. Réessayez plus tard." };
+    }
+    return { ok: true };
+  }
+
+  const customerSessionFromCookie = async (cookieToken: string | undefined) => {
+    const token = await verifyToken(cookieToken);
+    return token?.scope === "customer" ? token : null;
+  };
 
   /* ====================================================================
      Push notification helper (sender injected by the runtime adapter)
@@ -643,6 +769,19 @@ export function createApp(
       }
     }
     await sql(`CREATE UNIQUE INDEX IF NOT EXISTS orders_restaurant_client_request_uidx ON orders(restaurant_id, client_request_id) WHERE client_request_id IS NOT NULL`);
+    // Autorise aussi les commandes « Retrait » (takeout) sans table.
+    try {
+      await sql(`DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'orders'::regclass AND conname = 'chk_dine_in_has_table') THEN
+          ALTER TABLE orders DROP CONSTRAINT chk_dine_in_has_table;
+          ALTER TABLE orders ADD CONSTRAINT chk_orders_type_table
+            CHECK ((order_type = 'dine_in' AND table_id IS NOT NULL) OR (order_type <> 'dine_in' AND table_id IS NULL));
+        END IF;
+      END $$`);
+    } catch (err) {
+      if (isTransientDatabaseError(err)) throw err;
+      console.warn("orders type/table constraint:", err);
+    }
     await sql(`CREATE TABLE IF NOT EXISTS saas_usage_daily (
       user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -864,6 +1003,23 @@ export function createApp(
       await sql(`CREATE INDEX IF NOT EXISTS password_reset_tokens_user_created_idx
         ON password_reset_tokens (user_id, created_at DESC)`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("password_reset_tokens:", err); }
+    try {
+      await sql(`CREATE TABLE IF NOT EXISTS customer_login_codes (
+        token_hash TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        purpose TEXT NOT NULL CHECK (purpose IN ('signup','login')),
+        full_name TEXT,
+        phone TEXT,
+        order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
+        remember BOOLEAN NOT NULL DEFAULT true,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await sql(`CREATE INDEX IF NOT EXISTS customer_login_codes_email_created_idx
+        ON customer_login_codes (lower(email), created_at DESC)`);
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("customer_login_codes:", err); }
     try {
       await sql(`CREATE TABLE IF NOT EXISTS email_verification_tokens (
         token_hash TEXT PRIMARY KEY,
@@ -1157,7 +1313,9 @@ export function createApp(
   };
 
   app.use("/api/actions/*", async (c, next) => {
-    const payload = await verifyToken(getCookie(c, "chopmboa_session"));
+    const sessionToken = await verifyToken(getCookie(c, "chopmboa_session"));
+    // Un jeton client (espace marketplace) ne donne aucun accès aux actions pro.
+    const payload = sessionToken?.scope === "customer" ? null : sessionToken;
     const isAdminAction = c.req.path.startsWith("/api/actions/superAdmin.");
     if (payload) {
       const activeUsers = await sql<{ id: string }[]>(
@@ -1946,9 +2104,251 @@ export function createApp(
     return c.json({ ok: true });
   });
 
+  /* ── Espace client (marketplace) ──────────────────────────────────────── */
+
+  app.post("/api/customer/signup/request", async (c) => {
+    const body = await c.req.json<{ fullName?: string; phone?: string; email?: string; orderId?: string; remember?: boolean }>().catch(() => ({} as { fullName?: string; phone?: string; email?: string; orderId?: string; remember?: boolean }));
+    const fullName = body.fullName?.trim() ?? "";
+    const phone = body.phone?.trim() ?? "";
+    const email = normalizeEmail(body.email);
+    if (fullName.length < 2) return c.json({ error: "Indiquez votre nom complet." }, 400);
+    if (normalizePhoneDigits(phone).length < 8) return c.json({ error: "Entrez un numéro de téléphone valide." }, 400);
+    if (!isValidEmail(email)) return c.json({ error: "Entrez une adresse email valide." }, 400);
+    if (!(runtime?.sendEmail || hasBuiltInEmailTransport())) {
+      return c.json({ error: "La vérification par email n’est pas configurée. Réessayez plus tard." }, 503);
+    }
+    const remember = body.remember !== false;
+    const existing = await sql<{ id: string; is_active: boolean }[]>(
+      `SELECT id, is_active FROM users WHERE lower(email) = $1 AND deleted_at IS NULL LIMIT 1`,
+      [email],
+    );
+    if (existing[0] && !existing[0].is_active) {
+      return c.json({ error: "Ce compte est désactivé. Contactez l’assistance ChopMboa." }, 409);
+    }
+    if (!existing[0]) {
+      const digits = normalizePhoneDigits(phone).slice(-9);
+      const phoneTaken = await sql<{ id: string }[]>(
+        `SELECT id FROM users
+         WHERE deleted_at IS NULL AND is_active = true AND phone IS NOT NULL
+           AND right(regexp_replace(phone, '[^0-9]', '', 'g'), 9) = $1
+           AND (email IS NULL OR lower(email) <> $2)
+         LIMIT 1`,
+        [digits, email],
+      );
+      if (phoneTaken[0]) {
+        return c.json({ error: "Ce numéro est déjà lié à un autre compte. Connectez-vous avec l’email de ce compte, ou utilisez un autre numéro." }, 409);
+      }
+    }
+    const orderId = await resolveGuestOrderForCustomer(body.orderId, phone);
+    const issued = await issueCustomerLoginCode({
+      email,
+      purpose: existing[0] ? "login" : "signup",
+      fullName,
+      phone,
+      orderId,
+      remember,
+    });
+    if ("error" in issued) return c.json({ error: issued.error }, 502);
+    return c.json({
+      ok: true,
+      message: existing[0]
+        ? "Un compte existe déjà avec cet email. Un code à 6 chiffres vient d’être envoyé pour vous y connecter."
+        : "Un code à 6 chiffres vient d’être envoyé à votre email. Il est valable 10 minutes.",
+    });
+  });
+
+  app.post("/api/customer/login/request", async (c) => {
+    const body = await c.req.json<{ email?: string; fullName?: string; phone?: string; remember?: boolean }>().catch(() => ({} as { email?: string; fullName?: string; phone?: string; remember?: boolean }));
+    if (!(runtime?.sendEmail || hasBuiltInEmailTransport())) {
+      return c.json({ error: "La connexion par email n’est pas configurée. Réessayez plus tard." }, 503);
+    }
+    const generic = { ok: true, message: "Si un compte correspond, un code à 6 chiffres vient d’être envoyé à l’adresse email du compte. Vérifiez aussi vos courriers indésirables." };
+    const email = normalizeEmail(body.email);
+    let account: { id: string; email: string | null } | null = null;
+    if (email) {
+      if (!isValidEmail(email)) return c.json({ error: "Entrez une adresse email valide." }, 400);
+      const rows = await sql<{ id: string; email: string | null }[]>(
+        `SELECT id, email FROM users WHERE lower(email) = $1 AND is_active = true AND deleted_at IS NULL LIMIT 1`,
+        [email],
+      );
+      account = rows[0] ?? null;
+    } else if (body.fullName?.trim() && body.phone?.trim()) {
+      account = await findCustomerAccountByPhoneAndName(body.phone, body.fullName);
+    } else {
+      return c.json({ error: "Indiquez votre email, ou votre nom et votre téléphone." }, 400);
+    }
+    if (!account?.email) return c.json(generic);
+    const issued = await issueCustomerLoginCode({
+      email: account.email,
+      purpose: "login",
+      remember: body.remember !== false,
+    });
+    if ("error" in issued) return c.json({ error: issued.error }, 502);
+    return c.json(generic);
+  });
+
+  app.post("/api/customer/verify", async (c) => {
+    const body = await c.req.json<{ email?: string; fullName?: string; phone?: string; code?: string }>().catch(() => ({} as { email?: string; fullName?: string; phone?: string; code?: string }));
+    const code = (body.code ?? "").trim();
+    if (!/^\d{6}$/.test(code)) return c.json({ error: "Entrez le code à 6 chiffres reçu par email." }, 400);
+    let email = normalizeEmail(body.email);
+    if (!email && body.fullName?.trim() && body.phone?.trim()) {
+      const account = await findCustomerAccountByPhoneAndName(body.phone, body.fullName);
+      if (!account?.email) return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+      email = normalizeEmail(account.email);
+    }
+    if (!isValidEmail(email)) return c.json({ error: "Entrez une adresse email valide." }, 400);
+    const rows = await sql<CustomerCodeRow[]>(
+      `SELECT token_hash, email, purpose, full_name, phone, order_id::text AS order_id, remember, attempts
+       FROM customer_login_codes
+       WHERE lower(email) = $1 AND used_at IS NULL AND expires_at > NOW()
+       ORDER BY created_at DESC LIMIT 1`,
+      [email],
+    );
+    const pending = rows[0];
+    if (!pending) return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+    if (pending.attempts >= 5) return c.json({ error: "Trop de tentatives. Demandez un nouveau code." }, 429);
+    const codeHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${email}:${code}`));
+    const codeHashHex = Array.from(new Uint8Array(codeHash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    if (!secureStringEqual(codeHashHex, pending.token_hash)) {
+      await sql(`UPDATE customer_login_codes SET attempts = attempts + 1 WHERE token_hash = $1 AND attempts < 5`, [pending.token_hash]);
+      return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+    }
+    const consumed = await sql<{ purpose: string; full_name: string | null; phone: string | null; order_id: string | null; remember: boolean }[]>(
+      `UPDATE customer_login_codes SET used_at = NOW()
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW() AND attempts < 5
+       RETURNING purpose, full_name, phone, order_id::text AS order_id, remember`,
+      [pending.token_hash],
+    );
+    const entry = consumed[0];
+    if (!entry) return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+
+    let account = (await sql<{ id: string; is_active: boolean }[]>(
+      `SELECT id, is_active FROM users WHERE lower(email) = $1 AND deleted_at IS NULL LIMIT 1`,
+      [email],
+    ))[0];
+    if (account && !account.is_active) return c.json({ error: "Ce compte est désactivé. Contactez l’assistance ChopMboa." }, 403);
+    if (!account) {
+      if (entry.purpose !== "signup" || !entry.full_name || !entry.phone) {
+        return c.json({ error: "Code incorrect ou expiré. Demandez un nouveau code." }, 400);
+      }
+      const digits = normalizePhoneDigits(entry.phone).slice(-9);
+      const phoneTaken = await sql<{ id: string }[]>(
+        `SELECT id FROM users
+         WHERE deleted_at IS NULL AND phone IS NOT NULL
+           AND right(regexp_replace(phone, '[^0-9]', '', 'g'), 9) = $1
+         LIMIT 1`,
+        [digits],
+      );
+      if (phoneTaken[0]) {
+        return c.json({ error: "Ce numéro est déjà lié à un autre compte. Connectez-vous avec l’email de ce compte." }, 409);
+      }
+      try {
+        const created = await sql<{ id: string }[]>(
+          `INSERT INTO users (full_name, email, phone, password_hash, global_role, is_active, email_verified)
+           VALUES ($1, $2, $3, '', 'customer', true, true) RETURNING id`,
+          [entry.full_name.trim(), email, entry.phone.trim()],
+        );
+        account = { id: created[0].id, is_active: true };
+      } catch (error: any) {
+        if (error?.code === "23505") {
+          return c.json({ error: "Cet email ou ce numéro est déjà utilisé par un autre compte." }, 409);
+        }
+        throw error;
+      }
+    }
+
+    // Rattache la commande invité tout juste passée (même téléphone).
+    if (entry.order_id && entry.phone) {
+      const digits = normalizePhoneDigits(entry.phone).slice(-9);
+      if (digits.length >= 8) {
+        await sql(
+          `UPDATE orders SET customer_id = $1::uuid, updated_at = NOW()
+           WHERE id = $2::uuid AND table_id IS NULL
+             AND (customer_id IS NULL OR customer_id = $1::uuid)
+             AND right(regexp_replace(COALESCE(customer_phone, ''), '[^0-9]', '', 'g'), 9) = $3`,
+          [account.id, entry.order_id, digits],
+        );
+      }
+    }
+
+    const remember = entry.remember !== false;
+    const ttlSeconds = remember
+      ? 60 * 60 * 24 * CUSTOMER_SESSION_LONG_DAYS
+      : 60 * 60 * CUSTOMER_SESSION_SHORT_HOURS;
+    const token = await signToken({
+      sub: account.id,
+      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+      scope: "customer",
+    });
+    c.header("Set-Cookie", issueCustomerSessionHeader(token, remember), { append: true });
+    const profile = (await sql<{ id: string; full_name: string; email: string | null; phone: string | null }[]>(
+      `SELECT id, full_name, email, phone FROM users WHERE id = $1::uuid LIMIT 1`,
+      [account.id],
+    ))[0];
+    return c.json({
+      ok: true,
+      customer: profile
+        ? { id: profile.id, name: profile.full_name, email: profile.email, phone: profile.phone }
+        : { id: account.id, name: entry.full_name ?? "", email, phone: entry.phone },
+    });
+  });
+
+  app.get("/api/customer/me", async (c) => {
+    const token = await customerSessionFromCookie(getCookie(c, CUSTOMER_COOKIE));
+    if (!token) return c.json({ customer: null });
+    const rows = await sql<{ id: string; full_name: string; email: string | null; phone: string | null }[]>(
+      `SELECT id, full_name, email, phone FROM users
+       WHERE id = $1::uuid AND is_active = true AND deleted_at IS NULL LIMIT 1`,
+      [token.sub],
+    );
+    const customer = rows[0];
+    return c.json({
+      customer: customer
+        ? { id: customer.id, name: customer.full_name, email: customer.email, phone: customer.phone }
+        : null,
+    });
+  });
+
+  app.get("/api/customer/orders", async (c) => {
+    const token = await customerSessionFromCookie(getCookie(c, CUSTOMER_COOKIE));
+    if (!token) return c.json({ error: "Non autorisé." }, 401);
+    const orders = await sql<{
+      id: string;
+      order_number: string;
+      status: string;
+      order_type: string;
+      total_fcfa: number;
+      payment_method: string;
+      restaurant_name: string;
+      created_at: string;
+      review: { rating: number; comment: string | null } | null;
+    }[]>(
+      `SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number,
+              o.status::text AS status, o.order_type::text AS order_type, o.total_fcfa,
+              o.payment_method::text AS payment_method, r.name AS restaurant_name, o.created_at,
+              (SELECT json_build_object('rating', mr.rating, 'comment', mr.comment)
+                 FROM marketplace_reviews mr WHERE mr.order_id = o.id) AS review
+       FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
+       WHERE o.customer_id = $1::uuid AND o.table_id IS NULL
+       ORDER BY o.created_at DESC LIMIT 50`,
+      [token.sub],
+    );
+    return c.json(orders);
+  });
+
+  app.post("/api/customer/signout", (c) => {
+    c.header(
+      "Set-Cookie",
+      `${CUSTOMER_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=None; Secure; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
+      { append: true },
+    );
+    return c.json({ ok: true });
+  });
+
   app.get("/api/auth/me", async (c) => {
     const payload = await verifyToken(getCookie(c, "chopmboa_session"));
-    if (!payload) return c.json({ user: null });
+    if (!payload || payload.scope === "customer") return c.json({ user: null });
     const result = await sql<{ id: string; full_name: string; email: string | null; global_role: string }[]>(
       `SELECT id, full_name, email, global_role FROM users WHERE id = $1::uuid AND is_active = true`,
       [payload.sub],
@@ -1982,7 +2382,10 @@ export function createApp(
   app.post("/api/actions/:actionRef", async (c) => {
     const actionRef = c.req.param("actionRef");
     // Résolution du payload JWT (lazy, chaque action qui en a besoin l'utilise)
-    const getAuth = async () => verifyToken(getCookie(c, "chopmboa_session"));
+    const getAuth = async () => {
+      const token = await verifyToken(getCookie(c, "chopmboa_session"));
+      return token && token.scope !== "customer" ? token : null;
+    };
     const payload = await getAuth();
     const subscriptionMutationActions = new Set([
       "restaurants.create", "restaurants.update", "restaurants.updateSettings",
@@ -4056,6 +4459,16 @@ export function createApp(
       if (items.length === 0) return c.json({ error: "La commande doit contenir au moins un article." }, 400);
       const requestId = body.requestId ?? crypto.randomUUID();
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) return c.json({error:"Identifiant de commande invalide."},400);
+      // Si le client est connecté à son espace marketplace, la commande lui est rattachée.
+      let customerId: string | null = null;
+      const customerToken = await customerSessionFromCookie(getCookie(c, CUSTOMER_COOKIE));
+      if (actionRef === "orders.create" && customerToken) {
+        const activeCustomer = await sql<{ id: string }[]>(
+          `SELECT id FROM users WHERE id = $1::uuid AND is_active = true AND deleted_at IS NULL LIMIT 1`,
+          [customerToken.sub],
+        );
+        customerId = activeCustomer[0]?.id ?? null;
+      }
       const orderRes = await sql(`WITH requested_items AS MATERIALIZED (
           SELECT x.menu_item_id,x.quantity FROM jsonb_to_recordset($7::jsonb) AS x(menu_item_id uuid,quantity integer)
         ), valid_items AS MATERIALIZED (
@@ -4068,8 +4481,8 @@ export function createApp(
                  (COALESCE(SUM(v.price_fcfa*v.quantity),0)+CASE WHEN $2='delivery' THEN r.delivery_fee_fcfa ELSE 0 END)::bigint AS amount
           FROM valid_items v CROSS JOIN restaurants r WHERE r.id=$1::uuid GROUP BY r.delivery_fee_fcfa
         ), written AS (
-          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id)
-          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid
+          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id,customer_id)
+          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid,$12::uuid
           FROM total t
           WHERE ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
              AND (SELECT COUNT(*) FROM requested_items)>0)
@@ -4090,7 +4503,7 @@ export function createApp(
                ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
                  OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)) AS items_valid
         FROM written`,
-        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null]);
+        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null,customerId]);
       const order = orderRes[0];
       if (!order) return c.json({error:"Un ou plusieurs plats ne sont plus disponibles dans ce restaurant."},400);
       if (!order.items_valid) return c.json({error:"Les plats de cette commande ne sont pas tous valides."},400);
