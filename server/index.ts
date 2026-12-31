@@ -550,7 +550,6 @@ export function createApp(
     waiterId: string | null, customerName: string | null,
   ): Promise<void> {
     void waiterId;
-    if (status !== "ready") return;
     const rows = await sql<{ order_type: string; total_fcfa: number; delivery_driver_id: string | null; order_number: string }[]>(
       `SELECT order_type, total_fcfa, delivery_driver_id,
               'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number
@@ -558,36 +557,21 @@ export function createApp(
       [orderId],
     ).catch(() => [] as { order_type: string; total_fcfa: number; delivery_driver_id: string | null; order_number: string }[]);
     const order = rows[0];
-    if (!order || order.order_type !== "delivery") return;
-
-    const notification = {
-      title: "Nouvelle course prête",
-      body: `${order.order_number} · ${Number(order.total_fcfa).toLocaleString("fr-FR")} FCFA${customerName ? ` · ${customerName}` : ""}`,
-      url: "/deliveries",
-      tag: `order-${orderId}`,
-    };
+    if (!order) return;
 
     if (!runtime?.sendPush) {
-      await sql(`INSERT INTO saas_runtime_events (severity, category, message) VALUES ('warning','notification_unavailable',$1)`,
-        [`Push indisponible dans ce runtime · commande ${orderId} · restaurant ${restaurantId} · statut ${status}`])
-        .catch((error) => console.warn("Could not record notification incident", error));
+      if (status === "ready") {
+        await sql(`INSERT INTO saas_runtime_events (severity, category, message) VALUES ('warning','notification_unavailable',$1)`,
+          [`Push indisponible dans ce runtime · commande ${orderId} · restaurant ${restaurantId} · statut ${status}`])
+          .catch((error) => console.warn("Could not record notification incident", error));
+      }
       return;
     }
+    const sendPush = runtime.sendPush;
 
-    const subscriptions = await sql<{ id: string; endpoint: string; p256dh: string; auth: string }[]>(
-      `SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth
-       FROM push_subscriptions ps
-       JOIN restaurant_staff rs ON rs.restaurant_id = ps.restaurant_id AND rs.user_id = ps.user_id
-            AND rs.role = 'delivery' AND rs.deleted_at IS NULL
-       WHERE ps.restaurant_id = $1::uuid
-         AND ($2::uuid IS NULL OR ps.user_id = $2::uuid)`,
-      [restaurantId, order.delivery_driver_id],
-    ).catch(() => [] as { id: string; endpoint: string; p256dh: string; auth: string }[]);
-
-    const payload = JSON.stringify(notification);
-    for (const subscription of subscriptions) {
+    const pushTo = async (subscription: { id?: string; endpoint: string; p256dh: string; auth: string }, payload: string) => {
       try {
-        await runtime.sendPush(subscription, payload);
+        await sendPush(subscription, payload);
       } catch (error) {
         const statusCode = (error as { statusCode?: number })?.statusCode;
         if (statusCode === 404 || statusCode === 410) {
@@ -596,6 +580,59 @@ export function createApp(
           console.warn("Push delivery failed", error);
         }
       }
+    };
+
+    // 1. Livreur : nouvelle course prête à récupérer.
+    if (status === "ready" && order.order_type === "delivery") {
+      const subscriptions = await sql<{ id: string; endpoint: string; p256dh: string; auth: string }[]>(
+        `SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth
+         FROM push_subscriptions ps
+         JOIN restaurant_staff rs ON rs.restaurant_id = ps.restaurant_id AND rs.user_id = ps.user_id
+              AND rs.role = 'delivery' AND rs.deleted_at IS NULL
+         WHERE ps.restaurant_id = $1::uuid
+           AND ($2::uuid IS NULL OR ps.user_id = $2::uuid)`,
+        [restaurantId, order.delivery_driver_id],
+      ).catch(() => [] as { id: string; endpoint: string; p256dh: string; auth: string }[]);
+      const payload = JSON.stringify({
+        title: "Nouvelle course prête",
+        body: `${order.order_number} · ${Number(order.total_fcfa).toLocaleString("fr-FR")} FCFA${customerName ? ` · ${customerName}` : ""}`,
+        url: "/deliveries",
+        tag: `order-${orderId}`,
+      });
+      for (const subscription of subscriptions) await pushTo(subscription, payload);
+    }
+
+    // 2. Client : avancement de sa commande (abonnement créé depuis la page de suivi).
+    const customerMessages: Record<string, { title: string; body: string }> = {
+      pending: { title: "Commande reçue", body: "Le restaurant a reçu ta commande." },
+      confirmed: { title: "Commande confirmée", body: "Le restaurant a confirmé ta commande." },
+      in_kitchen: { title: "En préparation", body: "Le restaurant prépare ta commande." },
+      ready: { title: "Commande prête", body: order.order_type === "delivery" ? "Le livreur va la récupérer au restaurant." : "Tu peux venir la retirer au restaurant." },
+      out_for_delivery: { title: "Livreur en route", body: "Ton livreur est en route. Suis-le en direct." },
+      delivered: { title: "Commande livrée", body: "Bon appétit !" },
+      served: { title: "Commande retirée", body: "Bon appétit !" },
+      cancelled: { title: "Commande annulée", body: "La commande a été annulée." },
+    };
+    const message = customerMessages[status];
+    if (!message) return;
+    try {
+      const subscriptions = await sql<{ endpoint: string; p256dh: string; auth: string }[]>(
+        `SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE order_id = $1::uuid`,
+        [orderId],
+      );
+      if (!subscriptions.length) return;
+      const payload = JSON.stringify({
+        title: `${order.order_number} · ${message.title}`,
+        body: message.body,
+        url: `/suivi/${orderId}`,
+        tag: `tracking-${orderId}`,
+      });
+      for (const subscription of subscriptions) await pushTo(subscription, payload);
+      if (["delivered", "served", "cancelled"].includes(status)) {
+        await sql(`DELETE FROM push_subscriptions WHERE order_id = $1::uuid`, [orderId]).catch(() => undefined);
+      }
+    } catch (error) {
+      console.warn("Customer status push failed", error);
     }
   }
 
@@ -989,6 +1026,10 @@ export function createApp(
         endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
         created_at TIMESTAMPTZ DEFAULT NOW()
       )`);
+      // Un client invité n'a pas de compte : l'abonnement est lié à la commande suivie.
+      await sql(`ALTER TABLE push_subscriptions ALTER COLUMN user_id DROP NOT NULL`);
+      await sql(`ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS order_id UUID REFERENCES orders(id) ON DELETE CASCADE`);
+      await sql(`CREATE INDEX IF NOT EXISTS push_subscriptions_order_idx ON push_subscriptions (order_id)`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("push_subscriptions:", err); }
     try {
       await sql(`CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -1042,6 +1083,9 @@ export function createApp(
       await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_driver_name TEXT`);
       await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_distance_m INTEGER`);
       await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_duration_s INTEGER`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_code TEXT`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_proof_photo TEXT`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_proof_at TIMESTAMPTZ`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("delivery extras migration:", err); }
     console.log("Database schema migration complete.");
   }
@@ -1380,7 +1424,7 @@ export function createApp(
           const override = await sql<{allowed:boolean}[]>(`SELECT allowed FROM restaurant_staff_permissions WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND permission=$3`,[permissionRestaurantId,payload.sub,permission]);
           const roles = await sql<{role:string}[]>(`SELECT role::text FROM restaurant_staff WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND deleted_at IS NULL`,[permissionRestaurantId,payload.sub]);
           const role = roles[0]?.role;
-          const defaultAllowed = role === "manager" || (role === "cashier" && permission === "cashier.collect_payment") || (role === "kitchen" && permission === "kitchen.update_order") || (role === "waiter" && permission === "orders.create");
+          const defaultAllowed = role === "manager" || (role === "cashier" && permission === "cashier.collect_payment") || (role === "kitchen" && permission === "kitchen.update_order") || (role === "delivery" && route === "orders.setStatus") || (role === "waiter" && permission === "orders.create");
           const allowed = override[0]?.allowed ?? defaultAllowed;
           if (!allowed) return c.json({error:"Cette action n’est pas autorisée pour votre compte."},403);
         }
@@ -1623,6 +1667,159 @@ export function createApp(
       `SELECT rating, comment FROM marketplace_reviews WHERE order_id=$1::uuid`, [orderId],
     );
     return c.json({ ...rows[0], review: review[0] ?? null });
+  });
+
+  // Suivi client d'une commande : la clé de suivi est l'identifiant de la commande (UUID).
+  app.get("/api/marketplace/orders/:id/tracking", async (c) => {
+    const orderId = c.req.param("id");
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(orderId)) {
+      return c.json({ error: "Commande introuvable." }, 404);
+    }
+    type TrackingRow = {
+      id: string; order_number: string; status: string; order_type: string; total_fcfa: number;
+      delivery_address: string | null; created_at: string; pickup_started_at: string | null;
+      dispatched_at: string | null; delivered_at: string | null; driver_id: string | null;
+      delivery_code: string | null; delivery_proof_photo: string | null; delivery_proof_at: string | null;
+      restaurant_id: string; restaurant_name: string; restaurant_lat: number | null;
+      restaurant_lng: number | null; restaurant_phone: string | null; restaurant_logo: string | null;
+      driver_name: string | null; driver_phone: string | null; driver_avatar: string | null;
+    };
+    const rows = await sql<TrackingRow[]>(
+      `SELECT o.id::text AS id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number,
+              o.status::text AS status, o.order_type::text AS order_type, o.total_fcfa,
+              o.delivery_address, o.created_at, o.pickup_started_at, o.dispatched_at, o.delivered_at,
+              o.delivery_code, o.delivery_proof_photo, o.delivery_proof_at,
+              o.delivery_driver_id::text AS driver_id,
+              r.id::text AS restaurant_id, r.name AS restaurant_name,
+              r.latitude AS restaurant_lat, r.longitude AS restaurant_lng,
+              r.phone AS restaurant_phone,
+              CASE WHEN length(r.logo_url) <= 4000 THEN r.logo_url ELSE NULL END AS restaurant_logo,
+              u.full_name AS driver_name, u.phone AS driver_phone, u.avatar_url AS driver_avatar
+       FROM orders o
+       JOIN restaurants r ON r.id = o.restaurant_id
+       LEFT JOIN users u ON u.id = o.delivery_driver_id
+       WHERE o.id = $1::uuid AND o.table_id IS NULL LIMIT 1`,
+      [orderId],
+    );
+    const row = rows[0];
+    if (!row) return c.json({ error: "Commande introuvable." }, 404);
+
+    const restaurant = {
+      id: row.restaurant_id,
+      name: row.restaurant_name,
+      lat: row.restaurant_lat != null ? Number(row.restaurant_lat) : null,
+      lng: row.restaurant_lng != null ? Number(row.restaurant_lng) : null,
+      phone: row.restaurant_phone,
+      logoUrl: row.restaurant_logo,
+    };
+
+    const active = row.status === "out_for_delivery" || row.status === "ready";
+    let driver: { fullName: string; phone: string | null; avatarUrl: string | null; lat: number | null; lng: number | null; updatedAt: string | null } | null = null;
+    if (row.driver_id) {
+      let loc: { lat: number; lng: number; updated_at: string } | undefined;
+      try {
+        const locRows = await sql<{ lat: number; lng: number; updated_at: string }[]>(
+          `SELECT lat, lng, updated_at FROM driver_locations WHERE user_id = $1::uuid AND restaurant_id = $2::uuid LIMIT 1`,
+          [row.driver_id, row.restaurant_id],
+        );
+        loc = locRows[0];
+      } catch (error) { console.warn("tracking driver location:", error); }
+      const fresh = loc != null && Date.now() - new Date(loc.updated_at).getTime() < 5 * 60_000;
+      driver = {
+        fullName: row.driver_name ?? "Livreur",
+        phone: row.driver_phone,
+        avatarUrl: row.driver_avatar,
+        lat: active && fresh && loc ? Number(loc.lat) : null,
+        lng: active && fresh && loc ? Number(loc.lng) : null,
+        updatedAt: loc?.updated_at ?? null,
+      };
+    }
+
+    let trailRows: { lat: number; lng: number; recorded_at: string }[] = [];
+    try {
+      trailRows = await sql<{ lat: number; lng: number; recorded_at: string }[]>(
+        `SELECT lat, lng, recorded_at FROM driver_location_points
+         WHERE order_id = $1::uuid AND recorded_at > NOW() - INTERVAL '4 hours'
+         ORDER BY recorded_at ASC LIMIT 400`,
+        [orderId],
+      );
+    } catch (error) { console.warn("tracking trail:", error); }
+
+    // Code de remise : généré à la première consultation pour les commandes anciennes.
+    let deliveryCode: string | null = row.delivery_code;
+    if (row.order_type === "delivery" && !deliveryCode && !["delivered", "served", "cancelled"].includes(row.status)) {
+      deliveryCode = String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, "0");
+      await sql(`UPDATE orders SET delivery_code = $2 WHERE id = $1::uuid AND delivery_code IS NULL`, [orderId, deliveryCode]).catch(() => undefined);
+    }
+
+    const restaurantPoint = restaurant.lat != null && restaurant.lng != null
+      ? { lat: restaurant.lat, lng: restaurant.lng }
+      : null;
+    const destination = row.order_type === "delivery" && row.delivery_address?.trim()
+      ? await geocodeAddress(row.delivery_address)
+      : null;
+    const deliveryRoute = restaurantPoint && destination ? await fetchRoute(restaurantPoint, destination) : null;
+    const driverPos = driver && driver.lat != null && driver.lng != null
+      ? { lat: driver.lat, lng: driver.lng }
+      : null;
+    const target = row.status === "out_for_delivery" ? destination : restaurantPoint;
+    const nextRoute = driverPos && target ? await fetchRoute(driverPos, target) : null;
+
+    return c.json({
+      order: {
+        id: row.id,
+        orderNumber: row.order_number,
+        status: row.status,
+        orderType: row.order_type,
+        totalFcfa: Number(row.total_fcfa),
+        deliveryAddress: row.delivery_address,
+        createdAt: row.created_at,
+        pickupStartedAt: row.pickup_started_at,
+        dispatchedAt: row.dispatched_at,
+        deliveredAt: row.delivered_at,
+      },
+      restaurant,
+      driver,
+      destination: destination ? { lat: destination.lat, lng: destination.lng, label: destination.label } : null,
+      deliveryRoute,
+      nextRoute,
+      trail: trailRows.map((point) => ({ lat: Number(point.lat), lng: Number(point.lng), at: point.recorded_at })),
+      deliveryCode: row.order_type === "delivery" ? deliveryCode : null,
+      proof: row.delivery_proof_photo || row.delivery_proof_at
+        ? { photo: row.delivery_proof_photo, at: row.delivery_proof_at }
+        : null,
+    });
+  });
+
+  // Notifications push pour le client qui suit une commande (compte client ou invité).
+  app.post("/api/marketplace/orders/:id/push", async (c) => {
+    const orderId = c.req.param("id");
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(orderId)) {
+      return c.json({ error: "Commande introuvable." }, 404);
+    }
+    const body = await c.req.json<{ endpoint?: string; p256dh?: string; auth?: string }>();
+    if (!body.endpoint || !body.p256dh || !body.auth) return c.json({ error: "Abonnement push incomplet." }, 400);
+    const exists = await sql<{ id: string }[]>(`SELECT id FROM orders WHERE id = $1::uuid AND table_id IS NULL LIMIT 1`, [orderId]);
+    if (!exists.length) return c.json({ error: "Commande introuvable." }, 404);
+    const customerToken = await customerSessionFromCookie(getCookie(c, CUSTOMER_COOKIE));
+    await sql(
+      `INSERT INTO push_subscriptions (user_id, restaurant_id, endpoint, p256dh, auth, order_id)
+       VALUES ($1::uuid, NULL, $2, $3, $4, $5::uuid)
+       ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, order_id = EXCLUDED.order_id`,
+      [customerToken?.sub ?? null, body.endpoint, body.p256dh, body.auth, orderId],
+    );
+    return c.json({ ok: true });
+  });
+  app.post("/api/marketplace/orders/:id/push/unsubscribe", async (c) => {
+    const orderId = c.req.param("id");
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(orderId)) {
+      return c.json({ error: "Commande introuvable." }, 404);
+    }
+    const body = await c.req.json<{ endpoint?: string }>();
+    if (body.endpoint) {
+      await sql(`DELETE FROM push_subscriptions WHERE endpoint = $1 AND order_id = $2::uuid`, [body.endpoint, orderId]);
+    }
+    return c.json({ ok: true });
   });
 
   app.post("/api/marketplace/reviews", async (c) => {
@@ -4469,6 +4666,9 @@ export function createApp(
         );
         customerId = activeCustomer[0]?.id ?? null;
       }
+      const deliveryCode = requestedOrderType === "delivery"
+        ? String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, "0")
+        : null;
       const orderRes = await sql(`WITH requested_items AS MATERIALIZED (
           SELECT x.menu_item_id,x.quantity FROM jsonb_to_recordset($7::jsonb) AS x(menu_item_id uuid,quantity integer)
         ), valid_items AS MATERIALIZED (
@@ -4481,8 +4681,8 @@ export function createApp(
                  (COALESCE(SUM(v.price_fcfa*v.quantity),0)+CASE WHEN $2='delivery' THEN r.delivery_fee_fcfa ELSE 0 END)::bigint AS amount
           FROM valid_items v CROSS JOIN restaurants r WHERE r.id=$1::uuid GROUP BY r.delivery_fee_fcfa
         ), written AS (
-          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id,customer_id)
-          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid,$12::uuid
+          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id,customer_id,delivery_code)
+          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid,$12::uuid,$13
           FROM total t
           WHERE ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
              AND (SELECT COUNT(*) FROM requested_items)>0)
@@ -4503,7 +4703,7 @@ export function createApp(
                ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
                  OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)) AS items_valid
         FROM written`,
-        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null,customerId]);
+        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null,customerId,deliveryCode]);
       const order = orderRes[0];
       if (!order) return c.json({error:"Un ou plusieurs plats ne sont plus disponibles dans ce restaurant."},400);
       if (!order.items_valid) return c.json({error:"Les plats de cette commande ne sont pas tous valides."},400);
@@ -4511,21 +4711,25 @@ export function createApp(
     }
     if (actionRef === "orders.setStatus") {
       if (!payload) return c.json({error:"Non autorisé."},401);
-      const body = await c.req.json<{ orderId?: string; status?: string }>();
+      const body = await c.req.json<{ orderId?: string; status?: string; deliveryCode?: string; proofPhoto?: string }>();
       if (!body.orderId || !body.status) return c.json({ error: "Paramètres manquants" }, 400);
-      if (body.status === "out_for_delivery" || body.status === "delivered") {
-        const guard = await sql<{ order_type: string; status: string; delivery_driver_id: string | null; restaurant_id: string; owner_id: string; staff_role: string | null }[]>(
-          `SELECT o.order_type, o.status::text AS status, o.delivery_driver_id, o.restaurant_id::text AS restaurant_id, r.owner_id, rs.role::text AS staff_role
+      {
+        const guard = await sql<{ order_type: string; status: string; delivery_driver_id: string | null; restaurant_id: string; owner_id: string; staff_role: string | null; delivery_code: string | null }[]>(
+          `SELECT o.order_type, o.status::text AS status, o.delivery_driver_id, o.restaurant_id::text AS restaurant_id, r.owner_id, rs.role::text AS staff_role, o.delivery_code
            FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
            LEFT JOIN restaurant_staff rs ON rs.restaurant_id = r.id AND rs.user_id = $2::uuid AND rs.deleted_at IS NULL
            WHERE o.id = $1::uuid LIMIT 1`,
           [body.orderId, payload.sub],
         );
         const current = guard[0];
-        if (current && current.order_type === "delivery") {
+        const isRestrictedStatus = body.status === "out_for_delivery" || body.status === "delivered";
+        const isDeliveryStaff = current?.staff_role === "delivery" && current.owner_id !== payload.sub;
+        if (current && current.order_type === "delivery" && (isRestrictedStatus || isDeliveryStaff)) {
           const isManager = current.owner_id === payload.sub || current.staff_role === "manager";
           if (!isManager) {
             if (current.staff_role !== "delivery") return c.json({ error: "Seul le livreur assigné peut faire avancer cette livraison." }, 403);
+            // Un livreur ne peut que récupérer ou livrer une course.
+            if (!isRestrictedStatus) return c.json({ error: "Un livreur peut seulement récupérer ou livrer une course." }, 403);
             if (current.delivery_driver_id !== payload.sub) return c.json({ error: "Prenez d’abord cette livraison avant de la récupérer au restaurant." }, 403);
           }
           if (!isManager && body.status === "out_for_delivery") {
@@ -4537,6 +4741,13 @@ export function createApp(
             if (!location.length) return c.json({ error: "Votre position GPS est indisponible. Rétablissez le partage avant de récupérer la commande." }, 409);
           }
           if (!isManager && body.status === "delivered" && current.status !== "out_for_delivery") return c.json({ error: "La commande doit être en livraison avant d’être marquée comme livrée." }, 409);
+          // Code de remise : le livreur doit saisir le code à 4 chiffres du client.
+          if (!isManager && body.status === "delivered" && current.delivery_code) {
+            const givenCode = String(body.deliveryCode ?? "").replace(/\D/g, "");
+            if (givenCode !== current.delivery_code) {
+              return c.json({ error: "Code de remise incorrect. Demande le code à 4 chiffres au client." }, 409);
+            }
+          }
         }
       }
       const result = await sql(`WITH candidate AS MATERIALIZED (
@@ -4578,8 +4789,24 @@ export function createApp(
       if (order.status === "out_for_delivery") {
         void estimateDeliveryRoute(order.id).catch((error) => console.warn("Route estimate failed", error));
       }
+      // Preuve de livraison : photo optionnelle envoyée par le livreur (JPEG/PNG/WebP, taille limitée).
+      let proofPhoto: string | null = null;
+      if (
+        body.status === "delivered" &&
+        typeof body.proofPhoto === "string" &&
+        body.proofPhoto.length <= 400_000 &&
+        /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(body.proofPhoto)
+      ) {
+        proofPhoto = body.proofPhoto;
+      }
       if (order.status === "delivered") {
-        await sql(`UPDATE orders SET delivered_at = NOW() WHERE id = $1::uuid AND delivered_at IS NULL`, [body.orderId]).catch(() => {});
+        await sql(
+          `UPDATE orders SET delivered_at = COALESCE(delivered_at, NOW()),
+             delivery_proof_photo = COALESCE($2, delivery_proof_photo),
+             delivery_proof_at = CASE WHEN $2::text IS NOT NULL THEN COALESCE(delivery_proof_at, NOW()) ELSE delivery_proof_at END
+           WHERE id = $1::uuid`,
+          [body.orderId, proofPhoto],
+        ).catch(() => {});
       }
       scheduleOrderStatusPush(order.id, order.status, order.restaurant_id, order.waiter_id ?? null, order.customer_name ?? null);
       return c.json({ id: order.id, status: order.status });
@@ -5323,7 +5550,7 @@ export function createApp(
       // Vérifie que l'utilisateur est un livreur de ce restaurant.
       const staff = await sql<{ id: string }[]>(`SELECT id FROM restaurant_staff WHERE restaurant_id = $1::uuid AND user_id = $2::uuid AND role = 'delivery' AND deleted_at IS NULL LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!staff.length) return c.json({ error: "Réservé aux livreurs." }, 403);
-      const rows = await sql(`SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, COALESCE(json_agg(json_build_object('item_name', mi.name, 'quantity', oi.quantity)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id WHERE o.restaurant_id = $1::uuid AND o.order_type = 'delivery' AND o.status = 'delivered' AND o.delivery_driver_id = $2::uuid AND COALESCE(o.delivered_at, o.created_at) >= CURRENT_DATE GROUP BY o.id, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s ORDER BY o.delivered_at DESC NULLS LAST`, [body.restaurantId, payload.sub]);
+      const rows = await sql(`SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, o.delivery_proof_photo, o.delivery_proof_at, COALESCE(json_agg(json_build_object('item_name', mi.name, 'quantity', oi.quantity)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id WHERE o.restaurant_id = $1::uuid AND o.order_type = 'delivery' AND o.status = 'delivered' AND o.delivery_driver_id = $2::uuid AND COALESCE(o.delivered_at, o.created_at) >= CURRENT_DATE GROUP BY o.id, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, o.delivery_proof_photo, o.delivery_proof_at ORDER BY o.delivered_at DESC NULLS LAST`, [body.restaurantId, payload.sub]);
       return c.json(rows);
     }
 

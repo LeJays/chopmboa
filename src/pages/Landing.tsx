@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMatch, useNavigate } from "react-router";
 import {
+  ArrowLeft,
   ArrowRight,
   Bike,
   ChefHat,
@@ -156,8 +158,11 @@ export default function Landing() {
     string | null
   >(null);
   const [mapSelectionVersion, setMapSelectionVersion] = useState(0);
-  const [menuRestaurant, setMenuRestaurant] =
-    useState<MarketplaceRestaurant | null>(null);
+  const [basketOpen, setBasketOpen] = useState(false);
+  const [pendingReplace, setPendingReplace] = useState<{
+    restaurant: MarketplaceRestaurant;
+    item: MarketplaceMenuItem;
+  } | null>(null);
   const [marketplaceMode, setMarketplaceMode] = useState<MarketplaceMode>("all");
   const [basket, setBasket] = useState<BasketLine[]>([]);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
@@ -181,14 +186,16 @@ export default function Landing() {
   const [accountFromOrder, setAccountFromOrder] = useState(false);
   const [ordersDialogOpen, setOrdersDialogOpen] = useState(false);
   const createOrder = useAction(api.orders.create);
+  const navigate = useNavigate();
+  const restaurantMatch = useMatch("/r/:restaurantId");
   const searchRef = useRef<HTMLInputElement>(null);
   const locationRequestInFlight = useRef(false);
   const LOCATION_AUTHORIZED_KEY = "chopmboa_location_authorized";
 
   const openRestaurantFromMap = useCallback((id: string) => {
     setSelectedRestaurantId(id);
-    setMobileView("list");
-  }, []);
+    navigate(`/r/${id}`);
+  }, [navigate]);
 
   const loadMarketplace = useCallback(async () => {
     setLoading(true);
@@ -513,17 +520,39 @@ export default function Landing() {
       toast.error("Ce restaurant ne propose pas encore de commande en ligne.");
       return;
     }
-    if (basket.length && basket[0].restaurantId !== restaurant.id) {
-      setBasket([{ restaurantId: restaurant.id, itemId: item.id, quantity: 1 }]);
-      toast.info(`Panier remplacé par une commande de ${restaurant.name}.`);
-      return;
-    }
     setBasket((current) => {
+      // Un panier ne contient que des plats d'un seul restaurant.
+      if (current.length && current[0].restaurantId !== restaurant.id) return current;
       const existing = current.find((line) => line.itemId === item.id);
       return existing
         ? current.map((line) => line.itemId === item.id ? { ...line, quantity: line.quantity + 1 } : line)
         : [...current, { restaurantId: restaurant.id, itemId: item.id, quantity: 1 }];
     });
+  };
+
+  // Clic sur un plat : ajoute au panier et ouvre directement le panier.
+  const addDishToBasket = (restaurant: MarketplaceRestaurant, item: MarketplaceMenuItem) => {
+    if (!restaurant.acceptingOrders) {
+      toast.error("Ce restaurant ne prend pas de commandes actuellement.");
+      return;
+    }
+    if (!restaurant.deliveryEnabled && !restaurant.pickupEnabled) {
+      toast.error("Ce restaurant ne propose pas encore de commande en ligne.");
+      return;
+    }
+    if (basket.length && basket[0].restaurantId !== restaurant.id) {
+      setPendingReplace({ restaurant, item });
+      return;
+    }
+    addToBasket(restaurant, item);
+    setBasketOpen(true);
+  };
+
+  const confirmReplaceBasket = () => {
+    if (!pendingReplace) return;
+    setBasket([{ restaurantId: pendingReplace.restaurant.id, itemId: pendingReplace.item.id, quantity: 1 }]);
+    setPendingReplace(null);
+    setBasketOpen(true);
   };
 
   const changeBasketQuantity = (itemId: string, delta: number) => {
@@ -561,7 +590,8 @@ export default function Landing() {
       setReviewComment("");
       setBasket([]);
       setCheckoutOpen(false);
-      setMenuRestaurant(null);
+      setBasketOpen(false);
+      navigate("/");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "La commande n’a pas pu être envoyée.");
     } finally {
@@ -726,11 +756,11 @@ export default function Landing() {
                                 className="flex w-full items-center gap-2 rounded-xl bg-muted/60 px-2 py-1.5"
                               >
                                 {item.imageUrl ? <img src={item.imageUrl} alt="" className="size-9 shrink-0 rounded-lg object-cover" /> : <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><ChefHat className="size-4" /></span>}
-                                <button type="button" onClick={() => setMenuRestaurant(restaurant)} className="min-w-0 flex-1 text-left">
+                                <button type="button" onClick={() => addDishToBasket(restaurant, item)} className="min-w-0 flex-1 text-left">
                                   <span className="block truncate text-xs font-medium">{item.name}</span>
                                   <span className="text-[11px] font-semibold">{formatFcfa(item.priceFcfa)}</span>
                                 </button>
-                                <Button type="button" size="icon" variant="outline" className="size-8 shrink-0 rounded-full" aria-label={`Ajouter ${item.name} au panier`} disabled={!restaurant.acceptingOrders} onClick={() => addToBasket(restaurant, item)}><Plus className="size-4" /></Button>
+                                <Button type="button" size="icon" variant="outline" className="size-8 shrink-0 rounded-full" aria-label={`Ajouter ${item.name} au panier`} disabled={!restaurant.acceptingOrders} onClick={() => addDishToBasket(restaurant, item)}><Plus className="size-4" /></Button>
                               </div>
                             ))
                           ) : (
@@ -747,7 +777,7 @@ export default function Landing() {
                           </span>
                           <div className="flex items-center gap-1">
                             <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => showRestaurantRoute(restaurant.id)}><Navigation className="size-3.5" /> Itinéraire</Button>
-                            <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => setMenuRestaurant(restaurant)}>Menu <ArrowRight className="size-3.5" /></Button>
+                            <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => navigate(`/r/${restaurant.id}`)}>Menu <ArrowRight className="size-3.5" /></Button>
                           </div>
                         </div>
                       </article>
@@ -796,7 +826,10 @@ export default function Landing() {
     </>
   );
 
-  const activeRestaurant = menuRestaurant;
+  const activeRestaurantId = restaurantMatch?.params.restaurantId ?? null;
+  const activeRestaurant = activeRestaurantId
+    ? restaurants.find((restaurant) => restaurant.id === activeRestaurantId) ?? null
+    : null;
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#faf9f6] text-foreground">
@@ -1168,84 +1201,236 @@ export default function Landing() {
         </div>
       </footer>
 
-      <Dialog
-        open={activeRestaurant != null}
-        onOpenChange={(open) => {
-          if (!open) setMenuRestaurant(null);
-        }}
-      >
-        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
-          {activeRestaurant && (
+      {activeRestaurantId && (
+        <div className="fixed inset-0 z-40 flex flex-col bg-background">
+          <header className="flex h-14 shrink-0 items-center gap-2 border-b bg-background/95 px-3 backdrop-blur sm:px-5">
+            <Button type="button" variant="ghost" size="icon" aria-label="Retour aux restaurants" onClick={() => navigate("/")}>
+              <ArrowLeft className="size-5" />
+            </Button>
+            <p className="min-w-0 flex-1 truncate text-sm font-bold">{activeRestaurant?.name ?? "Restaurant"}</p>
+            {activeRestaurant?.phone && (
+              <Button asChild variant="ghost" size="icon" aria-label="Appeler le restaurant">
+                <a href={`tel:${activeRestaurant.phone}`}><Phone className="size-4" /></a>
+              </Button>
+            )}
+          </header>
+          {activeRestaurant ? (
             <>
-              <DialogHeader>
-                <div className="flex items-center gap-3 pr-7">
-                  <RestaurantLogo
-                    restaurant={activeRestaurant}
-                    className="size-12"
-                  />
-                  <div className="min-w-0">
-                    <DialogTitle>{activeRestaurant.name}</DialogTitle>
-                    <DialogDescription className="mt-1">
-                      {activeRestaurant.address || "Adresse non renseignée"}
-                    </DialogDescription>
+              <div className="flex-1 overflow-y-auto">
+                <div className="mx-auto w-full max-w-2xl px-3 pb-28 pt-4 sm:px-5">
+                  <div className="flex items-start gap-3">
+                    <RestaurantLogo restaurant={activeRestaurant} className="size-16" />
+                    <div className="min-w-0 flex-1">
+                      <h1 className="text-xl font-bold tracking-tight">{activeRestaurant.name}</h1>
+                      <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
+                        <MapPin className="size-3.5 shrink-0" />
+                        <span>{activeRestaurant.address || "Adresse non renseignée"}</span>
+                      </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className={`rounded-full px-2.5 py-1 font-semibold ${activeRestaurant.acceptingOrders ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}>{activeRestaurant.acceptingOrders ? "Commandes ouvertes" : "Fermé"}</span>
+                        {activeRestaurant.averageRating != null && activeRestaurant.reviewCount > 0 && (
+                          <span className="inline-flex items-center gap-1"><Star className="size-3 fill-amber-400 text-amber-500" />{activeRestaurant.averageRating.toFixed(1)} · {activeRestaurant.reviewCount} avis</span>
+                        )}
+                        {activeRestaurant.deliveryEnabled && (
+                          <span className="text-muted-foreground">Livraison · {activeRestaurant.deliveryEtaMin} min · {activeRestaurant.deliveryFeeFcfa ? formatFcfa(activeRestaurant.deliveryFeeFcfa) : "gratuite"}</span>
+                        )}
+                        {activeRestaurant.pickupEnabled && <span className="text-muted-foreground">Retrait possible</span>}
+                      </div>
+                    </div>
+                  </div>
+                  {activeRestaurant.description && (
+                    <p className="mt-3 text-sm text-muted-foreground">{activeRestaurant.description}</p>
+                  )}
+                  {activeRestaurant.phone && (
+                    <a href={`tel:${activeRestaurant.phone}`} className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-primary">
+                      <Phone className="size-3.5" /> Contacter le restaurant · {activeRestaurant.phone}
+                    </a>
+                  )}
+                  <div className="mt-4 divide-y rounded-2xl border bg-card shadow-sm">
+                    {activeRestaurant.menuItems.length > 0 ? (
+                      activeRestaurant.menuItems.map((item) => {
+                        const quantity = basket.find((line) => line.restaurantId === activeRestaurant.id && line.itemId === item.id)?.quantity ?? 0;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={!activeRestaurant.acceptingOrders}
+                            onClick={() => addDishToBasket(activeRestaurant, item)}
+                            aria-label={`Ajouter ${item.name} au panier`}
+                            className="flex w-full items-center gap-3 p-3 text-left transition-colors hover:bg-muted/50 disabled:opacity-60"
+                          >
+                            {item.imageUrl ? (
+                              <img src={item.imageUrl} alt="" className="size-14 shrink-0 rounded-xl object-cover" />
+                            ) : (
+                              <span className="flex size-14 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                                <Utensils className="size-5" />
+                              </span>
+                            )}
+                            <span className="min-w-0 flex-1">
+                              <span className="block font-semibold">{item.name}</span>
+                              {item.description && (
+                                <span className="mt-0.5 block line-clamp-2 text-sm text-muted-foreground">{item.description}</span>
+                              )}
+                              <span className="mt-1 block text-sm font-semibold">{formatFcfa(item.priceFcfa)}</span>
+                            </span>
+                            {quantity > 0 && (
+                              <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-bold text-primary">×{quantity}</span>
+                            )}
+                            <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                              <Plus className="size-4" />
+                            </span>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <p className="p-6 text-center text-sm text-muted-foreground">Aucun plat disponible pour le moment.</p>
+                    )}
                   </div>
                 </div>
-                {activeRestaurant.description && (
-                  <p className="pt-2 text-sm text-muted-foreground">
-                    {activeRestaurant.description}
-                  </p>
-                )}
-                <div className="flex flex-wrap items-center gap-2 pt-2 text-xs">
-                  <span className={`rounded-full px-2.5 py-1 font-semibold ${activeRestaurant.acceptingOrders ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}>{activeRestaurant.acceptingOrders ? "Commandes ouvertes" : "Fermé"}</span>
-                  {activeRestaurant.averageRating != null && activeRestaurant.reviewCount > 0 && <span className="inline-flex items-center gap-1"><Star className="size-3.5 fill-amber-400 text-amber-500" />{activeRestaurant.averageRating.toFixed(1)} · {activeRestaurant.reviewCount} avis</span>}
-                  {activeRestaurant.deliveryEnabled && <span className="text-muted-foreground">Livraison {activeRestaurant.deliveryEtaMin} min · {activeRestaurant.deliveryFeeFcfa ? formatFcfa(activeRestaurant.deliveryFeeFcfa) : "gratuite"}</span>}
-                </div>
-                {activeRestaurant.phone && <a href={`tel:${activeRestaurant.phone}`} className="inline-flex items-center gap-1 pt-1 text-xs font-medium text-primary"><Phone className="size-3.5" /> Contacter le restaurant · {activeRestaurant.phone}</a>}
-              </DialogHeader>
-              <div className="divide-y rounded-xl border">
-                {activeRestaurant.menuItems.length > 0 ? (
-                  activeRestaurant.menuItems.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-center gap-3 p-3"
-                    >
-                      {item.imageUrl ? (
-                        <img
-                          src={item.imageUrl}
-                          alt=""
-                          className="size-14 shrink-0 rounded-lg object-cover"
-                        />
-                      ) : (
-                        <div className="flex size-14 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                          <Utensils className="size-5" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="font-semibold">{item.name}</p>
-                        {item.description && (
-                          <p className="mt-0.5 text-sm text-muted-foreground">
-                            {item.description}
-                          </p>
-                        )}
-                      </div>
-                      <span className="shrink-0 text-sm font-semibold">
-                        {formatFcfa(item.priceFcfa)}
-                      </span>
-                      <Button type="button" size="icon" variant="outline" className="size-9 shrink-0 rounded-full" aria-label={`Ajouter ${item.name} au panier`} disabled={!activeRestaurant.acceptingOrders} onClick={() => addToBasket(activeRestaurant, item)}>
-                        <Plus className="size-4" />
-                      </Button>
-                    </div>
-                  ))
-                ) : (
-                  <p className="p-5 text-center text-sm text-muted-foreground">
-                    Aucun plat disponible pour le moment.
-                  </p>
-                )}
               </div>
+              {basketCount > 0 && basketRestaurant?.id === activeRestaurant.id && (
+                <div className="absolute inset-x-0 bottom-0 border-t bg-background/95 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
+                  <Button
+                    type="button"
+                    className="mx-auto flex h-12 w-full max-w-xl items-center justify-between rounded-2xl px-4 shadow-lg"
+                    onClick={() => setBasketOpen(true)}
+                  >
+                    <span className="flex items-center gap-2"><ShoppingBag className="size-4" /> Voir mon panier · {basketCount}</span>
+                    <span>{formatFcfa(basketSubtotal)}</span>
+                  </Button>
+                </div>
+              )}
             </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              {loading ? (
+                <>
+                  <Loader2 className="size-6 animate-spin text-primary" />
+                  <p className="text-sm text-muted-foreground">Chargement du restaurant…</p>
+                </>
+              ) : (
+                <>
+                  <Store className="size-8 text-muted-foreground" />
+                  <p className="font-semibold">Restaurant introuvable</p>
+                  <p className="text-sm text-muted-foreground">Ce restaurant n’est plus disponible sur ChopMboa.</p>
+                  <Button type="button" onClick={() => navigate("/")}>Voir les restaurants</Button>
+                </>
+              )}
+            </div>
           )}
+        </div>
+      )}
+
+      <Dialog
+        open={pendingReplace != null}
+        onOpenChange={(open) => {
+          if (!open) setPendingReplace(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Remplacer ton panier ?</DialogTitle>
+            <DialogDescription>
+              Ton panier contient déjà des plats de {basketRestaurant?.name ?? "un autre restaurant"}. Veux-tu le vider pour commander chez {pendingReplace?.restaurant.name ?? "ce restaurant"} ?
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" className="flex-1" onClick={() => setPendingReplace(null)}>
+              Annuler
+            </Button>
+            <Button type="button" className="flex-1" onClick={confirmReplaceBasket}>
+              Remplacer
+            </Button>
+          </div>
         </DialogContent>
       </Dialog>
+
+      <Sheet
+        open={basketOpen && basketRestaurant != null && basketItems.length > 0}
+        onOpenChange={setBasketOpen}
+      >
+        <SheetContent side="bottom" className="max-h-[88dvh] overflow-y-auto rounded-t-2xl p-0 lg:mx-auto lg:max-w-lg">
+          {basketRestaurant && (
+            <div className="flex flex-col">
+              <div className="border-b px-4 pb-3 pt-4">
+                <SheetTitle className="flex items-center gap-2 text-left"><ShoppingBag className="size-4" /> Mon panier</SheetTitle>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {basketRestaurant.name} · {basketCount} article{basketCount > 1 ? "s" : ""}
+                </p>
+              </div>
+              <div className="space-y-4 px-4 py-3">
+                <div className="space-y-2">
+                  {basketItems.map(({ item, quantity }) => (
+                    <div key={item.id} className="flex items-center gap-3 rounded-xl border p-2.5">
+                      {item.imageUrl ? (
+                        <img src={item.imageUrl} alt="" className="size-11 shrink-0 rounded-lg object-cover" />
+                      ) : (
+                        <span className="flex size-11 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><Utensils className="size-4" /></span>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold">{item.name}</p>
+                        <p className="text-xs text-muted-foreground">{formatFcfa(item.priceFcfa)}</p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button type="button" size="icon" variant="outline" className="size-8" aria-label={`Retirer un ${item.name}`} onClick={() => changeBasketQuantity(item.id, -1)}><Minus className="size-3.5" /></Button>
+                        <span className="w-5 text-center text-sm font-semibold">{quantity}</span>
+                        <Button type="button" size="icon" variant="outline" className="size-8" aria-label={`Ajouter un ${item.name}`} onClick={() => changeBasketQuantity(item.id, 1)}><Plus className="size-3.5" /></Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between rounded-xl bg-muted/50 px-3 py-2 text-sm">
+                  <span className="text-muted-foreground">Sous-total</span>
+                  <strong>{formatFcfa(basketSubtotal)}</strong>
+                </div>
+                <Button
+                  type="button"
+                  className="h-11 w-full"
+                  onClick={() => {
+                    setOrderMode(basketRestaurant.deliveryEnabled ? "delivery" : "takeout");
+                    setPaymentMethod(basketRestaurant.cashActive ? "cash" : "mobile_money");
+                    setBasketOpen(false);
+                    setCheckoutOpen(true);
+                  }}
+                >
+                  <ArrowRight className="mr-2 size-4" /> Passer la commande · {formatFcfa(basketSubtotal)}
+                </Button>
+                <div>
+                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Ajouter d’autres plats</p>
+                  <div className="divide-y rounded-xl border">
+                    {basketRestaurant.menuItems.map((item) => {
+                      const quantity = basket.find((line) => line.itemId === item.id)?.quantity ?? 0;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => addToBasket(basketRestaurant, item)}
+                          aria-label={`Ajouter ${item.name} au panier`}
+                          className="flex w-full items-center gap-2.5 p-2.5 text-left transition-colors hover:bg-muted/50"
+                        >
+                          {item.imageUrl ? (
+                            <img src={item.imageUrl} alt="" className="size-10 shrink-0 rounded-lg object-cover" />
+                          ) : (
+                            <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><Utensils className="size-4" /></span>
+                          )}
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-medium">{item.name}</span>
+                            <span className="text-xs text-muted-foreground">{formatFcfa(item.priceFcfa)}</span>
+                          </span>
+                          {quantity > 0 && (
+                            <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">×{quantity}</span>
+                          )}
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded-full border bg-background"><Plus className="size-4" /></span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={checkoutOpen} onOpenChange={setCheckoutOpen}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
@@ -1367,22 +1552,25 @@ export default function Landing() {
                   </Button>
                 </div>
               )}
+              <Button type="button" className="w-full" onClick={() => { setOrderDialogOpen(false); navigate(`/suivi/${placedOrder.id}`); }}>
+                <Navigation className="mr-2 size-4" /> Suivre en direct sur la carte
+              </Button>
               <Button type="button" variant="outline" className="w-full" onClick={() => setOrderDialogOpen(false)}>Continuer à explorer</Button>
             </>
           )}
         </DialogContent>
       </Dialog>
 
-      {basketCount > 0 && basketRestaurant && (
+      {!activeRestaurant && basketCount > 0 && basketRestaurant && (
         <div className="fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-50 lg:bottom-4">
-          <Button type="button" className="mx-auto flex h-12 w-full max-w-lg items-center justify-between rounded-2xl px-4 shadow-xl" onClick={() => { setOrderMode(basketRestaurant.deliveryEnabled ? "delivery" : "takeout"); setPaymentMethod(basketRestaurant.cashActive ? "cash" : "mobile_money"); setCheckoutOpen(true); }}>
+          <Button type="button" className="mx-auto flex h-12 w-full max-w-lg items-center justify-between rounded-2xl px-4 shadow-xl" onClick={() => setBasketOpen(true)}>
             <span className="flex items-center gap-2"><ShoppingBag className="size-4" /> Panier · {basketCount} article{basketCount > 1 ? "s" : ""}</span>
             <span>{formatFcfa(basketTotal)}</span>
           </Button>
         </div>
       )}
-      {placedOrder && !orderDialogOpen && (
-        <Button type="button" variant="secondary" className={`fixed right-3 z-50 rounded-full shadow-lg ${basketCount > 0 ? "bottom-[calc(10rem+env(safe-area-inset-bottom))] lg:bottom-20" : "bottom-[calc(5.25rem+env(safe-area-inset-bottom))] lg:bottom-4"}`} onClick={() => setOrderDialogOpen(true)}><PackageCheck className="mr-2 size-4" />Suivre {placedOrder.orderNumber}</Button>
+      {!activeRestaurant && placedOrder && !orderDialogOpen && (
+        <Button type="button" variant="secondary" className={`fixed right-3 z-50 rounded-full shadow-lg ${basketCount > 0 ? "bottom-[calc(10rem+env(safe-area-inset-bottom))] lg:bottom-20" : "bottom-[calc(5.25rem+env(safe-area-inset-bottom))] lg:bottom-4"}`} onClick={() => navigate(`/suivi/${placedOrder.id}`)}><PackageCheck className="mr-2 size-4" />Suivre {placedOrder.orderNumber} en direct</Button>
       )}
 
       <CustomerAccountDialog

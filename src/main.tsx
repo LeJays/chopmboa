@@ -14,6 +14,7 @@ registerServiceWorker();
 // Lazy load route components for better code splitting
 const Landing = lazy(() => import("./pages/Landing.tsx"));
 const RestaurantLanding = lazy(() => import("./pages/RestaurantLanding.tsx"));
+const OrderTrackingPage = lazy(() => import("./pages/OrderTracking.tsx"));
 const AuthPage = lazy(() => import("./pages/Auth.tsx"));
 const Dashboard = lazy(() => import("./pages/Dashboard.tsx"));
 const TableMenu = lazy(() => import("./pages/TableMenu.tsx"));
@@ -118,6 +119,8 @@ createRoot(document.getElementById("root")!).render(
             <Routes>
               <Route path="/" element={<Landing />} />
               <Route path="/restaurateurs" element={<RestaurantLanding />} />
+              <Route path="/r/:restaurantId" element={<Landing />} />
+              <Route path="/suivi/:orderId" element={<OrderTrackingPage />} />
               <Route
                 path="/auth"
                 element={<AuthPage redirectAfterAuth="/dashboard" />}

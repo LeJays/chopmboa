@@ -25,6 +25,52 @@ export interface CustomerOrderSummary {
   review: { rating: number; comment: string | null } | null;
 }
 
+export interface TrackingRoute {
+  distanceM: number;
+  durationS: number;
+  /** Points [latitude, longitude]. */
+  points: [number, number][];
+}
+
+export interface OrderTracking {
+  order: {
+    id: string;
+    orderNumber: string;
+    status: string;
+    orderType: "delivery" | "takeout" | string;
+    totalFcfa: number;
+    deliveryAddress: string | null;
+    createdAt: string;
+    pickupStartedAt: string | null;
+    dispatchedAt: string | null;
+    deliveredAt: string | null;
+  };
+  restaurant: {
+    id: string;
+    name: string;
+    lat: number | null;
+    lng: number | null;
+    phone: string | null;
+    logoUrl: string | null;
+  };
+  driver: {
+    fullName: string;
+    phone: string | null;
+    avatarUrl: string | null;
+    lat: number | null;
+    lng: number | null;
+    updatedAt: string | null;
+  } | null;
+  destination: { lat: number; lng: number; label: string } | null;
+  deliveryRoute: TrackingRoute | null;
+  nextRoute: TrackingRoute | null;
+  trail: { lat: number; lng: number; at: string }[];
+  /** Code de remise à 4 chiffres (commandes en livraison uniquement). */
+  deliveryCode: string | null;
+  /** Preuve de livraison : photo facultative et heure de validation. */
+  proof: { photo: string | null; at: string | null } | null;
+}
+
 export interface MarketplaceMenuItem {
   id: string;
   name: string;
@@ -107,6 +153,7 @@ export const apiClient = {
     restaurant_name: string;
     review: { rating: number; comment: string | null } | null;
   }>(`/api/marketplace/orders/${encodeURIComponent(id)}`, undefined, true),
+  marketplaceOrderTracking: (id: string) => request<OrderTracking>(`/api/marketplace/orders/${encodeURIComponent(id)}/tracking`, undefined, true),
   reviewMarketplaceOrder: (data: { orderId: string; rating: number; comment: string }) => request<{ ok: true }>("/api/marketplace/reviews", {
     method: "POST",
     body: JSON.stringify(data),

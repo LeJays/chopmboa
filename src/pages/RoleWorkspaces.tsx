@@ -1,9 +1,18 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { NoWorkspace, RoleShell } from "@/components/RoleShell";
 import { DeliveryTrackingMap, type LiveRoute } from "@/components/delivery/DriverMap";
+import { DriverWorkspace } from "@/components/delivery/DriverWorkspace";
+import { compressDeliveryPhoto } from "@/lib/delivery-photo";
 import { useDriverLocationShare, type LocationShare } from "@/hooks/use-driver-location";
 import { usePollAction } from "@/hooks/use-poll";
 import { useStaffContext, type StaffContext } from "@/hooks/use-staff-context";
@@ -11,7 +20,7 @@ import { createRequestId, isTemporaryConnectionError, useAction, api } from "@/l
 import { enqueueOfflineOrder, listOfflineOrders, OFFLINE_QUEUE_EVENT } from "@/lib/offline-orders";
 import { formatFcfa, formatTime, ORDER_TYPE_LABELS, PAYMENT_METHOD_LABELS } from "@/lib/chopmboa";
 import {
-  Bike, Check, ChefHat, CircleCheck, Clock, CookingPot, Loader2,
+  Bike, Camera, Check, ChefHat, CircleCheck, Clock, CookingPot, Loader2,
   Minus, Plus, Receipt, Search, Trash2, Utensils,
   Coins, Percent, CheckCircle2, Phone, MapPin, FileText,
   PackageCheck, TrendingUp, User, ChevronDown, AlertCircle, Navigation, Power,
@@ -747,7 +756,7 @@ export function DeliveriesPage() {
   const locationShare = useDriverLocationShare(restaurantId, Boolean(restaurantId) && availabilityOnline);
   if (g.node) return g.node;
   const restaurantName = restaurants.find((r) => r.id === restaurantId)?.name ?? g.context?.primaryRestaurantName ?? null;
-  return <DeliveriesView restaurantId={restaurantId!} context={g.context!} restaurants={restaurants} restaurantName={restaurantName} onSelectRestaurant={setSelectedRestaurantId} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} />;
+  return <DriverWorkspace restaurantId={restaurantId!} context={g.context!} restaurants={restaurants} restaurantName={restaurantName} onSelectRestaurant={setSelectedRestaurantId} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} />;
 }
 
 export function DeliveriesView({ restaurantId, context, embedded, restaurants = [], restaurantName, onSelectRestaurant, locationShare, availabilityOnline = false, availabilitySaving = false, onToggleAvailability }: { restaurantId: string; context: StaffContext; embedded?: boolean; restaurants?: { id: string; name: string; isOwner: boolean }[]; restaurantName?: string | null; onSelectRestaurant?: (id: string) => void; locationShare?: LocationShare; availabilityOnline?: boolean; availabilitySaving?: boolean; onToggleAvailability?: () => void }) {
@@ -779,6 +788,11 @@ export function DeliveriesView({ restaurantId, context, embedded, restaurants = 
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showDelivered, setShowDelivered] = useState(false);
+  const [deliverTarget, setDeliverTarget] = useState<ActiveOrder | null>(null);
+  const [deliverCode, setDeliverCode] = useState("");
+  const [deliverPhoto, setDeliverPhoto] = useState<string | null>(null);
+  const [deliverPhotoBusy, setDeliverPhotoBusy] = useState(false);
+  const [deliverError, setDeliverError] = useState<string | null>(null);
   const gps = locationShare?.status ?? "idle";
   const gpsMessage = locationShare?.message ?? null;
 
@@ -808,24 +822,65 @@ export function DeliveriesView({ restaurantId, context, embedded, restaurants = 
     knownIdsRef.current = currentIds;
   }, [toPick, enRoute, tracking, context.userId]);
 
-  const move = async (o: ActiveOrder, to: "out_for_delivery" | "delivered") => {
+  const move = async (
+    o: ActiveOrder,
+    to: "out_for_delivery" | "delivered",
+    extra?: { deliveryCode?: string; proofPhoto?: string | null },
+  ): Promise<string | null> => {
     setPendingId(o.id);
+    const payload = {
+      orderId: o.id,
+      status: to,
+      ...(extra?.deliveryCode ? { deliveryCode: extra.deliveryCode } : {}),
+      ...(extra?.proofPhoto ? { proofPhoto: extra.proofPhoto } : {}),
+    };
     try {
       if (!navigator.onLine) throw Object.assign(new Error("Hors connexion"), { name: "NetworkError" });
-      await setStatus({ orderId: o.id, status: to });
+      await setStatus(payload);
       poll.refresh(); statsPoll.refresh();
       if (to === "delivered") { toast.success(`${o.order_number} livrée !`); deliveredPoll.refresh(); myDeliveredPoll.refresh(); }
+      return null;
     }
     catch (err) {
+      const message = err instanceof Error ? err.message : "Erreur.";
       if (isTemporaryConnectionError(err)) {
         // File hors ligne : on réessaiera au retour de la connexion.
-        try { await enqueueOfflineOrder({ requestId: createRequestId(), action: "orders.setStatus", payload: { orderId: o.id, status: to }, restaurantId, queuedAt: Date.now(), status: "queued" }); } catch { /**/ }
-        toast.info(`${o.order_number} sera mise à jour dès le retour de la connexion.`);
-      } else {
-        toast.error(err instanceof Error ? err.message : "Erreur.");
+        try {
+          await enqueueOfflineOrder({ requestId: createRequestId(), action: "orders.setStatus", payload, restaurantId, queuedAt: Date.now(), status: "queued" });
+          toast.info(`${o.order_number} sera mise à jour dès le retour de la connexion.`);
+          return null;
+        } catch { /**/ }
       }
+      toast.error(message);
+      return message;
     }
     finally { setPendingId(null); }
+  };
+
+  const openDeliverDialog = (o: ActiveOrder) => {
+    setDeliverTarget(o);
+    setDeliverCode("");
+    setDeliverPhoto(null);
+    setDeliverError(null);
+  };
+
+  const confirmDeliver = async () => {
+    if (!deliverTarget) return;
+    const code = deliverCode.replace(/\D/g, "");
+    if (!isManager && code.length !== 4) {
+      setDeliverError("Saisis le code à 4 chiffres donné par le client.");
+      return;
+    }
+    setDeliverError(null);
+    const error = await move(deliverTarget, "delivered", { deliveryCode: code || undefined, proofPhoto: deliverPhoto });
+    if (error == null) {
+      setDeliverTarget(null);
+      setDeliverCode("");
+      setDeliverPhoto(null);
+      setDeliverError(null);
+    } else {
+      setDeliverError(error);
+    }
   };
 
   const takeOrder = async (o: ActiveOrder) => {
@@ -969,6 +1024,14 @@ export function DeliveriesView({ restaurantId, context, embedded, restaurants = 
             </p>
           )}
 
+          {/* Code de remise à demander au client */}
+          {isEnRoute && !lockedByOther && (
+            <p className="flex items-start gap-1.5 rounded-md bg-primary/5 px-2 py-1.5 text-[10px] font-medium text-primary">
+              <CircleCheck className="mt-0.5 size-3 shrink-0" />
+              <span>Demande le code à 4 chiffres au client pour confirmer la livraison.</span>
+            </p>
+          )}
+
           {/* Articles (expand) */}
           {isExpanded && o.items.length > 0 && (
             <div className="rounded-md border border-border/60 bg-muted px-2.5 py-2 space-y-0.5">
@@ -1062,7 +1125,7 @@ export function DeliveriesView({ restaurantId, context, embedded, restaurants = 
                 disabled={pendingId === o.id || lockedByOther || (tracking && !availabilityOnline) || needsGps}
                 title={lockedByOther ? "Cette course est assignée à un autre livreur" : tracking && !availabilityOnline ? "Mettez-vous en ligne pour prendre ou récupérer une course" : needsGps ? "Attendez que le GPS partage votre position avec le restaurant" : undefined}
                 onClick={() => {
-                  if (isEnRoute) void move(o, "delivered");
+                  if (isEnRoute) openDeliverDialog(o);
                   else if (pickupStarted) void move(o, "out_for_delivery");
                   else void takeOrder(o);
                 }}>
@@ -1267,6 +1330,90 @@ export function DeliveriesView({ restaurantId, context, embedded, restaurants = 
           </div>
         )}
       </section>
+
+      <Dialog
+        open={deliverTarget != null}
+        onOpenChange={(open) => {
+          if (!open && pendingId == null) { setDeliverTarget(null); setDeliverError(null); }
+        }}
+      >
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Confirmer la livraison</DialogTitle>
+            <DialogDescription>
+              {deliverTarget
+                ? `${deliverTarget.order_number} · ${deliverTarget.customer_name ?? "Client"}${deliverTarget.delivery_address ? ` · ${deliverTarget.delivery_address}` : ""}`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label htmlFor="delivery-code-input" className="text-xs font-medium">Code de remise (4 chiffres)</label>
+              <Input
+                id="delivery-code-input"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={4}
+                value={deliverCode}
+                onChange={(event) => setDeliverCode(event.target.value.replace(/\D/g, "").slice(0, 4))}
+                placeholder="••••"
+                className="text-center text-lg font-bold tracking-[0.5em]"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {isManager ? "Le gérant peut valider sans code." : "Le client lit ce code sur sa page de suivi."}
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium">Photo de preuve de livraison (facultatif)</span>
+              {deliverPhoto ? (
+                <div className="relative overflow-hidden rounded-xl border">
+                  <img src={deliverPhoto} alt="Preuve de livraison" className="max-h-44 w-full object-cover" />
+                  <Button type="button" size="sm" variant="secondary" className="absolute right-2 top-2 h-7" onClick={() => setDeliverPhoto(null)}>
+                    Retirer
+                  </Button>
+                </div>
+              ) : (
+                <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed p-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/50">
+                  {deliverPhotoBusy ? <Loader2 className="size-4 animate-spin" /> : <Camera className="size-4" />}
+                  {deliverPhotoBusy ? "Préparation de la photo…" : "Prendre une photo"}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="sr-only"
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (!file) return;
+                      setDeliverPhotoBusy(true);
+                      void compressDeliveryPhoto(file)
+                        .then((photo) => setDeliverPhoto(photo))
+                        .catch(() => toast.error("Photo illisible. Réessaie avec une autre image."))
+                        .finally(() => {
+                          setDeliverPhotoBusy(false);
+                          event.target.value = "";
+                        });
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+            {deliverError && (
+              <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
+                {deliverError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" className="flex-1" disabled={pendingId != null} onClick={() => { setDeliverTarget(null); setDeliverError(null); }}>
+                Annuler
+              </Button>
+              <Button type="button" className="flex-1 bg-emerald-600 text-white hover:bg-emerald-700" disabled={pendingId != null || deliverPhotoBusy} onClick={() => void confirmDeliver()}>
+                {pendingId != null ? <Loader2 className="mr-2 size-4 animate-spin" /> : <CircleCheck className="mr-2 size-4" />}
+                Livrée
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 

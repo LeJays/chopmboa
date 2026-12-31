@@ -69,8 +69,8 @@ export function useDriverLocationShare(restaurantId: string | null, enabled = tr
       const lat = position.coords.latitude;
       const lng = position.coords.longitude;
       setCoords({ lat, lng });
-      // Un envoi au maximum toutes les 10 s, même si le GPS bouge vite.
-      if (Date.now() - lastSentRef.current < 10_000) return;
+      // Un envoi au maximum toutes les 5 s, même si le GPS bouge vite.
+      if (Date.now() - lastSentRef.current < 5_000) return;
       lastSentRef.current = Date.now();
       void updateLocRef
         .current({ restaurantId, lat, lng })

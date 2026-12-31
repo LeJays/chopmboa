@@ -157,6 +157,47 @@ export function getNotificationPermission(): NotificationPermission | "unsupport
   return Notification.permission;
 }
 
+/**
+ * Abonne l'appareil aux alertes d'une commande : le serveur envoie un push
+ * à chaque changement d'état, même quand la page de suivi est fermée.
+ */
+export async function subscribeOrderPush(orderId: string): Promise<boolean> {
+  if (!isPushAvailable()) return false;
+  let granted = false;
+  try {
+    granted = await requestNotificationPermission();
+  } catch {
+    return false;
+  }
+  if (!granted) return false;
+  const reg = await registerServiceWorker();
+  if (!reg) return false;
+  try {
+    let subscription = await reg.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY!),
+      });
+    }
+    const json = subscription.toJSON();
+    const response = await fetch(`/api/marketplace/orders/${encodeURIComponent(orderId)}/push`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        endpoint: subscription.endpoint,
+        p256dh: json.keys?.p256dh,
+        auth: json.keys?.auth,
+      }),
+    });
+    return response.ok;
+  } catch (err) {
+    console.warn("[ChopMboa Push] Échec de l'abonnement au suivi :", err);
+    return false;
+  }
+}
+
 export async function hasPushSubscription(): Promise<boolean> {
   if (!isPushAvailable()) return false;
   const registration = await navigator.serviceWorker.getRegistration("/sw.js");
