@@ -15,10 +15,11 @@ const SAFE_READ_ACTIONS = new Set([
   "inventory.list", "inventory.report", "inventory.history", "inventory.recipes", "inventory.serviceDay", "suggestions.owner", "permissions.list", "delivery.listDriverLocations", "delivery.myAvailability",
   "reports.ownerComparison", "reports.owner", "superAdmin.overview", "superAdmin.dashboardOverview",
   "superAdmin.listAccounts", "superAdmin.listRestaurants", "superAdmin.listPlans", "superAdmin.listAudit",
-  "superAdmin.accountHistory", "superAdmin.supportList", "superAdmin.runtimeStatus", "superAdmin.financialOverview",
+  "superAdmin.accountHistory", "superAdmin.supportList", "superAdmin.runtimeStatus", "superAdmin.financialOverview", "superAdmin.listDrivers",
   "support.listMine", "plans.current", "dashboard.ownerBootstrap", "kitchen.capabilities", "kitchen.listStations", "kitchen.listMenuRouting",
   "orders.markPaid", "orders.setStatus", "tables.activeOrders",
   "delivery.listDelivered", "delivery.stats", "delivery.listDrivers", "delivery.liveRoute", "delivery.driverStats", "delivery.myDelivered", "delivery.listDriverLocations",
+  "delivery.mySession", "delivery.myFinance", "delivery.financeReport", "delivery.myProfile", "delivery.driverProfile",
 ]);
 
 export function createRequestId(): string {

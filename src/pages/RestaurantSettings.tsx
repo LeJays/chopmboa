@@ -75,6 +75,9 @@ export default function RestaurantSettings() {
   const [pickupEnabled, setPickupEnabled] = useState(true);
   const [deliveryFeeFcfa, setDeliveryFeeFcfa] = useState("0");
   const [deliveryEtaMin, setDeliveryEtaMin] = useState("45");
+  const [deliveryBaseKm, setDeliveryBaseKm] = useState("2.5");
+  const [deliveryPerKmFcfa, setDeliveryPerKmFcfa] = useState("150");
+  const [deliveryNightSurchargeFcfa, setDeliveryNightSurchargeFcfa] = useState("0");
 
   // Payment states (Mobile Money & Cash)
   const [momoActive, setMomoActive] = useState(false);
@@ -123,6 +126,9 @@ export default function RestaurantSettings() {
     setPickupEnabled(r.pickupEnabled ?? true);
     setDeliveryFeeFcfa(String(r.deliveryFeeFcfa ?? 0));
     setDeliveryEtaMin(String(r.deliveryEtaMin ?? 45));
+    setDeliveryBaseKm(String(r.deliveryBaseKm ?? 2.5));
+    setDeliveryPerKmFcfa(String(r.deliveryPerKmFcfa ?? 150));
+    setDeliveryNightSurchargeFcfa(String(r.deliveryNightSurchargeFcfa ?? 0));
     setMomoActive(r.momoActive ?? false);
     setMomoNumber(r.momoNumber || "");
     setMomoName(r.momoName || "");
@@ -228,6 +234,9 @@ export default function RestaurantSettings() {
         pickupEnabled,
         deliveryFeeFcfa: Math.max(0, Number(deliveryFeeFcfa) || 0),
         deliveryEtaMin: Math.max(5, Number(deliveryEtaMin) || 45),
+        deliveryBaseKm: Math.max(0.5, Number(deliveryBaseKm) || 2.5),
+        deliveryPerKmFcfa: Math.max(0, Number(deliveryPerKmFcfa) || 0),
+        deliveryNightSurchargeFcfa: Math.max(0, Number(deliveryNightSurchargeFcfa) || 0),
         momoActive,
         momoNumber: momoNumber.trim() || null,
         momoName: momoName.trim() || null,
@@ -727,15 +736,29 @@ export default function RestaurantSettings() {
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
-                      <Label htmlFor="marketplace-fee" className="text-xs font-medium">Frais de livraison (FCFA)</Label>
-                      <Input id="marketplace-fee" inputMode="numeric" type="number" min="0" max="100000" step="100" value={deliveryFeeFcfa} onChange={(event) => setDeliveryFeeFcfa(event.target.value)} disabled={!deliveryEnabled} />
+                      <Label htmlFor="marketplace-fee" className="text-xs font-medium">Frais de base (1 à {deliveryBaseKm || "2,5"} km, FCFA)</Label>
+                      <Input id="marketplace-fee" inputMode="numeric" type="number" min="0" max="100000" step="50" value={deliveryFeeFcfa} onChange={(event) => setDeliveryFeeFcfa(event.target.value)} disabled={!deliveryEnabled} />
                     </div>
                     <div className="space-y-1.5">
                       <Label htmlFor="marketplace-eta" className="text-xs font-medium">Délai estimé (minutes)</Label>
                       <Input id="marketplace-eta" inputMode="numeric" type="number" min="5" max="240" step="5" value={deliveryEtaMin} onChange={(event) => setDeliveryEtaMin(event.target.value)} />
                     </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="marketplace-base-km" className="text-xs font-medium">Distance incluse dans la base (km)</Label>
+                      <Input id="marketplace-base-km" inputMode="decimal" type="number" min="0.5" max="50" step="0.5" value={deliveryBaseKm} onChange={(event) => setDeliveryBaseKm(event.target.value)} disabled={!deliveryEnabled} />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="marketplace-per-km" className="text-xs font-medium">Prix par km en plus (FCFA)</Label>
+                      <Input id="marketplace-per-km" inputMode="numeric" type="number" min="0" max="100000" step="50" value={deliveryPerKmFcfa} onChange={(event) => setDeliveryPerKmFcfa(event.target.value)} disabled={!deliveryEnabled} />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="marketplace-night" className="text-xs font-medium">Majoration nuit 21h–6h (FCFA)</Label>
+                      <Input id="marketplace-night" inputMode="numeric" type="number" min="0" max="100000" step="50" value={deliveryNightSurchargeFcfa} onChange={(event) => setDeliveryNightSurchargeFcfa(event.target.value)} disabled={!deliveryEnabled} />
+                    </div>
                   </div>
-                  <p className="text-[10px] text-muted-foreground">Le délai est une estimation communiquée au client, pas un suivi en temps réel.</p>
+                  <p className="text-[10px] text-muted-foreground">
+                    Tarif par distance : frais de base jusqu’à {deliveryBaseKm || "2,5"} km, puis +{deliveryPerKmFcfa || "0"} FCFA par km commencé, arrondi au multiple de 25 FCFA supérieur (jamais de virgule). Mettez 0 dans les frais de base pour offrir la livraison. Le délai est une estimation communiquée au client, pas un suivi en temps réel.
+                  </p>
                 </CardContent>
               </Card>
 

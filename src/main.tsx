@@ -16,6 +16,7 @@ const Landing = lazy(() => import("./pages/Landing.tsx"));
 const RestaurantLanding = lazy(() => import("./pages/RestaurantLanding.tsx"));
 const OrderTrackingPage = lazy(() => import("./pages/OrderTracking.tsx"));
 const AuthPage = lazy(() => import("./pages/Auth.tsx"));
+const DriverSignupPage = lazy(() => import("./pages/DriverSignup.tsx"));
 const Dashboard = lazy(() => import("./pages/Dashboard.tsx"));
 const TableMenu = lazy(() => import("./pages/TableMenu.tsx"));
 const NotFound = lazy(() => import("./pages/NotFound.tsx"));
@@ -125,6 +126,7 @@ createRoot(document.getElementById("root")!).render(
                 path="/auth"
                 element={<AuthPage redirectAfterAuth="/dashboard" />}
               />
+              <Route path="/livreur/inscription" element={<DriverSignupPage />} />
               <Route
                 path="/dashboard"
                 element={

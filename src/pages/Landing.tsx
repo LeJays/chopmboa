@@ -116,6 +116,24 @@ function restaurantDistance(
   });
 }
 
+/** Même règle que le serveur : base jusqu'à deliveryBaseKm, puis + perKm par km commencé, arrondi supérieur. */
+function estimateDeliveryFee(restaurant: MarketplaceRestaurant | null, location: Coordinates | null) {
+  if (!restaurant) return 0;
+  const base = Math.max(0, Number(restaurant.deliveryFeeFcfa ?? 0));
+  if (base <= 0) return 0;
+  const baseKm = Number(restaurant.deliveryBaseKm ?? 2.5) || 2.5;
+  const perKm = Math.max(0, Number(restaurant.deliveryPerKmFcfa ?? 150));
+  const step = Math.max(5, Number(restaurant.deliveryRoundStepFcfa ?? 25));
+  const straight = restaurantDistance(restaurant, location);
+  const distanceKm = straight != null ? straight * 1.3 : 0;
+  const extraKm = distanceKm > baseKm ? Math.ceil(Math.round((distanceKm - baseKm) * 100) / 100) : 0;
+  let fee = base + extraKm * perKm;
+  const nightSurcharge = Math.max(0, Number(restaurant.deliveryNightSurchargeFcfa ?? 0));
+  const doualaHour = new Date(Date.now() + 60 * 60_000).getUTCHours();
+  if (nightSurcharge > 0 && (doualaHour >= 21 || doualaHour < 6)) fee += nightSurcharge;
+  return Math.ceil(fee / step) * step;
+}
+
 function RestaurantLogo({
   restaurant,
   className = "size-14",
@@ -508,7 +526,7 @@ export default function Landing() {
   });
   const basketCount = basket.reduce((count, line) => count + line.quantity, 0);
   const basketSubtotal = basketItems.reduce((sum, line) => sum + line.item.priceFcfa * line.quantity, 0);
-  const deliveryFee = orderMode === "delivery" ? basketRestaurant?.deliveryFeeFcfa ?? 0 : 0;
+  const deliveryFee = orderMode === "delivery" ? estimateDeliveryFee(basketRestaurant, location) : 0;
   const basketTotal = basketSubtotal + deliveryFee;
 
   const addToBasket = (restaurant: MarketplaceRestaurant, item: MarketplaceMenuItem) => {
@@ -744,7 +762,7 @@ export default function Landing() {
                         )}
 
                         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground sm:mt-3 sm:text-xs">
-                          {restaurant.deliveryEnabled && <span className="inline-flex items-center gap-1"><Truck className="size-3" /> Livraison · {restaurant.deliveryEtaMin} min · {restaurant.deliveryFeeFcfa ? formatFcfa(restaurant.deliveryFeeFcfa) : "gratuite"}</span>}
+                          {restaurant.deliveryEnabled && <span className="inline-flex items-center gap-1"><Truck className="size-3" /> Livraison · {restaurant.deliveryEtaMin} min · {restaurant.deliveryFeeFcfa ? `dès ${formatFcfa(restaurant.deliveryFeeFcfa)}` : "gratuite"}</span>}
                           {restaurant.pickupEnabled && <span className="inline-flex items-center gap-1"><PackageCheck className="size-3" /> Retrait</span>}
                         </div>
 
@@ -1232,7 +1250,7 @@ export default function Landing() {
                           <span className="inline-flex items-center gap-1"><Star className="size-3 fill-amber-400 text-amber-500" />{activeRestaurant.averageRating.toFixed(1)} · {activeRestaurant.reviewCount} avis</span>
                         )}
                         {activeRestaurant.deliveryEnabled && (
-                          <span className="text-muted-foreground">Livraison · {activeRestaurant.deliveryEtaMin} min · {activeRestaurant.deliveryFeeFcfa ? formatFcfa(activeRestaurant.deliveryFeeFcfa) : "gratuite"}</span>
+                          <span className="text-muted-foreground">Livraison · {activeRestaurant.deliveryEtaMin} min · {activeRestaurant.deliveryFeeFcfa ? `dès ${formatFcfa(activeRestaurant.deliveryFeeFcfa)}` : "gratuite"}</span>
                         )}
                         {activeRestaurant.pickupEnabled && <span className="text-muted-foreground">Retrait possible</span>}
                       </div>
@@ -1491,7 +1509,12 @@ export default function Landing() {
 
               <div className="space-y-1 rounded-xl bg-muted/50 p-3 text-sm">
                 <div className="flex justify-between text-muted-foreground"><span>Sous-total</span><span>{formatFcfa(basketSubtotal)}</span></div>
-                {orderMode === "delivery" && <div className="flex justify-between text-muted-foreground"><span>Livraison</span><span>{deliveryFee ? formatFcfa(deliveryFee) : "Gratuite"}</span></div>}
+                {orderMode === "delivery" && <div className="flex justify-between text-muted-foreground"><span>Livraison{deliveryFee && basketRestaurant && (basketRestaurant.deliveryPerKmFcfa ?? 150) > 0 ? " (selon la distance)" : ""}</span><span>{deliveryFee ? formatFcfa(deliveryFee) : "Gratuite"}</span></div>}
+                {orderMode === "delivery" && basketRestaurant && basketRestaurant.deliveryFeeFcfa > 0 && (
+                  <p className="text-[10px] leading-snug text-muted-foreground">
+                    {formatFcfa(basketRestaurant.deliveryFeeFcfa)} jusqu’à {basketRestaurant.deliveryBaseKm ?? 2.5} km, puis +{formatFcfa(basketRestaurant.deliveryPerKmFcfa ?? 150)} par km commencé. Prix exact confirmé à la commande, sans virgule (arrondi FCFA).
+                  </p>
+                )}
                 <div className="mt-2 flex justify-between border-t pt-2 font-bold"><span>Total</span><span>{formatFcfa(basketTotal)}</span></div>
               </div>
               <Button type="button" className="h-11 w-full" disabled={checkoutPending || !customerName.trim() || !customerPhone.trim() || (orderMode === "delivery" && !deliveryAddress.trim()) || (!basketRestaurant.cashActive && !basketRestaurant.momoActive && !basketRestaurant.omActive)} onClick={() => void submitMarketplaceOrder()}>

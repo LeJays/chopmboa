@@ -23,6 +23,10 @@ export interface RestaurantRow {
   pickup_enabled?: boolean;
   delivery_fee_fcfa?: number | string;
   delivery_eta_min?: number | string;
+  delivery_base_km?: number | string;
+  delivery_per_km_fcfa?: number | string;
+  delivery_night_surcharge_fcfa?: number | string;
+  delivery_round_step_fcfa?: number | string;
 }
 
 export interface MenuCategoryRow {
@@ -100,6 +104,10 @@ export interface UIRestaurant {
   pickupEnabled?: boolean;
   deliveryFeeFcfa?: number;
   deliveryEtaMin?: number;
+  deliveryBaseKm?: number;
+  deliveryPerKmFcfa?: number;
+  deliveryNightSurchargeFcfa?: number;
+  deliveryRoundStepFcfa?: number;
 }
 
 export interface UIMenuCategory {
@@ -249,6 +257,10 @@ export function mapRestaurant(r: RestaurantRow): UIRestaurant {
     pickupEnabled: r.pickup_enabled ?? true,
     deliveryFeeFcfa: Number(r.delivery_fee_fcfa ?? 0),
     deliveryEtaMin: Number(r.delivery_eta_min ?? 45),
+    deliveryBaseKm: Number(r.delivery_base_km ?? 2.5),
+    deliveryPerKmFcfa: Number(r.delivery_per_km_fcfa ?? 150),
+    deliveryNightSurchargeFcfa: Number(r.delivery_night_surcharge_fcfa ?? 0),
+    deliveryRoundStepFcfa: Number(r.delivery_round_step_fcfa ?? 25),
   };
 }
 

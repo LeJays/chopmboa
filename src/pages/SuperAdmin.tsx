@@ -18,9 +18,9 @@ import {
   Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle,
 } from "@/components/ui/sheet";
 import {
-  ArrowLeft, BadgeDollarSign, Building2, CircleAlert, Clock3, LayoutDashboard,
+  ArrowLeft, BadgeDollarSign, Bike, Building2, CheckCircle2, CircleAlert, Clock3, FileText, LayoutDashboard,
   Loader2, LogOut, MapPin, MapPinned, RefreshCw, ScrollText, ShieldCheck, Store, Users,
-  TrendingUp, LifeBuoy, Activity,
+  TrendingUp, LifeBuoy, Activity, XCircle,
 } from "lucide-react";
 import {
   Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip as RechartsTooltip,
@@ -574,6 +574,38 @@ function SuperAdminBootstrapForm() {
   );
 }
 
+type AdminDriver = {
+  id: string;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  isActive: boolean;
+  createdAt: string;
+  city: string | null;
+  districts: string | null;
+  vehicleType: string | null;
+  vehicleModel: string | null;
+  vehiclePlate: string | null;
+  idNumber: string | null;
+  idExpiry: string | null;
+  cniPhoto: string | null;
+  licenseNumber: string | null;
+  licenseExpiry: string | null;
+  licensePhoto: string | null;
+  insuranceExpiry: string | null;
+  technicalControlExpiry: string | null;
+  vignetteExpiry: string | null;
+  isApproved: boolean;
+  documentsComplete: boolean;
+  missingDocuments: string[];
+  approvedAt: string | null;
+  approvedByName: string | null;
+  approvalNote: string | null;
+  hasProfile: boolean;
+  memberships: { restaurantId: string; restaurantName: string; role: string }[];
+  deliveriesCount: number;
+};
+
 function SuperAdminDashboard({
   user,
   signOut,
@@ -623,6 +655,11 @@ function SuperAdminDashboard({
 
   const overviewPoll = usePollAction<AdminOverview>(api.superAdmin.overview, {});
   const accountsPoll = usePollAction<AdminAccount[]>(api.superAdmin.listAccounts, {});
+  const driversPoll = usePollAction<AdminDriver[]>(api.superAdmin.listDrivers, {}, 30_000, activeTab === "drivers");
+  const setDriverApproval = useAction<{ driverUserId: string; approved: boolean; reason?: string }, { ok: true }>(api.superAdmin.setDriverApproval);
+  const [driverDialog, setDriverDialog] = useState<{ driver: AdminDriver; approve: boolean } | null>(null);
+  const [driverNote, setDriverNote] = useState("");
+  const [driverBusy, setDriverBusy] = useState(false);
   const restaurantsPoll = usePollAction<AdminRestaurant[]>(api.superAdmin.listRestaurants, {});
   const plansPoll = usePollAction<AdminPlan[]>(api.superAdmin.listPlans, {});
   const auditPoll = usePollAction<AuditPage>(api.superAdmin.listAudit, {page:auditPage,pageSize:25,action:auditActionFilter,admin:auditAdminFilter,from:auditFrom,to:auditTo});
@@ -736,9 +773,31 @@ function SuperAdminDashboard({
       .includes(restaurantSearch.toLowerCase()),
   );
 
+  const submitDriverApproval = async () => {
+    if (!driverDialog) return;
+    setDriverBusy(true);
+    try {
+      await setDriverApproval({
+        driverUserId: driverDialog.driver.id,
+        approved: driverDialog.approve,
+        reason: driverNote.trim() || undefined,
+      });
+      toast.success(driverDialog.approve ? "Compte livreur validé. Le livreur peut passer en ligne." : "Autorisation retirée : le livreur ne peut plus prendre de courses.");
+      setDriverDialog(null);
+      setDriverNote("");
+      driversPoll.refresh();
+      auditPoll.refresh();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Action impossible.");
+    } finally {
+      setDriverBusy(false);
+    }
+  };
+
   const refreshAll = () => {
     overviewPoll.refresh();
     accountsPoll.refresh();
+    driversPoll.refresh();
     restaurantsPoll.refresh();
     plansPoll.refresh();
     auditPoll.refresh();
@@ -934,6 +993,7 @@ function SuperAdminDashboard({
   const navItems = [
     { value: "dashboard", label: "Tableau de bord", icon: LayoutDashboard },
     { value: "accounts", label: "Propriétaires", icon: Users },
+    { value: "drivers", label: "Livreurs", icon: Bike },
     { value: "revenue", label: "Revenus abonnements", icon: BadgeDollarSign },
     { value: "restaurants", label: "Restaurants", icon: Store },
     { value: "map", label: "Carte", icon: MapPinned },
@@ -998,6 +1058,7 @@ function SuperAdminDashboard({
                 <h1 className="truncate text-base font-semibold sm:text-lg">
                   {activeTab === "dashboard" ? "Tableau de bord"
                     : activeTab === "accounts" ? "Gestion des propriétaires"
+                    : activeTab === "drivers" ? "Validation des livreurs"
                     : activeTab === "revenue" ? "Abonnements & revenus"
                       : activeTab === "restaurants" ? "Restaurants"
                         : activeTab === "map" ? "Carte des restaurants" : activeTab === "support" ? "Support clients" : activeTab === "technical" ? "Supervision technique" : "Journal d’audit"}
@@ -1773,6 +1834,109 @@ function SuperAdminDashboard({
             </Card>
           </TabsContent>
 
+          <TabsContent value="drivers" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Validation des livreurs</CardTitle>
+                <CardDescription>
+                  Vérifie la CNI et le permis de conduire avant de valider un compte. Seul le super-admin peut autoriser un livreur à prendre des courses. Sans validation, le livreur ne peut ni passer en ligne ni prendre une course.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {driversPoll.error && (
+                  <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm">
+                    Impossible de charger les livreurs : {driversPoll.error.message}
+                  </div>
+                )}
+                {driversPoll.loading && !driversPoll.hasLoaded ? (
+                  <p className="flex items-center gap-2 py-8 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" /> Chargement des livreurs…</p>
+                ) : (driversPoll.data ?? []).length === 0 ? (
+                  <p className="py-8 text-center text-sm text-muted-foreground">Aucun livreur inscrit pour l’instant.</p>
+                ) : (driversPoll.data ?? []).map((driver) => (
+                  <div key={driver.id} className="rounded-xl border p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="font-semibold">{driver.fullName}</p>
+                        <p className="text-xs text-muted-foreground">{driver.email ?? "—"} · {driver.phone ?? "Téléphone non renseigné"}</p>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          {driver.memberships.length > 0 ? driver.memberships.map((m) => `${m.restaurantName} (${m.role === "delivery" ? "livreur" : m.role})`).join(" · ") : "Aucun restaurant rattaché"}
+                          {" · "}{driver.deliveriesCount} livraison(s)
+                          {driver.city ? ` · ${driver.city}` : ""}
+                          {driver.vehicleType ? ` · ${driver.vehicleType}${driver.vehiclePlate ? ` ${driver.vehiclePlate}` : ""}` : ""}
+                        </p>
+                      </div>
+                      {driver.isApproved ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                          <CheckCircle2 className="size-3.5" /> Compte validé
+                        </span>
+                      ) : driver.documentsComplete ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2.5 py-1 text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                          <Clock3 className="size-3.5" /> En attente de validation
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2.5 py-1 text-[11px] font-bold text-red-700 dark:text-red-400">
+                          <CircleAlert className="size-3.5" /> Non autorisé
+                        </span>
+                      )}
+                    </div>
+
+                    {driver.isApproved && (
+                      <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">
+                        Validé{driver.approvedAt ? ` le ${formatDate(driver.approvedAt)}` : ""}{driver.approvedByName ? ` par ${driver.approvedByName}` : ""}.
+                      </p>
+                    )}
+                    {!driver.isApproved && !driver.documentsComplete && driver.missingDocuments.length > 0 && (
+                      <p className="mt-2 rounded-lg bg-red-500/5 px-3 py-2 text-xs text-red-700 dark:text-red-400">
+                        Documents manquants ou invalides : {driver.missingDocuments.join(" · ")}
+                      </p>
+                    )}
+                    {driver.approvalNote && (
+                      <p className="mt-2 text-xs text-muted-foreground">Note : {driver.approvalNote}</p>
+                    )}
+
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <div className="rounded-lg bg-muted/40 p-3">
+                        <p className="flex items-center gap-1.5 text-xs font-bold"><FileText className="size-3.5" /> CNI</p>
+                        <p className="mt-1 text-xs">Numéro : <strong>{driver.idNumber || "Non renseigné"}</strong></p>
+                        <p className="text-xs">Expiration : <strong>{driver.idExpiry ? formatDate(driver.idExpiry) : "Non renseignée"}</strong></p>
+                        {driver.cniPhoto ? (
+                          <a href={driver.cniPhoto} target="_blank" rel="noreferrer" className="mt-2 block w-fit">
+                            <img src={driver.cniPhoto} alt={`CNI de ${driver.fullName}`} className="h-28 w-44 rounded-md border object-cover" />
+                          </a>
+                        ) : (
+                          <p className="mt-2 text-xs text-muted-foreground">Photo manquante</p>
+                        )}
+                      </div>
+                      <div className="rounded-lg bg-muted/40 p-3">
+                        <p className="flex items-center gap-1.5 text-xs font-bold"><FileText className="size-3.5" /> Permis de conduire</p>
+                        <p className="mt-1 text-xs">Numéro : <strong>{driver.licenseNumber || "Non renseigné"}</strong></p>
+                        <p className="text-xs">Expiration : <strong>{driver.licenseExpiry ? formatDate(driver.licenseExpiry) : "Non renseignée"}</strong></p>
+                        {driver.licensePhoto ? (
+                          <a href={driver.licensePhoto} target="_blank" rel="noreferrer" className="mt-2 block w-fit">
+                            <img src={driver.licensePhoto} alt={`Permis de ${driver.fullName}`} className="h-28 w-44 rounded-md border object-cover" />
+                          </a>
+                        ) : (
+                          <p className="mt-2 text-xs text-muted-foreground">Photo manquante</p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap justify-end gap-2">
+                      {driver.isApproved ? (
+                        <Button size="sm" variant="outline" onClick={() => { setDriverDialog({ driver, approve: false }); setDriverNote(""); }}>
+                          <XCircle className="size-4" /> Retirer l’autorisation
+                        </Button>
+                      ) : (
+                        <Button size="sm" disabled={!driver.documentsComplete} onClick={() => { setDriverDialog({ driver, approve: true }); setDriverNote(""); }}>
+                          <CheckCircle2 className="size-4" /> Valider le compte
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          </TabsContent>
           <TabsContent value="support" className="space-y-4">
             <Card><CardHeader><CardTitle>Demandes de support</CardTitle><CardDescription>Tickets reçus des propriétaires. Les changements de statut sont journalisés dans l’audit administratif.</CardDescription></CardHeader><CardContent className="space-y-3">
               {(supportPoll.data ?? []).map((ticket) => <div key={ticket.id} className="rounded-lg border p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="font-semibold">{ticket.subject}</p><p className="text-sm text-muted-foreground">{ticket.owner_name} · {ticket.owner_email} · {formatDate(ticket.created_at)}</p></div><select className="h-9 rounded-md border bg-background px-2 text-sm" value={ticket.status} onChange={(event) => { void updateTicket({ticketId:ticket.id,status:event.target.value}).then(()=>{toast.success("Ticket mis à jour."); supportPoll.refresh(); auditPoll.refresh();}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Échec de mise à jour")); }}><option value="open">À traiter</option><option value="in_progress">En cours</option><option value="resolved">Résolu</option></select></div><p className="mt-3 whitespace-pre-wrap text-sm">{ticket.message}</p>{ticket.replies?.map((reply,index)=><div key={`${ticket.id}-${index}`} className="mt-3 rounded-md bg-muted p-3"><p className="text-xs font-medium">{reply.author_name} · {formatDate(reply.created_at)}</p><p className="mt-1 whitespace-pre-wrap text-sm">{reply.message}</p></div>)}<div className="mt-3 space-y-2"><Textarea value={supportReplies[ticket.id]??""} onChange={(event)=>setSupportReplies((current)=>({...current,[ticket.id]:event.target.value}))} maxLength={5000} placeholder="Répondre au client…"/><Button size="sm" disabled={!supportReplies[ticket.id]?.trim()} onClick={()=>void updateTicket({ticketId:ticket.id,status:ticket.status,reply:supportReplies[ticket.id]}).then(()=>{setSupportReplies((current)=>({...current,[ticket.id]:""}));toast.success("Réponse envoyée.");supportPoll.refresh();auditPoll.refresh();}).catch((error:unknown)=>toast.error(error instanceof Error?error.message:"Envoi impossible"))}>Envoyer la réponse</Button></div></div>)}
@@ -1823,6 +1987,52 @@ function SuperAdminDashboard({
         </Tabs>
         </div>
       </div>
+
+      <Dialog
+        open={Boolean(driverDialog)}
+        onOpenChange={(open) => {
+          if (!open) { setDriverDialog(null); setDriverNote(""); }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{driverDialog?.approve ? "Valider le compte livreur" : "Retirer l’autorisation"}</DialogTitle>
+            <DialogDescription>
+              {driverDialog?.driver.fullName} · {driverDialog?.driver.email ?? "—"}
+            </DialogDescription>
+          </DialogHeader>
+          {driverDialog?.approve ? (
+            <p className="text-xs text-muted-foreground">
+              Vérifie la CNI et le permis de conduire avant de valider. Le livreur pourra ensuite passer en ligne et prendre des courses.
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Le livreur sera immédiatement mis hors ligne et ne pourra plus prendre de courses tant qu’il n’est pas revalidé.
+            </p>
+          )}
+          <div className="space-y-1.5">
+            <Label htmlFor="driver-approval-note">Note (facultatif)</Label>
+            <Textarea
+              id="driver-approval-note"
+              value={driverNote}
+              onChange={(event) => setDriverNote(event.target.value)}
+              maxLength={500}
+              placeholder={driverDialog?.approve ? "Documents vérifiés…" : "Motif du retrait…"}
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={driverBusy} onClick={() => { setDriverDialog(null); setDriverNote(""); }}>Annuler</Button>
+            <Button
+              variant={driverDialog?.approve ? "default" : "destructive"}
+              disabled={driverBusy}
+              onClick={() => void submitDriverApproval()}
+            >
+              {driverBusy && <Loader2 className="mr-2 size-4 animate-spin" />}
+              {driverDialog?.approve ? "Valider le compte" : "Retirer l’autorisation"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={paymentOpen}

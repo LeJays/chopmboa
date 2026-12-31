@@ -379,6 +379,16 @@ function Auth({ redirectAfterAuth }: AuthProps = {}) {
               ))}
             </div>}
 
+            {/* Espace livreur */}
+            {(mode === "signup" || mode === "signin") && (
+              <div className="mb-5 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs dark:border-emerald-900 dark:bg-emerald-950/20">
+                <span className="text-muted-foreground">Tu livres avec ta moto ?</span>
+                <a href="/livreur/inscription" className="font-bold text-emerald-700 underline underline-offset-2 dark:text-emerald-400">
+                  Créer un compte livreur
+                </a>
+              </div>
+            )}
+
             {/* Session active */}
             {isAuthenticated && user && (
               <div className="mb-5 rounded-lg border border-border bg-muted/40 p-3">

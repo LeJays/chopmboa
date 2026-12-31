@@ -733,6 +733,235 @@ export function createApp(
     );
   }
 
+  /* ── Tarif de livraison par distance + paie livreur ── */
+  type DeliveryTariff = {
+    baseFeeFcfa: number;
+    baseKm: number;
+    perKmFcfa: number;
+    nightSurchargeFcfa: number;
+    roundStepFcfa: number;
+  };
+
+  /** Arrondit au multiple supérieur (jamais de virgule dans les montants FCFA). */
+  function roundUpToStep(amount: number, step: number): number {
+    const safeStep = Math.max(5, Math.round(step || 25));
+    if (amount <= 0) return 0;
+    return Math.ceil(amount / safeStep) * safeStep;
+  }
+
+  /** Frais de livraison : base jusqu'à baseKm, puis + perKm par km commencé, + majoration nuit. */
+  function computeDeliveryCharge(input: { tariff: DeliveryTariff; distanceKm: number | null; at?: Date }): {
+    feeBaseFcfa: number; surchargeFcfa: number; totalFcfa: number;
+  } {
+    const { tariff } = input;
+    const baseFee = Math.max(0, Math.round(tariff.baseFeeFcfa || 0));
+    if (baseFee <= 0) return { feeBaseFcfa: 0, surchargeFcfa: 0, totalFcfa: 0 };
+    const step = tariff.roundStepFcfa || 25;
+    const baseKm = tariff.baseKm > 0 ? tariff.baseKm : 2.5;
+    const perKm = Math.max(0, Math.round(tariff.perKmFcfa || 0));
+    const distance = input.distanceKm != null && Number.isFinite(input.distanceKm)
+      ? Math.max(0, input.distanceKm)
+      : 0;
+    const extraKm = distance > baseKm ? Math.ceil(Math.round((distance - baseKm) * 100) / 100) : 0;
+    const feeBaseFcfa = roundUpToStep(baseFee + extraKm * perKm, step);
+    // Heure locale du Cameroun (UTC+1 toute l'année).
+    const doualaHour = new Date((input.at ?? new Date()).getTime() + 60 * 60_000).getUTCHours();
+    const night = (tariff.nightSurchargeFcfa || 0) > 0 && (doualaHour >= 21 || doualaHour < 6)
+      ? roundUpToStep(tariff.nightSurchargeFcfa, 5)
+      : 0;
+    return { feeBaseFcfa, surchargeFcfa: night, totalFcfa: feeBaseFcfa + night };
+  }
+
+  function haversineKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const s = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 6371 * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+  }
+
+  /** Distance routière restaurant → adresse client. ORS si disponible, sinon Nominatim + OSRM publics. */
+  async function resolveDeliveryDistanceKm(
+    from: { lat: number; lng: number },
+    address: string,
+  ): Promise<number | null> {
+    let destination: { lat: number; lng: number } | null = await geocodeAddress(address);
+    if (!destination) {
+      try {
+        const res = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(address)}`,
+          { headers: { "User-Agent": "ChopMboa/1.0 (livraison)", "Accept-Language": "fr" }, signal: AbortSignal.timeout(8_000) },
+        );
+        if (res.ok) {
+          const list = await res.json() as { lat?: string; lon?: string }[];
+          if (list[0]?.lat && list[0]?.lon) destination = { lat: Number(list[0].lat), lng: Number(list[0].lon) };
+        }
+      } catch { /* géocodage public indisponible */ }
+    }
+    if (!destination) return null;
+    const route = await fetchRoute(from, destination);
+    if (route) return Math.round((route.distanceM / 1000) * 100) / 100;
+    try {
+      const res = await fetch(
+        `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${destination.lng},${destination.lat}?overview=false`,
+        { signal: AbortSignal.timeout(8_000) },
+      );
+      if (res.ok) {
+        const data = await res.json() as { routes?: { distance?: number }[] };
+        const meters = data.routes?.[0]?.distance;
+        if (meters != null) return Math.round((meters / 1000) * 100) / 100;
+      }
+    } catch { /* OSRM public indisponible */ }
+    // Dernier recours : distance à vol d'oiseau × 1,3 (estimation route).
+    return Math.round(haversineKm(from, destination) * 1.3 * 100) / 100;
+  }
+
+  const requireDeliverySupervisor = async (restaurantId: string, userId: string) => {
+    const rows = await sql<{ owner_id: string; role: string | null }[]>(
+      `SELECT r.owner_id, rs.role::text AS role FROM restaurants r
+       LEFT JOIN restaurant_staff rs ON rs.restaurant_id = r.id AND rs.user_id = $2::uuid AND rs.deleted_at IS NULL
+       WHERE r.id = $1::uuid AND r.deleted_at IS NULL AND r.is_active = true LIMIT 1`,
+      [restaurantId, userId],
+    );
+    return Boolean(rows[0] && (rows[0].owner_id === userId || rows[0].role === "manager"));
+  };
+
+  const requireDeliveryStaff = async (restaurantId: string, userId: string) => {
+    const rows = await sql<{ id: string }[]>(
+      `SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id = rs.restaurant_id
+       WHERE rs.restaurant_id = $1::uuid AND rs.user_id = $2::uuid AND rs.role = 'delivery'
+         AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active = true LIMIT 1`,
+      [restaurantId, userId],
+    );
+    return rows.length > 0;
+  };
+
+  /* ── Vérification des documents livreur (CNI + permis) ── */
+  type DriverDocumentFields = {
+    id_number: string | null; id_expiry: string | null; cni_photo: string | null;
+    license_number: string | null; license_expiry: string | null; license_photo: string | null;
+  };
+  const evaluateDriverDocuments = (profile: DriverDocumentFields | null): { documentsComplete: boolean; missingDocuments: string[] } => {
+    if (!profile) {
+      return {
+        documentsComplete: false,
+        missingDocuments: [
+          "Numéro de CNI", "Date d’expiration de la CNI", "Photo de la CNI",
+          "Numéro du permis de conduire", "Date d’expiration du permis", "Photo du permis de conduire",
+        ],
+      };
+    }
+    const missing: string[] = [];
+    const today = doualaDate();
+    if (!profile.id_number?.trim()) missing.push("Numéro de CNI");
+    if (!profile.id_expiry) missing.push("Date d’expiration de la CNI");
+    else if (profile.id_expiry < today) missing.push("CNI expirée");
+    if (!profile.cni_photo) missing.push("Photo de la CNI");
+    if (!profile.license_number?.trim()) missing.push("Numéro du permis de conduire");
+    if (!profile.license_expiry) missing.push("Date d’expiration du permis");
+    else if (profile.license_expiry < today) missing.push("Permis de conduire expiré");
+    if (!profile.license_photo) missing.push("Photo du permis de conduire");
+    return { documentsComplete: missing.length === 0, missingDocuments: missing };
+  };
+  const getDriverVerification = async (userId: string) => {
+    const rows = await sql<(DriverDocumentFields & { is_approved: boolean; approved_at: string | null; approval_note: string | null })[]>(
+      `SELECT id_number, id_expiry::text AS id_expiry, cni_photo, license_number, license_expiry::text AS license_expiry, license_photo,
+              COALESCE(is_approved, false) AS is_approved, approved_at, approval_note
+       FROM driver_profiles WHERE user_id = $1::uuid LIMIT 1`,
+      [userId],
+    );
+    const row = rows[0] ?? null;
+    const docs = evaluateDriverDocuments(row);
+    return {
+      exists: Boolean(row), ...docs,
+      isApproved: Boolean(row?.is_approved) && docs.documentsComplete,
+      approvedAt: row?.approved_at ?? null,
+      approvalNote: row?.approval_note ?? null,
+    };
+  };
+  /** Message qui bloque la mise en ligne / la prise de course, ou null si le livreur est autorisé. */
+  const driverAuthorizationError = (verification: { documentsComplete: boolean; missingDocuments: string[]; isApproved: boolean }) => {
+    if (!verification.documentsComplete) {
+      const missing = verification.missingDocuments;
+      return `Compte non autorisé : complète d’abord tes documents obligatoires dans ton profil (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? "…" : ""}).`;
+    }
+    if (!verification.isApproved) return "Ton compte livreur attend la validation du super-admin. Tu pourras passer en ligne après validation de ta CNI et de ton permis.";
+    return null;
+  };
+
+  /** Date du jour au Cameroun (UTC+1), au format AAAA-MM-JJ. */
+  function doualaDate(offsetDays = 0): string {
+    return new Date(Date.now() + 60 * 60_000 + offsetDays * 86_400_000).toISOString().slice(0, 10);
+  }
+
+  function parseFinanceRange(fromRaw?: string, toRaw?: string): { from: string; to: string } | { error: string } {
+    const isDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
+    const today = doualaDate();
+    const from = fromRaw && isDate(fromRaw) ? fromRaw : `${today.slice(0, 8)}01`;
+    const to = toRaw && isDate(toRaw) ? toRaw : today;
+    if (from > to) return { error: "La date de début doit précéder la date de fin." };
+    const span = (Date.parse(to) - Date.parse(from)) / 86_400_000;
+    if (span > 366) return { error: "Période trop longue (366 jours maximum)." };
+    return { from, to };
+  }
+
+  /** Totaux financiers d'un livreur sur une fenêtre de temps (session, journée, mois). */
+  async function computeDriverPeriodTotals(
+    restaurantId: string,
+    driverId: string,
+    fromIso: string,
+    toIso: string,
+  ) {
+    const agg = await sql<{
+      deliveries: number; fees: number | string; share: number | string; provision: number | string;
+      cash: number | string; distance_m: number | string; avg_minutes: number | string | null;
+    }[]>(
+      `SELECT COUNT(*)::int AS deliveries,
+              COALESCE(SUM(COALESCE(delivery_fee_fcfa,0)+COALESCE(delivery_surcharge_fcfa,0)),0)::bigint AS fees,
+              COALESCE(SUM(COALESCE(driver_earning_fcfa,0)),0)::bigint AS share,
+              COALESCE(SUM(COALESCE(driver_provision_fcfa,0)),0)::bigint AS provision,
+              COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total_fcfa ELSE 0 END),0)::bigint AS cash,
+              COALESCE(SUM(COALESCE(route_distance_m,0)),0)::bigint AS distance_m,
+              AVG(EXTRACT(EPOCH FROM (COALESCE(delivered_at, updated_at) - COALESCE(dispatched_at, pickup_started_at, created_at))) / 60.0) AS avg_minutes
+       FROM orders
+       WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status = 'delivered'
+         AND delivery_driver_id = $2::uuid
+         AND COALESCE(delivered_at, updated_at) >= $3::timestamptz
+         AND COALESCE(delivered_at, updated_at) <= $4::timestamptz`,
+      [restaurantId, driverId, fromIso, toIso],
+    );
+    const row = agg[0];
+    const failedRows = await sql<{ n: number }[]>(
+      `SELECT COUNT(*)::int AS n FROM orders
+       WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status = 'cancelled'
+         AND delivery_driver_id = $2::uuid AND updated_at >= $3::timestamptz AND updated_at <= $4::timestamptz`,
+      [restaurantId, driverId, fromIso, toIso],
+    ).catch(() => [{ n: 0 }]);
+    const expenseRows = await sql<{ total: number | string }[]>(
+      `SELECT COALESCE(SUM(amount_fcfa),0)::bigint AS total FROM driver_expenses
+       WHERE restaurant_id = $1::uuid AND user_id = $2::uuid AND created_at >= $3::timestamptz AND created_at <= $4::timestamptz`,
+      [restaurantId, driverId, fromIso, toIso],
+    ).catch(() => [{ total: 0 }]);
+    const feesFcfa = Number(row?.fees ?? 0);
+    const shareFcfa = Number(row?.share ?? 0);
+    const provisionFcfa = Number(row?.provision ?? 0);
+    const expensesFcfa = Number(expenseRows[0]?.total ?? 0);
+    const avg = row?.avg_minutes == null ? null : Math.max(0, Math.round(Number(row.avg_minutes)));
+    return {
+      deliveries: Number(row?.deliveries ?? 0),
+      failed: Number(failedRows[0]?.n ?? 0),
+      feesFcfa,
+      shareFcfa,
+      provisionFcfa,
+      restaurantShareFcfa: feesFcfa - shareFcfa,
+      expensesFcfa,
+      netFcfa: shareFcfa - expensesFcfa,
+      cashCollectedFcfa: Number(row?.cash ?? 0),
+      distanceKm: Math.round((Number(row?.distance_m ?? 0) / 1000) * 10) / 10,
+      averageMinutes: avg,
+    };
+  }
+
   /* ====================================================================
      Schema migration (appelée une fois au démarrage en mode Node.js)
      En mode CF Workers, chaque requête est stateless — pas de migration.
@@ -1087,6 +1316,88 @@ export function createApp(
       await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_proof_photo TEXT`);
       await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_proof_at TIMESTAMPTZ`);
     } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("delivery extras migration:", err); }
+    // Livraisons : tarif par distance, paie du livreur, dépenses, sessions, profil livreur.
+    try {
+      await sql(`ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_base_km NUMERIC(4,1) NOT NULL DEFAULT 2.5`);
+      await sql(`ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_per_km_fcfa INTEGER NOT NULL DEFAULT 150`);
+      await sql(`ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_night_surcharge_fcfa INTEGER NOT NULL DEFAULT 0`);
+      await sql(`ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_round_step_fcfa INTEGER NOT NULL DEFAULT 25`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(6,2)`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee_fcfa INTEGER NOT NULL DEFAULT 0`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_surcharge_fcfa INTEGER NOT NULL DEFAULT 0`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_earning_fcfa INTEGER`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_pay_percent INTEGER`);
+      await sql(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_provision_fcfa INTEGER`);
+      await sql(`CREATE TABLE IF NOT EXISTS driver_profiles (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        city TEXT NOT NULL DEFAULT '',
+        districts TEXT,
+        vehicle_type TEXT NOT NULL DEFAULT 'moto',
+        vehicle_model TEXT,
+        vehicle_plate TEXT,
+        id_number TEXT,
+        license_expiry DATE,
+        insurance_expiry DATE,
+        technical_control_expiry DATE,
+        vignette_expiry DATE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS id_expiry DATE`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS license_number TEXT`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS cni_photo TEXT`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS license_photo TEXT`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS is_approved BOOLEAN NOT NULL DEFAULT FALSE`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS approved_by UUID REFERENCES users(id) ON DELETE SET NULL`);
+      await sql(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS approval_note TEXT`);
+      await sql(`CREATE TABLE IF NOT EXISTS driver_pay_settings (
+        restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        pay_percent INTEGER CHECK (pay_percent IS NULL OR (pay_percent >= 0 AND pay_percent <= 100)),
+        provision_per_course_fcfa INTEGER NOT NULL DEFAULT 50,
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (restaurant_id, user_id)
+      )`);
+      await sql(`CREATE TABLE IF NOT EXISTS driver_expenses (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        category TEXT NOT NULL CHECK (category IN ('fuel','food','maintenance','other')),
+        amount_fcfa INTEGER NOT NULL CHECK (amount_fcfa > 0),
+        note TEXT,
+        receipt_photo TEXT,
+        spent_at DATE NOT NULL DEFAULT (NOW() AT TIME ZONE 'Africa/Douala')::date,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await sql(`CREATE INDEX IF NOT EXISTS driver_expenses_restaurant_user_date_idx ON driver_expenses (restaurant_id, user_id, spent_at DESC)`);
+      await sql(`CREATE TABLE IF NOT EXISTS driver_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+        driver_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        ended_at TIMESTAMPTZ,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
+        closing_note TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await sql(`CREATE UNIQUE INDEX IF NOT EXISTS driver_sessions_one_open_idx ON driver_sessions (restaurant_id, driver_id) WHERE status = 'open'`);
+      await sql(`CREATE INDEX IF NOT EXISTS driver_sessions_driver_started_idx ON driver_sessions (driver_id, started_at DESC)`);
+      await sql(`CREATE TABLE IF NOT EXISTS driver_cash_handovers (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+        driver_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        session_id UUID REFERENCES driver_sessions(id) ON DELETE SET NULL,
+        amount_fcfa INTEGER NOT NULL CHECK (amount_fcfa > 0),
+        note TEXT,
+        created_by UUID NOT NULL REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        confirmed_at TIMESTAMPTZ,
+        confirmed_by UUID REFERENCES users(id) ON DELETE SET NULL
+      )`);
+      await sql(`CREATE INDEX IF NOT EXISTS driver_cash_handovers_restaurant_created_idx ON driver_cash_handovers (restaurant_id, created_at DESC)`);
+    } catch (err) { if (isTransientDatabaseError(err)) throw err; console.warn("delivery finance migration:", err); }
     console.log("Database schema migration complete.");
   }
 
@@ -1238,6 +1549,7 @@ export function createApp(
                 r.cash_active, r.payment_instructions,
                 r.accepting_orders, r.delivery_enabled, r.pickup_enabled,
                 r.delivery_fee_fcfa, r.delivery_eta_min,
+                r.delivery_base_km, r.delivery_per_km_fcfa, r.delivery_night_surcharge_fcfa, r.delivery_round_step_fcfa,
                 (r.owner_id = $1::uuid) as is_owner
          FROM restaurants r
          WHERE (r.owner_id = $1::uuid OR r.id IN (
@@ -1493,6 +1805,10 @@ export function createApp(
       deliveryEnabled: boolean;
       pickupEnabled: boolean;
       deliveryFeeFcfa: number | string;
+      deliveryBaseKm?: number | string | null;
+      deliveryPerKmFcfa?: number | string | null;
+      deliveryNightSurchargeFcfa?: number | string | null;
+      deliveryRoundStepFcfa?: number | string | null;
       deliveryEtaMin: number | string;
       cashActive: boolean;
       momoActive: boolean;
@@ -1520,6 +1836,8 @@ export function createApp(
               r.phone AS "restaurantPhone", r.landmark AS "restaurantLandmark",
               r.accepting_orders AS "acceptingOrders", r.delivery_enabled AS "deliveryEnabled",
               r.pickup_enabled AS "pickupEnabled", r.delivery_fee_fcfa AS "deliveryFeeFcfa",
+              r.delivery_base_km AS "deliveryBaseKm", r.delivery_per_km_fcfa AS "deliveryPerKmFcfa",
+              r.delivery_night_surcharge_fcfa AS "deliveryNightSurchargeFcfa", r.delivery_round_step_fcfa AS "deliveryRoundStepFcfa",
               r.delivery_eta_min AS "deliveryEtaMin", r.cash_active AS "cashActive",
               r.momo_active AS "momoActive", r.om_active AS "omActive",
               r.payment_instructions AS "paymentInstructions", r.momo_number AS "momoNumber",
@@ -1554,6 +1872,10 @@ export function createApp(
         deliveryEnabled: boolean;
         pickupEnabled: boolean;
         deliveryFeeFcfa: number;
+        deliveryBaseKm: number;
+        deliveryPerKmFcfa: number;
+        deliveryNightSurchargeFcfa: number;
+        deliveryRoundStepFcfa: number;
         deliveryEtaMin: number;
         cashActive: boolean;
         momoActive: boolean;
@@ -1595,6 +1917,10 @@ export function createApp(
           deliveryEnabled: row.deliveryEnabled ?? true,
           pickupEnabled: row.pickupEnabled ?? true,
           deliveryFeeFcfa: Number(row.deliveryFeeFcfa ?? 0),
+          deliveryBaseKm: Number(row.deliveryBaseKm ?? 2.5),
+          deliveryPerKmFcfa: Number(row.deliveryPerKmFcfa ?? 150),
+          deliveryNightSurchargeFcfa: Number(row.deliveryNightSurchargeFcfa ?? 0),
+          deliveryRoundStepFcfa: Number(row.deliveryRoundStepFcfa ?? 25),
           deliveryEtaMin: Number(row.deliveryEtaMin ?? 45),
           cashActive: row.cashActive ?? true,
           momoActive: row.momoActive ?? false,
@@ -2099,6 +2425,65 @@ export function createApp(
       }
       console.error("Super-admin bootstrap failed", error);
       return c.json({ error: "Initialisation du compte super-admin impossible." }, 500);
+    }
+  });
+
+  // Inscription publique d'un livreur : crée le compte + son profil livreur.
+  // Il doit ensuite être ajouté comme livreur par un restaurant (avec cet email).
+  app.post("/api/driver/signup", async (c) => {
+    const body = await c.req.json<{
+      fullName?: string; email?: string; phone?: string; password?: string; city?: string; districts?: string;
+      vehicleType?: string; vehicleModel?: string; vehiclePlate?: string;
+    }>();
+    const fullName = body.fullName?.trim();
+    const email = body.email?.trim().toLowerCase();
+    const phone = body.phone?.trim() ?? "";
+    const password = body.password ?? "";
+    const city = body.city?.trim() ?? "";
+    if (!fullName || fullName.length < 2 || fullName.length > 120) return c.json({ error: "Indique ton nom complet." }, 400);
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "Entrez une adresse email valide." }, 400);
+    if (phone.replace(/\D/g, "").length < 9) return c.json({ error: "Entrez un numéro de téléphone valide (9 chiffres minimum)." }, 400);
+    if (password.length < 8) return c.json({ error: "Le mot de passe doit contenir au moins 8 caractères." }, 400);
+    if (!city) return c.json({ error: "Indique ta ville." }, 400);
+    if (superAdminEmails.has(email)) return c.json({ error: "Cette adresse est réservée à l’administration." }, 403);
+    const vehicleType = ["moto", "voiture", "velo", "tricycle"].includes(body.vehicleType ?? "") ? body.vehicleType! : "moto";
+    try {
+      const existing = await sql<{ id: string }[]>(`SELECT id FROM users WHERE email = $1 LIMIT 1`, [email]);
+      if (existing[0]) {
+        const profile = await sql<{ user_id: string }[]>(
+          `SELECT user_id FROM driver_profiles WHERE user_id = $1::uuid LIMIT 1`, [existing[0].id],
+        );
+        return c.json({
+          error: profile[0]
+            ? "Un compte livreur existe déjà avec cet email. Connectez-vous."
+            : "Un compte ChopMboa existe déjà avec cet email. Connectez-vous, puis demandez à un restaurant de t’ajouter comme livreur.",
+        }, 409);
+      }
+      const phoneOwner = await sql<{ id: string }[]>(`SELECT id FROM users WHERE phone = $1 LIMIT 1`, [phone]);
+      if (phoneOwner[0]) return c.json({ error: "Ce numéro de téléphone est déjà utilisé." }, 409);
+      const passwordHash = await hashPassword(password);
+      const created = await sql<{ id: string }[]>(
+        `INSERT INTO users (full_name, email, phone, password_hash, global_role, is_active, email_verified)
+         VALUES ($1, $2, $3, $4, 'customer'::global_role, true, true) RETURNING id`,
+        [fullName, email, phone, passwordHash],
+      );
+      await sql(
+        `INSERT INTO driver_profiles (user_id, city, districts, vehicle_type, vehicle_model, vehicle_plate)
+         VALUES ($1::uuid, $2, $3, $4, $5, $6)
+         ON CONFLICT (user_id) DO UPDATE SET city = EXCLUDED.city, districts = EXCLUDED.districts,
+           vehicle_type = EXCLUDED.vehicle_type, vehicle_model = EXCLUDED.vehicle_model, vehicle_plate = EXCLUDED.vehicle_plate, updated_at = NOW()`,
+        [created[0].id, city.slice(0, 120), body.districts?.trim().slice(0, 400) || null, vehicleType,
+         body.vehicleModel?.trim().slice(0, 120) || null, body.vehiclePlate?.trim().slice(0, 40) || null],
+      );
+      return c.json({ ok: true });
+    } catch (error: unknown) {
+      if ((error as { code?: string })?.code === "23505") return c.json({ error: "Un compte existe déjà avec cet email ou ce téléphone." }, 409);
+      if (isTransientDatabaseError(error)) {
+        console.error("Driver signup temporarily unavailable:", error);
+        return c.json({ error: "La base de données est temporairement indisponible. Réessayez dans quelques instants." }, 503);
+      }
+      console.error("Driver signup failed", error);
+      return c.json({ error: "Création du compte impossible." }, 500);
     }
   });
 
@@ -2887,6 +3272,102 @@ export function createApp(
            WHERE r.deleted_at IS NULL
            ORDER BY r.created_at DESC`,
         ));
+      }
+
+      if (actionRef === "superAdmin.listDrivers") {
+        const rows = await sql<{
+          id: string; full_name: string; email: string | null; phone: string | null; is_active: boolean; created_at: string;
+          city: string | null; districts: string | null; vehicle_type: string | null; vehicle_model: string | null; vehicle_plate: string | null;
+          id_number: string | null; id_expiry: string | null; cni_photo: string | null;
+          license_number: string | null; license_expiry: string | null; license_photo: string | null;
+          insurance_expiry: string | null; technical_control_expiry: string | null; vignette_expiry: string | null;
+          is_approved: boolean; approved_at: string | null; approval_note: string | null; approved_by_name: string | null;
+          memberships: { restaurantId: string; restaurantName: string; role: string }[] | string;
+          deliveries_count: number; has_profile: boolean;
+        }[]>(
+          `SELECT u.id, u.full_name, u.email, u.phone, u.is_active, u.created_at,
+                  dp.city, dp.districts, dp.vehicle_type, dp.vehicle_model, dp.vehicle_plate,
+                  dp.id_number, dp.id_expiry::text AS id_expiry, dp.cni_photo,
+                  dp.license_number, dp.license_expiry::text AS license_expiry, dp.license_photo,
+                  dp.insurance_expiry::text AS insurance_expiry, dp.technical_control_expiry::text AS technical_control_expiry, dp.vignette_expiry::text AS vignette_expiry,
+                  COALESCE(dp.is_approved, false) AS is_approved, dp.approved_at, dp.approval_note,
+                  (dp.user_id IS NOT NULL) AS has_profile,
+                  au.full_name AS approved_by_name,
+                  COALESCE((SELECT json_agg(json_build_object('restaurantId', r.id, 'restaurantName', r.name, 'role', rs.role::text) ORDER BY r.name)
+                            FROM restaurant_staff rs JOIN restaurants r ON r.id = rs.restaurant_id
+                            WHERE rs.user_id = u.id AND rs.deleted_at IS NULL AND r.deleted_at IS NULL), '[]'::json) AS memberships,
+                  COALESCE((SELECT COUNT(*)::int FROM orders o WHERE o.delivery_driver_id = u.id AND o.status = 'delivered'), 0) AS deliveries_count
+           FROM users u
+           LEFT JOIN driver_profiles dp ON dp.user_id = u.id
+           LEFT JOIN users au ON au.id = dp.approved_by
+           WHERE dp.user_id IS NOT NULL
+              OR EXISTS (SELECT 1 FROM restaurant_staff rs WHERE rs.user_id = u.id AND rs.role = 'delivery' AND rs.deleted_at IS NULL)
+           ORDER BY COALESCE(dp.is_approved, false) ASC, u.created_at DESC`,
+        );
+        return c.json(rows.map((row) => {
+          const docs = evaluateDriverDocuments(row.has_profile ? row : null);
+          const memberships = typeof row.memberships === "string" ? JSON.parse(row.memberships) : (row.memberships ?? []);
+          return {
+            id: row.id, fullName: row.full_name, email: row.email, phone: row.phone, isActive: row.is_active, createdAt: row.created_at,
+            city: row.city, districts: row.districts, vehicleType: row.vehicle_type, vehicleModel: row.vehicle_model, vehiclePlate: row.vehicle_plate,
+            idNumber: row.id_number, idExpiry: row.id_expiry, cniPhoto: row.cni_photo,
+            licenseNumber: row.license_number, licenseExpiry: row.license_expiry, licensePhoto: row.license_photo,
+            insuranceExpiry: row.insurance_expiry, technicalControlExpiry: row.technical_control_expiry, vignetteExpiry: row.vignette_expiry,
+            isApproved: Boolean(row.is_approved) && docs.documentsComplete,
+            documentsComplete: docs.documentsComplete, missingDocuments: docs.missingDocuments,
+            approvedAt: row.approved_at, approvedByName: row.approved_by_name, approvalNote: row.approval_note,
+            hasProfile: row.has_profile, memberships, deliveriesCount: Number(row.deliveries_count ?? 0),
+          };
+        }));
+      }
+      if (actionRef === "superAdmin.setDriverApproval") {
+        const body = await c.req.json<{ driverUserId?: string; approved?: boolean; reason?: string }>();
+        if (!body.driverUserId || typeof body.approved !== "boolean") return c.json({ error: "Livreur et décision requis." }, 400);
+        const driverRows = await sql<{
+          id: string; full_name: string; email: string | null; has_profile: boolean;
+          id_number: string | null; id_expiry: string | null; cni_photo: string | null;
+          license_number: string | null; license_expiry: string | null; license_photo: string | null;
+        }[]>(
+          `SELECT u.id, u.full_name, u.email, (dp.user_id IS NOT NULL) AS has_profile,
+                  dp.id_number, dp.id_expiry::text AS id_expiry, dp.cni_photo,
+                  dp.license_number, dp.license_expiry::text AS license_expiry, dp.license_photo
+           FROM users u LEFT JOIN driver_profiles dp ON dp.user_id = u.id
+           WHERE u.id = $1::uuid AND (
+             dp.user_id IS NOT NULL OR EXISTS (SELECT 1 FROM restaurant_staff rs WHERE rs.user_id = u.id AND rs.role = 'delivery' AND rs.deleted_at IS NULL)
+           ) LIMIT 1`,
+          [body.driverUserId],
+        );
+        const driver = driverRows[0];
+        if (!driver) return c.json({ error: "Livreur introuvable." }, 404);
+        if (body.approved) {
+          if (!driver.has_profile) return c.json({ error: "Ce livreur n’a pas encore rempli son profil (CNI et permis de conduire)." }, 400);
+          const docs = evaluateDriverDocuments(driver);
+          if (!docs.documentsComplete) return c.json({ error: `Validation impossible : documents manquants ou invalides (${docs.missingDocuments.join(", ")}).` }, 400);
+          await sql(
+            `UPDATE driver_profiles SET is_approved = true, approved_at = NOW(), approved_by = $2::uuid, approval_note = $3, updated_at = NOW()
+             WHERE user_id = $1::uuid`,
+            [driver.id, payload.sub, body.reason?.trim().slice(0, 500) || null],
+          );
+        } else {
+          await sql(
+            `UPDATE driver_profiles SET is_approved = false, approved_at = NULL, approved_by = NULL, approval_note = $2, updated_at = NOW()
+             WHERE user_id = $1::uuid`,
+            [driver.id, body.reason?.trim().slice(0, 500) || null],
+          );
+          await sql(`UPDATE driver_availability SET is_online = false, updated_at = NOW() WHERE user_id = $1::uuid`, [driver.id]).catch(() => undefined);
+          await sql(
+            `UPDATE driver_sessions SET status = 'closed', ended_at = COALESCE(ended_at, NOW()), closing_note = 'Autorisation retirée par l’administration'
+             WHERE driver_id = $1::uuid AND status = 'open'`,
+            [driver.id],
+          ).catch(() => undefined);
+        }
+        await audit(
+          body.approved ? "DRIVER_APPROVED" : "DRIVER_APPROVAL_REVOKED",
+          "driver",
+          driver.id,
+          { driverName: driver.full_name, driverEmail: driver.email, reason: body.reason?.trim() || null },
+        );
+        return c.json({ ok: true, isApproved: body.approved });
       }
 
       if (actionRef === "superAdmin.listAudit") {
@@ -3710,7 +4191,15 @@ export function createApp(
           const myRestaurants = restRows.map(r => ({ id: r.id, name: r.name, isOwner: Boolean(r.is_owner) }));
           const isOwner = user.global_role === "owner" || myRestaurants.some(r => r.isOwner);
           const staffRole = restRows.find(r => r.staff_role)?.staff_role || null;
-          const effectiveRole = isOwner ? "owner" : (staffRole || "customer");
+          let effectiveRole = isOwner ? "owner" : (staffRole || "customer");
+          // Un livreur inscrit mais encore sans restaurant garde son espace livreur.
+          if (effectiveRole === "customer") {
+            const driverProfile = await sql<{ user_id: string }[]>(
+              `SELECT user_id FROM driver_profiles WHERE user_id = $1::uuid LIMIT 1`,
+              [payload.sub],
+            );
+            if (driverProfile.length) effectiveRole = "delivery";
+          }
           return c.json({
             userId: user.id, fullName: user.full_name, email: user.email, role: effectiveRole,
             restaurants: myRestaurants,
@@ -3784,6 +4273,7 @@ export function createApp(
                 r.cash_active, r.payment_instructions,
                 r.accepting_orders, r.delivery_enabled, r.pickup_enabled,
                 r.delivery_fee_fcfa, r.delivery_eta_min,
+                r.delivery_base_km, r.delivery_per_km_fcfa, r.delivery_night_surcharge_fcfa, r.delivery_round_step_fcfa,
                 (r.owner_id = $1::uuid) as is_owner
          FROM restaurants r WHERE r.id = $2::uuid AND r.deleted_at IS NULL`,
         [payload.sub, restaurantId]
@@ -3804,6 +4294,7 @@ export function createApp(
         cashActive?: boolean; paymentInstructions?: string | null;
         acceptingOrders?: boolean; deliveryEnabled?: boolean; pickupEnabled?: boolean;
         deliveryFeeFcfa?: number; deliveryEtaMin?: number;
+        deliveryBaseKm?: number; deliveryPerKmFcfa?: number; deliveryNightSurchargeFcfa?: number; deliveryRoundStepFcfa?: number;
       }>();
       const restaurantId = body.restaurantId || body.id;
       if (!restaurantId) return c.json({ error: "ID restaurant requis" }, 400);
@@ -3840,11 +4331,16 @@ export function createApp(
              pickup_enabled = CASE WHEN $36::boolean THEN $37::boolean ELSE pickup_enabled END,
              delivery_fee_fcfa = CASE WHEN $38::boolean THEN GREATEST(0, LEAST(100000, $39::integer)) ELSE delivery_fee_fcfa END,
              delivery_eta_min = CASE WHEN $40::boolean THEN GREATEST(5, LEAST(240, $41::integer)) ELSE delivery_eta_min END,
+             delivery_base_km = CASE WHEN $43::boolean THEN GREATEST(0.5, LEAST(50, $44::numeric)) ELSE delivery_base_km END,
+             delivery_per_km_fcfa = CASE WHEN $45::boolean THEN GREATEST(0, LEAST(100000, $46::integer)) ELSE delivery_per_km_fcfa END,
+             delivery_night_surcharge_fcfa = CASE WHEN $47::boolean THEN GREATEST(0, LEAST(100000, $48::integer)) ELSE delivery_night_surcharge_fcfa END,
+             delivery_round_step_fcfa = CASE WHEN $49::boolean THEN GREATEST(5, LEAST(500, $50::integer)) ELSE delivery_round_step_fcfa END,
              updated_at = NOW()
          WHERE id = $42::uuid
          RETURNING id, name, description, address, phone, is_active, created_at, logo_url, latitude, longitude, landmark,
                    momo_active, momo_number, momo_name, om_active, om_number, om_name, cash_active, payment_instructions,
-                   accepting_orders, delivery_enabled, pickup_enabled, delivery_fee_fcfa, delivery_eta_min`,
+                   accepting_orders, delivery_enabled, pickup_enabled, delivery_fee_fcfa, delivery_eta_min,
+                   delivery_base_km, delivery_per_km_fcfa, delivery_night_surcharge_fcfa, delivery_round_step_fcfa`,
         [
           body.name?.trim() || null,
           body.description !== undefined, body.description?.trim() || null,
@@ -3868,6 +4364,10 @@ export function createApp(
           body.deliveryFeeFcfa !== undefined, Number.isFinite(Number(body.deliveryFeeFcfa)) ? Number(body.deliveryFeeFcfa) : 0,
           body.deliveryEtaMin !== undefined, Number.isFinite(Number(body.deliveryEtaMin)) ? Number(body.deliveryEtaMin) : 45,
           restaurantId,
+          body.deliveryBaseKm !== undefined, Number.isFinite(Number(body.deliveryBaseKm)) ? Number(body.deliveryBaseKm) : 2.5,
+          body.deliveryPerKmFcfa !== undefined, Number.isFinite(Number(body.deliveryPerKmFcfa)) ? Number(body.deliveryPerKmFcfa) : 150,
+          body.deliveryNightSurchargeFcfa !== undefined, Number.isFinite(Number(body.deliveryNightSurchargeFcfa)) ? Number(body.deliveryNightSurchargeFcfa) : 0,
+          body.deliveryRoundStepFcfa !== undefined, Number.isFinite(Number(body.deliveryRoundStepFcfa)) ? Number(body.deliveryRoundStepFcfa) : 25,
         ]
       );
       await sql(`INSERT INTO audit_logs (restaurant_id, user_id, action, target_entity, metadata) VALUES ($1::uuid, $2::uuid, 'UPDATE_RESTAURANT_SETTINGS', 'restaurant', $3)`, [restaurantId, payload.sub, JSON.stringify({ name: body.name, landmark: body.landmark, hasLogo: !!body.logoUrl })]);
@@ -4548,14 +5048,14 @@ export function createApp(
       const body = await c.req.json<{ restaurantId?: string; limit?: number }>();
       if (!body.restaurantId) return c.json([]);
       return c.json(await sql(
-                 `SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text, 1, 4)) AS order_number, o.order_type, o.status, o.subtotal_fcfa, o.total_fcfa, o.payment_method, o.payment_status, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.dispatched_at, o.pickup_started_at, o.delivery_driver_id, o.delivery_driver_name, o.route_distance_m, o.route_duration_s, o.created_at, o.table_id, o.waiter_id, o.waiter_name, o.waiter_avatar, rt.table_number,
+                 `SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text, 1, 4)) AS order_number, o.order_type, o.status, o.subtotal_fcfa, o.total_fcfa, o.delivery_fee_fcfa, o.delivery_surcharge_fcfa, o.delivery_distance_km, o.payment_method, o.payment_status, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.dispatched_at, o.pickup_started_at, o.delivery_driver_id, o.delivery_driver_name, o.route_distance_m, o.route_duration_s, o.created_at, o.table_id, o.waiter_id, o.waiter_name, o.waiter_avatar, rt.table_number,
          COALESCE(json_agg(json_build_object('id', oi.id, 'quantity', oi.quantity, 'item_name', mi.name, 'menu_item_id', oi.menu_item_id, 'price_fcfa', mi.price_fcfa, 'notes', NULL, 'kitchen_status', COALESCE(ks.status,'pending'), 'station_id', COALESCE(ks.station_id,ms.station_id), 'station_name', st.name)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items
          FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id
          LEFT JOIN order_item_kitchen_status ks ON ks.order_item_id=oi.id LEFT JOIN menu_item_kitchen_stations ms ON ms.menu_item_id=oi.menu_item_id
          LEFT JOIN kitchen_stations st ON st.id=COALESCE(ks.station_id,ms.station_id)
          LEFT JOIN restaurant_tables rt ON o.table_id = rt.id
          WHERE o.restaurant_id = $1::uuid AND o.status IN ('pending','confirmed','in_kitchen','ready','out_for_delivery')
-         GROUP BY o.id, o.order_type, o.status, o.subtotal_fcfa, o.total_fcfa, o.payment_method, o.payment_status, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.dispatched_at, o.pickup_started_at, o.delivery_driver_id, o.delivery_driver_name, o.route_distance_m, o.route_duration_s, o.created_at, o.table_id, o.waiter_id, o.waiter_name, o.waiter_avatar, rt.table_number
+         GROUP BY o.id, o.order_type, o.status, o.subtotal_fcfa, o.total_fcfa, o.delivery_fee_fcfa, o.delivery_surcharge_fcfa, o.delivery_distance_km, o.payment_method, o.payment_status, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.dispatched_at, o.pickup_started_at, o.delivery_driver_id, o.delivery_driver_name, o.route_distance_m, o.route_duration_s, o.created_at, o.table_id, o.waiter_id, o.waiter_name, o.waiter_avatar, rt.table_number
          ORDER BY o.created_at DESC LIMIT $2`,
         [body.restaurantId, body.limit || 50]
       ));
@@ -4669,6 +5169,41 @@ export function createApp(
       const deliveryCode = requestedOrderType === "delivery"
         ? String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, "0")
         : null;
+      // Tarif de livraison selon la distance routière restaurant → client.
+      let deliveryDistanceKm: number | null = null;
+      let deliveryFeeBaseFcfa = 0;
+      let deliverySurchargeFcfa = 0;
+      if (requestedOrderType === "delivery") {
+        const tariffRows = await sql<{
+          delivery_fee_fcfa: number; delivery_base_km: string | number; delivery_per_km_fcfa: number;
+          delivery_night_surcharge_fcfa: number; delivery_round_step_fcfa: number;
+          latitude: number | null; longitude: number | null;
+        }[]>(
+          `SELECT delivery_fee_fcfa, delivery_base_km, delivery_per_km_fcfa, delivery_night_surcharge_fcfa,
+                  delivery_round_step_fcfa, latitude, longitude
+           FROM restaurants WHERE id = $1::uuid LIMIT 1`,
+          [restaurantId],
+        );
+        const tariffRow = tariffRows[0];
+        if (tariffRow) {
+          const tariff: DeliveryTariff = {
+            baseFeeFcfa: Number(tariffRow.delivery_fee_fcfa ?? 0),
+            baseKm: Number(tariffRow.delivery_base_km ?? 2.5),
+            perKmFcfa: Number(tariffRow.delivery_per_km_fcfa ?? 150),
+            nightSurchargeFcfa: Number(tariffRow.delivery_night_surcharge_fcfa ?? 0),
+            roundStepFcfa: Number(tariffRow.delivery_round_step_fcfa ?? 25),
+          };
+          if (tariffRow.latitude != null && tariffRow.longitude != null && body.deliveryAddress?.trim()) {
+            deliveryDistanceKm = await resolveDeliveryDistanceKm(
+              { lat: Number(tariffRow.latitude), lng: Number(tariffRow.longitude) },
+              body.deliveryAddress.trim(),
+            ).catch(() => null);
+          }
+          const charge = computeDeliveryCharge({ tariff, distanceKm: deliveryDistanceKm });
+          deliveryFeeBaseFcfa = charge.feeBaseFcfa;
+          deliverySurchargeFcfa = charge.surchargeFcfa;
+        }
+      }
       const orderRes = await sql(`WITH requested_items AS MATERIALIZED (
           SELECT x.menu_item_id,x.quantity FROM jsonb_to_recordset($7::jsonb) AS x(menu_item_id uuid,quantity integer)
         ), valid_items AS MATERIALIZED (
@@ -4677,18 +5212,19 @@ export function createApp(
           WHERE r.quantity>0 AND m.is_available=true
         ), total AS (
           SELECT COALESCE(SUM(v.price_fcfa*v.quantity),0)::bigint AS subtotal,
-                 CASE WHEN $2='delivery' THEN r.delivery_fee_fcfa ELSE 0 END::bigint AS delivery_fee,
-                 (COALESCE(SUM(v.price_fcfa*v.quantity),0)+CASE WHEN $2='delivery' THEN r.delivery_fee_fcfa ELSE 0 END)::bigint AS amount
-          FROM valid_items v CROSS JOIN restaurants r WHERE r.id=$1::uuid GROUP BY r.delivery_fee_fcfa
+                 CASE WHEN $2='delivery' THEN $14::bigint ELSE 0 END::bigint AS delivery_fee,
+                 CASE WHEN $2='delivery' THEN $15::bigint ELSE 0 END::bigint AS surcharge,
+                 (COALESCE(SUM(v.price_fcfa*v.quantity),0)+CASE WHEN $2='delivery' THEN $14::bigint + $15::bigint ELSE 0 END)::bigint AS amount
+          FROM valid_items v CROSS JOIN restaurants r WHERE r.id=$1::uuid GROUP BY r.id
         ), written AS (
-          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id,customer_id,delivery_code)
-          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid,$12::uuid,$13
+          INSERT INTO orders (restaurant_id,order_type,table_id,customer_name,customer_phone,delivery_note,delivery_address,subtotal_fcfa,total_fcfa,payment_method,status,client_request_id,customer_id,delivery_code,delivery_fee_fcfa,delivery_surcharge_fcfa,delivery_distance_km)
+          SELECT $1::uuid,$2::order_type,$3::uuid,$4,$9,$10,$11,t.subtotal,t.amount,$5::payment_method,'pending',$6::uuid,$12::uuid,$13,t.delivery_fee,t.surcharge,$16::numeric
           FROM total t
           WHERE ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
              AND (SELECT COUNT(*) FROM requested_items)>0)
              OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)
           ON CONFLICT (restaurant_id,client_request_id) WHERE client_request_id IS NOT NULL DO UPDATE SET client_request_id=EXCLUDED.client_request_id
-          RETURNING id,order_type,status,total_fcfa,payment_method,payment_status,customer_name,created_at,restaurant_id,table_id,(xmax=0) AS is_new
+          RETURNING id,order_type,status,subtotal_fcfa,total_fcfa,delivery_fee_fcfa,delivery_surcharge_fcfa,delivery_distance_km,payment_method,payment_status,customer_name,created_at,restaurant_id,table_id,(xmax=0) AS is_new
         ), inserted_items AS (
           INSERT INTO order_items(order_id,menu_item_id,quantity,unit_price_fcfa,subtotal_fcfa)
           SELECT w.id,v.menu_item_id,v.quantity,v.price_fcfa,v.price_fcfa*v.quantity
@@ -4698,12 +5234,12 @@ export function createApp(
           WHERE t.id=$3::uuid AND (SELECT is_new FROM written LIMIT 1) AND ($8::boolean)
           RETURNING t.id
         )
-        SELECT id,order_type,status,total_fcfa,payment_method,payment_status,customer_name,created_at,
+        SELECT id,order_type,status,subtotal_fcfa,total_fcfa,delivery_fee_fcfa,delivery_surcharge_fcfa,delivery_distance_km,payment_method,payment_status,customer_name,created_at,
                'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number,
                ((SELECT COUNT(*) FROM requested_items)=(SELECT COUNT(*) FROM valid_items)
                  OR EXISTS(SELECT 1 FROM orders WHERE restaurant_id=$1::uuid AND client_request_id=$6::uuid)) AS items_valid
         FROM written`,
-        [restaurantId,body.orderType||(tableId?"dine_in":"delivery"),tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null,customerId,deliveryCode]);
+        [restaurantId,requestedOrderType,tableId||null,body.customerName?.trim()||"Client",requestedPaymentMethod,requestId,JSON.stringify(items.map(({menuItemId,quantity})=>({menu_item_id:menuItemId,quantity}))),actionRef==="orders.createByQr"||Boolean(body.tableToken),body.customerPhone?.trim()||null,body.deliveryNote?.trim()||null,body.deliveryAddress?.trim()||null,customerId,deliveryCode,deliveryFeeBaseFcfa,deliverySurchargeFcfa,deliveryDistanceKm]);
       const order = orderRes[0];
       if (!order) return c.json({error:"Un ou plusieurs plats ne sont plus disponibles dans ce restaurant."},400);
       if (!order.items_valid) return c.json({error:"Les plats de cette commande ne sont pas tous valides."},400);
@@ -4730,6 +5266,10 @@ export function createApp(
             if (current.staff_role !== "delivery") return c.json({ error: "Seul le livreur assigné peut faire avancer cette livraison." }, 403);
             // Un livreur ne peut que récupérer ou livrer une course.
             if (!isRestrictedStatus) return c.json({ error: "Un livreur peut seulement récupérer ou livrer une course." }, 403);
+            // Un livreur non validé (CNI + permis validés par le super-admin) ne peut ni récupérer ni livrer.
+            const verification = await getDriverVerification(payload.sub);
+            const blocked = driverAuthorizationError(verification);
+            if (blocked) return c.json({ error: blocked, code: verification.documentsComplete ? "DRIVER_PENDING_APPROVAL" : "DRIVER_DOCUMENTS_MISSING" }, 403);
             if (current.delivery_driver_id !== payload.sub) return c.json({ error: "Prenez d’abord cette livraison avant de la récupérer au restaurant." }, 403);
           }
           if (!isManager && body.status === "out_for_delivery") {
@@ -4757,7 +5297,7 @@ export function createApp(
           dispatched_at=CASE WHEN $1::order_status='out_for_delivery' THEN COALESCE(o.dispatched_at,NOW()) ELSE o.dispatched_at END,
           updated_at=NOW()
         FROM candidate p WHERE o.id=p.id
-        RETURNING o.id,o.status,o.restaurant_id,o.waiter_id,o.customer_name,p.status AS previous_status
+        RETURNING o.id,o.status,o.restaurant_id,o.waiter_id,o.customer_name,p.status AS previous_status,o.order_type,o.delivery_driver_id,o.delivery_fee_fcfa,o.delivery_surcharge_fcfa
       ), service_day AS MATERIALIZED (
         SELECT id,restaurant_id FROM inventory_service_days
         WHERE restaurant_id=(SELECT restaurant_id FROM changed LIMIT 1) AND status='open' LIMIT 1
@@ -4807,6 +5347,33 @@ export function createApp(
            WHERE id = $1::uuid`,
           [body.orderId, proofPhoto],
         ).catch(() => {});
+        // Paie du livreur : part des frais de livraison + provision carnet panne (figées sur la commande).
+        if (order.order_type === "delivery" && order.delivery_driver_id) {
+          try {
+            const already = await sql<{ driver_earning_fcfa: number | null }[]>(
+              `SELECT driver_earning_fcfa FROM orders WHERE id = $1::uuid`, [body.orderId],
+            );
+            if (already[0]?.driver_earning_fcfa == null) {
+              const feeTotal = Number(order.delivery_fee_fcfa ?? 0) + Number(order.delivery_surcharge_fcfa ?? 0);
+              const settings = await sql<{ pay_percent: number | null; provision_per_course_fcfa: number }[]>(
+                `SELECT pay_percent, provision_per_course_fcfa FROM driver_pay_settings
+                 WHERE restaurant_id = $1::uuid AND user_id = $2::uuid LIMIT 1`,
+                [order.restaurant_id, order.delivery_driver_id],
+              );
+              const percent = settings[0]?.pay_percent == null
+                ? 100
+                : Math.max(0, Math.min(100, Number(settings[0].pay_percent)));
+              const provisionPerCourse = Math.max(0, Number(settings[0]?.provision_per_course_fcfa ?? 50));
+              const earning = Math.ceil((feeTotal * percent) / 100);
+              const provision = Math.min(provisionPerCourse, earning);
+              await sql(
+                `UPDATE orders SET driver_earning_fcfa = $2, driver_pay_percent = $3, driver_provision_fcfa = $4
+                 WHERE id = $1::uuid AND driver_earning_fcfa IS NULL`,
+                [body.orderId, earning, percent, provision],
+              );
+            }
+          } catch (error) { console.warn("driver earning snapshot:", error); }
+        }
       }
       scheduleOrderStatusPush(order.id, order.status, order.restaurant_id, order.waiter_id ?? null, order.customer_name ?? null);
       return c.json({ id: order.id, status: order.status });
@@ -4925,8 +5492,12 @@ export function createApp(
           `SELECT id FROM restaurant_staff WHERE user_id = $1::uuid AND role = 'delivery'::staff_role AND deleted_at IS NULL LIMIT 1`,
           [existingUser.id],
         );
+        const driverProfiles = await sql<{ user_id: string }[]>(
+          `SELECT user_id FROM driver_profiles WHERE user_id = $1::uuid LIMIT 1`,
+          [existingUser.id],
+        );
         const activeRowHere = existingStaff[0]?.deleted_at == null ? existingStaff[0] : null;
-        if (!deliveryRows.length || (activeRowHere && activeRowHere.role !== "delivery")) {
+        if ((!deliveryRows.length && !driverProfiles.length) || (activeRowHere && activeRowHere.role !== "delivery")) {
           return c.json(
             { error: "Cet email est déjà utilisé par un compte ChopMboa. Choisissez une autre adresse email pour ce membre." },
             409,
@@ -5169,6 +5740,9 @@ export function createApp(
       const staff = await sql<{ id: string }[]>(`SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id=rs.restaurant_id
         WHERE rs.restaurant_id=$1::uuid AND rs.user_id=$2::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!staff.length) return c.json({ error: "Seul un livreur affecté à ce restaurant peut prendre cette course." }, 403);
+      const verification = await getDriverVerification(payload.sub);
+      const blocked = driverAuthorizationError(verification);
+      if (blocked) return c.json({ error: blocked, code: verification.documentsComplete ? "DRIVER_PENDING_APPROVAL" : "DRIVER_DOCUMENTS_MISSING" }, 403);
       const availability = await sql<{ is_online: boolean }[]>(`SELECT is_online FROM driver_availability WHERE restaurant_id=$1::uuid AND user_id=$2::uuid LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!availability[0]?.is_online) return c.json({ error: "Mettez-vous en ligne avant de prendre une course." }, 409);
       const otherActive = await sql<{ id: string }[]>(`SELECT id FROM orders WHERE restaurant_id=$1::uuid AND delivery_driver_id=$2::uuid AND order_type='delivery'
@@ -5212,6 +5786,10 @@ export function createApp(
           [body.restaurantId, body.driverUserId],
         );
         if (!driver.length) return c.json({ error: "Livreur introuvable dans ce restaurant." }, 404);
+        const targetVerification = await getDriverVerification(body.driverUserId);
+        if (!targetVerification.isApproved) {
+          return c.json({ error: "Ce livreur n’est pas encore autorisé à faire des courses : ses documents (CNI et permis) doivent être validés par le super-admin." }, 409);
+        }
         const result = await sql(
           `UPDATE orders SET delivery_driver_id = $1::uuid, delivery_driver_name = $2, updated_at = NOW()
            WHERE id = $3::uuid AND restaurant_id = $4::uuid AND order_type = 'delivery' AND status='ready' AND pickup_started_at IS NULL
@@ -5292,8 +5870,10 @@ export function createApp(
       if (!body.restaurantId) return c.json([]);
       await enforceRestaurantAccess(payload.sub, body.restaurantId, false);
       const rows = await sql(
-        `SELECT rs.user_id::text AS id, u.full_name, u.phone, u.avatar_url
+        `SELECT rs.user_id::text AS id, u.full_name, u.phone, u.avatar_url,
+                ps.pay_percent, COALESCE(ps.provision_per_course_fcfa, 50) AS provision_per_course_fcfa
          FROM restaurant_staff rs JOIN users u ON u.id = rs.user_id
+         LEFT JOIN driver_pay_settings ps ON ps.restaurant_id = rs.restaurant_id AND ps.user_id = rs.user_id
          WHERE rs.restaurant_id = $1::uuid AND rs.role = 'delivery' AND rs.deleted_at IS NULL
          ORDER BY u.full_name`,
         [body.restaurantId],
@@ -5308,7 +5888,14 @@ export function createApp(
       const assignment = await sql<{ id: string }[]>(`SELECT id FROM restaurant_staff WHERE restaurant_id=$1::uuid AND user_id=$2::uuid AND role='delivery' AND deleted_at IS NULL LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!assignment.length) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
       const rows = await sql<{ is_online: boolean }[]>(`SELECT is_online FROM driver_availability WHERE restaurant_id=$1::uuid AND user_id=$2::uuid LIMIT 1`, [body.restaurantId, payload.sub]);
-      return c.json({ online: rows[0]?.is_online ?? false });
+      const verification = await getDriverVerification(payload.sub);
+      return c.json({
+        online: rows[0]?.is_online ?? false,
+        isApproved: verification.isApproved,
+        documentsComplete: verification.documentsComplete,
+        missingDocuments: verification.missingDocuments,
+        approvedAt: verification.approvedAt,
+      });
     }
     if (actionRef === "delivery.setAvailability") {
       const payload = await getAuth();
@@ -5318,6 +5905,11 @@ export function createApp(
       const assignment = await sql<{ id: string }[]>(`SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id=rs.restaurant_id
         WHERE rs.restaurant_id=$1::uuid AND rs.user_id=$2::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!assignment.length) return c.json({ error: "Seul un livreur affecté à ce restaurant peut modifier sa disponibilité." }, 403);
+      if (body.online) {
+        const verification = await getDriverVerification(payload.sub);
+        const blocked = driverAuthorizationError(verification);
+        if (blocked) return c.json({ error: blocked, code: verification.documentsComplete ? "DRIVER_PENDING_APPROVAL" : "DRIVER_DOCUMENTS_MISSING" }, 403);
+      }
       if (!body.online) {
         const active = await sql<{ id: string }[]>(`SELECT id FROM orders WHERE restaurant_id=$1::uuid AND delivery_driver_id=$2::uuid AND order_type='delivery'
           AND (status='out_for_delivery' OR (status='ready' AND pickup_started_at IS NOT NULL)) LIMIT 1`, [body.restaurantId, payload.sub]);
@@ -5327,7 +5919,32 @@ export function createApp(
         VALUES ($1::uuid, $2::uuid, $3, NOW())
         ON CONFLICT (user_id, restaurant_id) DO UPDATE SET is_online=EXCLUDED.is_online, updated_at=NOW()
         RETURNING is_online`, [payload.sub, body.restaurantId, body.online]);
-      return c.json({ online: rows[0]?.is_online ?? body.online });
+      // Session de service : passer en ligne ouvre une session, passer hors ligne la ferme.
+      let sessionStartedAt: string | null = null;
+      try {
+        if (body.online) {
+          await sql(
+            `INSERT INTO driver_sessions (restaurant_id, driver_id)
+             SELECT $1::uuid, $2::uuid
+             WHERE NOT EXISTS (
+               SELECT 1 FROM driver_sessions WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'open'
+             )`,
+            [body.restaurantId, payload.sub],
+          );
+          const openRows = await sql<{ started_at: string }[]>(
+            `SELECT started_at FROM driver_sessions WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'open' ORDER BY started_at DESC LIMIT 1`,
+            [body.restaurantId, payload.sub],
+          );
+          sessionStartedAt = openRows[0]?.started_at ?? null;
+        } else {
+          await sql(
+            `UPDATE driver_sessions SET status = 'closed', ended_at = COALESCE(ended_at, NOW())
+             WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'open'`,
+            [body.restaurantId, payload.sub],
+          );
+        }
+      } catch (error) { console.warn("driver session toggle:", error); }
+      return c.json({ online: rows[0]?.is_online ?? body.online, sessionStartedAt });
     }
     if (actionRef === "delivery.updateLocation") {
       const payload = await getAuth();
@@ -5337,6 +5954,9 @@ export function createApp(
       const assignment = await sql<{id:string}[]>(`SELECT rs.id FROM restaurant_staff rs JOIN restaurants r ON r.id=rs.restaurant_id
         WHERE rs.restaurant_id=$1::uuid AND rs.user_id=$2::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL AND r.deleted_at IS NULL AND r.is_active=true LIMIT 1`,[body.restaurantId,payload.sub]);
       if (!assignment.length) return c.json({error:"La position doit être envoyée depuis le compte d’un livreur affecté à ce restaurant."},403);
+      const verification = await getDriverVerification(payload.sub);
+      const blocked = driverAuthorizationError(verification);
+      if (blocked) return c.json({ error: blocked, code: verification.documentsComplete ? "DRIVER_PENDING_APPROVAL" : "DRIVER_DOCUMENTS_MISSING" }, 403);
       const availability = await sql<{ is_online: boolean }[]>(`SELECT is_online FROM driver_availability WHERE user_id=$1::uuid AND restaurant_id=$2::uuid LIMIT 1`, [payload.sub, body.restaurantId]);
       if (!availability[0]?.is_online) return c.json({ error: "Mettez-vous en ligne pour partager votre position." }, 409);
       await sql(`INSERT INTO driver_locations (user_id, restaurant_id, lat, lng, updated_at) VALUES ($1::uuid, $2::uuid, $3, $4, NOW()) ON CONFLICT (user_id) DO UPDATE SET restaurant_id = EXCLUDED.restaurant_id, lat = EXCLUDED.lat, lng = EXCLUDED.lng, updated_at = NOW()`, [payload.sub, body.restaurantId, body.lat, body.lng]);
@@ -5494,7 +6114,11 @@ export function createApp(
       const driverPool = await sql<{ user_id: string }[]>(`SELECT rs.user_id FROM restaurant_staff rs
         JOIN driver_availability da ON da.user_id=rs.user_id AND da.restaurant_id=rs.restaurant_id AND da.is_online=true
         JOIN driver_locations dl ON dl.user_id=rs.user_id AND dl.restaurant_id=rs.restaurant_id AND dl.updated_at > NOW() - INTERVAL '5 minutes'
-        WHERE rs.restaurant_id=$1::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL`, [body.restaurantId]);
+        JOIN driver_profiles dp ON dp.user_id=rs.user_id
+        WHERE rs.restaurant_id=$1::uuid AND rs.role='delivery' AND rs.deleted_at IS NULL
+          AND dp.is_approved = true
+          AND NULLIF(BTRIM(COALESCE(dp.id_number,'')),'') IS NOT NULL AND dp.id_expiry >= (NOW() AT TIME ZONE 'Africa/Douala')::date AND dp.cni_photo IS NOT NULL
+          AND NULLIF(BTRIM(COALESCE(dp.license_number,'')),'') IS NOT NULL AND dp.license_expiry >= (NOW() AT TIME ZONE 'Africa/Douala')::date AND dp.license_photo IS NOT NULL`, [body.restaurantId]);
       if (!driverPool.length) return c.json({ assigned: 0, reason: "Aucun livreur en ligne avec une position récente." });
       const unassigned = await sql<{ id: string }[]>(`SELECT id FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status = 'ready' AND delivery_driver_id IS NULL ORDER BY created_at ASC`, [body.restaurantId]);
       let assigned = 0;
@@ -5550,8 +6174,623 @@ export function createApp(
       // Vérifie que l'utilisateur est un livreur de ce restaurant.
       const staff = await sql<{ id: string }[]>(`SELECT id FROM restaurant_staff WHERE restaurant_id = $1::uuid AND user_id = $2::uuid AND role = 'delivery' AND deleted_at IS NULL LIMIT 1`, [body.restaurantId, payload.sub]);
       if (!staff.length) return c.json({ error: "Réservé aux livreurs." }, 403);
-      const rows = await sql(`SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, o.delivery_proof_photo, o.delivery_proof_at, COALESCE(json_agg(json_build_object('item_name', mi.name, 'quantity', oi.quantity)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id WHERE o.restaurant_id = $1::uuid AND o.order_type = 'delivery' AND o.status = 'delivered' AND o.delivery_driver_id = $2::uuid AND COALESCE(o.delivered_at, o.created_at) >= CURRENT_DATE GROUP BY o.id, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, o.delivery_proof_photo, o.delivery_proof_at ORDER BY o.delivered_at DESC NULLS LAST`, [body.restaurantId, payload.sub]);
+      const rows = await sql(`SELECT o.id, 'CMD-' || UPPER(SUBSTRING(o.id::text,1,4)) AS order_number, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.delivery_fee_fcfa, o.delivery_surcharge_fcfa, o.driver_earning_fcfa, o.driver_provision_fcfa, o.delivery_distance_km, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, o.delivery_proof_photo, o.delivery_proof_at, COALESCE(json_agg(json_build_object('item_name', mi.name, 'quantity', oi.quantity)) FILTER (WHERE oi.id IS NOT NULL), '[]'::json) AS items FROM orders o LEFT JOIN order_items oi ON o.id = oi.order_id LEFT JOIN menu_items mi ON oi.menu_item_id = mi.id WHERE o.restaurant_id = $1::uuid AND o.order_type = 'delivery' AND o.status = 'delivered' AND o.delivery_driver_id = $2::uuid AND COALESCE(o.delivered_at, o.created_at) >= CURRENT_DATE GROUP BY o.id, o.customer_name, o.customer_phone, o.delivery_address, o.delivery_note, o.total_fcfa, o.delivery_fee_fcfa, o.delivery_surcharge_fcfa, o.driver_earning_fcfa, o.driver_provision_fcfa, o.delivery_distance_km, o.payment_method, o.payment_status, o.dispatched_at, o.delivered_at, o.created_at, o.route_distance_m, o.route_duration_s, o.delivery_proof_photo, o.delivery_proof_at ORDER BY o.delivered_at DESC NULLS LAST`, [body.restaurantId, payload.sub]);
       return c.json(rows);
+    }
+
+    /* ── Sessions de service & finance livreur ── */
+    if (actionRef === "delivery.mySession") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      if (!(await requireDeliveryStaff(body.restaurantId, payload.sub))) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const restaurantId = body.restaurantId;
+      const availability = await sql<{ is_online: boolean }[]>(
+        `SELECT is_online FROM driver_availability WHERE restaurant_id = $1::uuid AND user_id = $2::uuid LIMIT 1`,
+        [restaurantId, payload.sub],
+      );
+      const openRows = await sql<{ id: string; started_at: string }[]>(
+        `SELECT id, started_at FROM driver_sessions WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'open' ORDER BY started_at DESC LIMIT 1`,
+        [restaurantId, payload.sub],
+      );
+      const open = openRows[0] ?? null;
+      const nowIso = new Date().toISOString();
+      const farFuture = new Date(Date.now() + 10 * 365 * 86_400_000).toISOString();
+      let session: Record<string, unknown> | null = null;
+      if (open) {
+        const totals = await computeDriverPeriodTotals(restaurantId, payload.sub, open.started_at, nowIso);
+        const orderRows = await sql<{
+          id: string; order_number: string; customer_name: string | null; status: string; total_fcfa: number;
+          pickup_started_at: string | null; dispatched_at: string | null; delivered_at: string | null; updated_at: string | null;
+          driver_earning_fcfa: number | null;
+        }[]>(
+          `SELECT id::text, 'CMD-' || UPPER(SUBSTRING(id::text,1,4)) AS order_number, customer_name, status::text AS status, total_fcfa,
+                  pickup_started_at, dispatched_at, delivered_at, updated_at, driver_earning_fcfa
+           FROM orders WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND delivery_driver_id = $2::uuid
+             AND (pickup_started_at >= $3::timestamptz OR dispatched_at >= $3::timestamptz OR delivered_at >= $3::timestamptz
+                  OR (status = 'cancelled' AND updated_at >= $3::timestamptz))
+           ORDER BY COALESCE(delivered_at, updated_at, dispatched_at, pickup_started_at) DESC LIMIT 40`,
+          [restaurantId, payload.sub, open.started_at],
+        ).catch(() => []);
+        const events: { at: string; type: string; label: string; orderNumber: string; customerName: string | null; amountFcfa: number }[] = [];
+        for (const row of orderRows) {
+          if (row.status === "cancelled" && row.updated_at && row.updated_at >= open.started_at) {
+            events.push({ at: row.updated_at, type: "failed", label: "Échec", orderNumber: row.order_number, customerName: row.customer_name, amountFcfa: 0 });
+          }
+          if (row.delivered_at && row.delivered_at >= open.started_at) {
+            events.push({ at: row.delivered_at, type: "delivered", label: "Livrée", orderNumber: row.order_number, customerName: row.customer_name, amountFcfa: Number(row.driver_earning_fcfa ?? 0) });
+          }
+          if (row.dispatched_at && row.dispatched_at >= open.started_at) {
+            events.push({ at: row.dispatched_at, type: "picked", label: "Récupérée", orderNumber: row.order_number, customerName: row.customer_name, amountFcfa: 0 });
+          }
+          if (row.pickup_started_at && row.pickup_started_at >= open.started_at && row.status !== "cancelled") {
+            events.push({ at: row.pickup_started_at, type: "taken", label: "Prise", orderNumber: row.order_number, customerName: row.customer_name, amountFcfa: 0 });
+          }
+        }
+        events.sort((a, b) => (a.at < b.at ? 1 : -1));
+        const handoverRows = await sql<{ id: string; amount_fcfa: number; note: string | null; created_at: string; confirmed_at: string | null }[]>(
+          `SELECT id, amount_fcfa, note, created_at, confirmed_at FROM driver_cash_handovers
+           WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND created_at >= $3::timestamptz ORDER BY created_at DESC LIMIT 20`,
+          [restaurantId, payload.sub, open.started_at],
+        ).catch(() => []);
+        session = {
+          id: open.id,
+          startedAt: open.started_at,
+          ...totals,
+          events: events.slice(0, 40),
+          handovers: handoverRows.map((h) => ({ id: h.id, amountFcfa: Number(h.amount_fcfa), note: h.note, createdAt: h.created_at, confirmedAt: h.confirmed_at })),
+        };
+      }
+      const historyRows = await sql<{ id: string; started_at: string; ended_at: string | null; closing_note: string | null }[]>(
+        `SELECT id, started_at, ended_at, closing_note FROM driver_sessions
+         WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'closed'
+         ORDER BY started_at DESC LIMIT 10`,
+        [restaurantId, payload.sub],
+      ).catch(() => []);
+      const history = [];
+      for (const row of historyRows) {
+        const totals = await computeDriverPeriodTotals(restaurantId, payload.sub, row.started_at, row.ended_at ?? nowIso);
+        history.push({ id: row.id, startedAt: row.started_at, endedAt: row.ended_at, closingNote: row.closing_note, ...totals });
+      }
+      const colleagues = await sql<{ id: string; fullName: string }[]>(
+        `SELECT rs.user_id::text AS id, u.full_name AS "fullName"
+         FROM restaurant_staff rs JOIN users u ON u.id = rs.user_id
+         JOIN driver_availability da ON da.user_id = rs.user_id AND da.restaurant_id = rs.restaurant_id AND da.is_online = true
+         WHERE rs.restaurant_id = $1::uuid AND rs.role = 'delivery' AND rs.deleted_at IS NULL AND rs.user_id <> $2::uuid
+           AND NOT EXISTS (
+             SELECT 1 FROM orders o WHERE o.restaurant_id = rs.restaurant_id AND o.delivery_driver_id = rs.user_id AND o.order_type = 'delivery'
+               AND (o.status = 'out_for_delivery' OR (o.status = 'ready' AND o.pickup_started_at IS NOT NULL))
+           )
+         ORDER BY u.full_name`,
+        [restaurantId, payload.sub],
+      ).catch(() => []);
+      const handoverAll = await sql<{ id: string; amount_fcfa: number; note: string | null; created_at: string; confirmed_at: string | null }[]>(
+        `SELECT id, amount_fcfa, note, created_at, confirmed_at FROM driver_cash_handovers
+         WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid ORDER BY created_at DESC LIMIT 20`,
+        [restaurantId, payload.sub],
+      ).catch(() => []);
+      const cashTodayRows = await sql<{ cash: number | string; confirmed: number | string }[]>(
+        `SELECT COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN o.total_fcfa ELSE 0 END),0)::bigint AS cash,
+                COALESCE((SELECT SUM(h.amount_fcfa) FROM driver_cash_handovers h
+                          WHERE h.restaurant_id = $1::uuid AND h.driver_id = $2::uuid AND h.confirmed_at IS NOT NULL
+                            AND (h.created_at AT TIME ZONE 'Africa/Douala')::date = (NOW() AT TIME ZONE 'Africa/Douala')::date),0)::bigint AS confirmed
+         FROM orders o
+         WHERE o.restaurant_id = $1::uuid AND o.order_type = 'delivery' AND o.status = 'delivered' AND o.delivery_driver_id = $2::uuid
+           AND (COALESCE(o.delivered_at, o.updated_at) AT TIME ZONE 'Africa/Douala')::date = (NOW() AT TIME ZONE 'Africa/Douala')::date`,
+        [restaurantId, payload.sub],
+      ).catch(() => [{ cash: 0, confirmed: 0 }]);
+      return c.json({
+        online: availability[0]?.is_online ?? false,
+        session,
+        history,
+        colleagues,
+        handovers: handoverAll.map((h) => ({ id: h.id, amountFcfa: Number(h.amount_fcfa), note: h.note, createdAt: h.created_at, confirmedAt: h.confirmed_at })),
+        cashDueTodayFcfa: Math.max(0, Number(cashTodayRows[0]?.cash ?? 0) - Number(cashTodayRows[0]?.confirmed ?? 0)),
+      });
+    }
+    if (actionRef === "delivery.endSession") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; closingNote?: string }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      if (!(await requireDeliveryStaff(body.restaurantId, payload.sub))) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const active = await sql<{ id: string }[]>(
+        `SELECT id FROM orders WHERE restaurant_id = $1::uuid AND delivery_driver_id = $2::uuid AND order_type = 'delivery'
+           AND (status = 'out_for_delivery' OR (status = 'ready' AND pickup_started_at IS NOT NULL)) LIMIT 1`,
+        [body.restaurantId, payload.sub],
+      );
+      if (active.length) return c.json({ error: "Termine ou passe la main sur tes courses en cours avant de fermer la session." }, 409);
+      const closed = await sql<{ id: string }[]>(
+        `UPDATE driver_sessions SET status = 'closed', ended_at = COALESCE(ended_at, NOW()), closing_note = $3
+         WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'open' RETURNING id`,
+        [body.restaurantId, payload.sub, body.closingNote?.trim().slice(0, 300) || null],
+      );
+      await sql(
+        `UPDATE driver_availability SET is_online = false, updated_at = NOW() WHERE restaurant_id = $1::uuid AND user_id = $2::uuid`,
+        [body.restaurantId, payload.sub],
+      ).catch(() => undefined);
+      return c.json({ ok: true, sessionId: closed[0]?.id ?? null });
+    }
+    if (actionRef === "delivery.handoverOrders") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; toDriverUserId?: string }>();
+      if (!body.restaurantId || !body.toDriverUserId) return c.json({ error: "Restaurant et livreur de relais requis." }, 400);
+      if (body.toDriverUserId === payload.sub) return c.json({ error: "Choisis un autre livreur pour le relais." }, 400);
+      if (!(await requireDeliveryStaff(body.restaurantId, payload.sub))) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const sourceVerification = await getDriverVerification(payload.sub);
+      const sourceBlocked = driverAuthorizationError(sourceVerification);
+      if (sourceBlocked) return c.json({ error: sourceBlocked, code: sourceVerification.documentsComplete ? "DRIVER_PENDING_APPROVAL" : "DRIVER_DOCUMENTS_MISSING" }, 403);
+      if (!(await requireDeliveryStaff(body.restaurantId, body.toDriverUserId))) return c.json({ error: "Ce livreur n’est pas affecté à ce restaurant." }, 404);
+      const targetVerification = await getDriverVerification(body.toDriverUserId);
+      if (!targetVerification.isApproved) {
+        return c.json({ error: "Ce livreur n’est pas encore autorisé à faire des courses : ses documents (CNI et permis) doivent être validés par le super-admin." }, 409);
+      }
+      const targetOnline = await sql<{ is_online: boolean }[]>(
+        `SELECT is_online FROM driver_availability WHERE restaurant_id = $1::uuid AND user_id = $2::uuid LIMIT 1`,
+        [body.restaurantId, body.toDriverUserId],
+      );
+      if (!targetOnline[0]?.is_online) return c.json({ error: "Ce livreur n’est pas en ligne." }, 409);
+      const targetActive = await sql<{ id: string }[]>(
+        `SELECT id FROM orders WHERE restaurant_id = $1::uuid AND delivery_driver_id = $2::uuid AND order_type = 'delivery'
+           AND (status = 'out_for_delivery' OR (status = 'ready' AND pickup_started_at IS NOT NULL)) LIMIT 1`,
+        [body.restaurantId, body.toDriverUserId],
+      );
+      if (targetActive.length) return c.json({ error: "Ce livreur a déjà une course en cours. Choisis-en un autre." }, 409);
+      const targetName = await sql<{ full_name: string }[]>(`SELECT full_name FROM users WHERE id = $1::uuid LIMIT 1`, [body.toDriverUserId]);
+      const moved = await sql<{ id: string }[]>(
+        `UPDATE orders SET delivery_driver_id = $3::uuid, delivery_driver_name = $4,
+                pickup_started_at = CASE WHEN status = 'ready' THEN NULL ELSE pickup_started_at END, updated_at = NOW()
+         WHERE restaurant_id = $1::uuid AND delivery_driver_id = $2::uuid AND order_type = 'delivery'
+           AND (status = 'out_for_delivery' OR (status = 'ready' AND pickup_started_at IS NOT NULL))
+         RETURNING id`,
+        [body.restaurantId, payload.sub, body.toDriverUserId, targetName[0]?.full_name ?? "Livreur"],
+      );
+      return c.json({ moved: moved.length });
+    }
+    if (actionRef === "delivery.myFinance") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; from?: string; to?: string }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      if (!(await requireDeliveryStaff(body.restaurantId, payload.sub))) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const range = parseFinanceRange(body.from, body.to);
+      if ("error" in range) return c.json({ error: range.error }, 400);
+      const settings = await sql<{ pay_percent: number | null; provision_per_course_fcfa: number }[]>(
+        `SELECT pay_percent, provision_per_course_fcfa FROM driver_pay_settings WHERE restaurant_id = $1::uuid AND user_id = $2::uuid LIMIT 1`,
+        [body.restaurantId, payload.sub],
+      );
+      const dayRows = await sql<{
+        day: string; deliveries: number; fees: number | string; share: number | string; provision: number | string;
+        cash: number | string; distance_m: number | string;
+      }[]>(
+        `SELECT to_char((COALESCE(delivered_at, updated_at) AT TIME ZONE 'Africa/Douala')::date, 'YYYY-MM-DD') AS day,
+                COUNT(*)::int AS deliveries,
+                COALESCE(SUM(COALESCE(delivery_fee_fcfa,0)+COALESCE(delivery_surcharge_fcfa,0)),0)::bigint AS fees,
+                COALESCE(SUM(COALESCE(driver_earning_fcfa,0)),0)::bigint AS share,
+                COALESCE(SUM(COALESCE(driver_provision_fcfa,0)),0)::bigint AS provision,
+                COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total_fcfa ELSE 0 END),0)::bigint AS cash,
+                COALESCE(SUM(COALESCE(route_distance_m,0)),0)::bigint AS distance_m
+         FROM orders
+         WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status = 'delivered' AND delivery_driver_id = $2::uuid
+           AND (COALESCE(delivered_at, updated_at) AT TIME ZONE 'Africa/Douala')::date BETWEEN $3::date AND $4::date
+         GROUP BY 1 ORDER BY 1 ASC`,
+        [body.restaurantId, payload.sub, range.from, range.to],
+      );
+      const expenseRows = await sql<{
+        id: string; category: string; amount_fcfa: number; note: string | null; receipt_photo: string | null; spent_at: string; created_at: string;
+      }[]>(
+        `SELECT id, category, amount_fcfa, note, receipt_photo, to_char(spent_at, 'YYYY-MM-DD') AS spent_at, created_at
+         FROM driver_expenses WHERE restaurant_id = $1::uuid AND user_id = $2::uuid AND spent_at BETWEEN $3::date AND $4::date
+         ORDER BY spent_at DESC, created_at DESC LIMIT 200`,
+        [body.restaurantId, payload.sub, range.from, range.to],
+      );
+      const dayMap = new Map<string, { date: string; deliveries: number; feesFcfa: number; shareFcfa: number; provisionFcfa: number; expensesFcfa: number; netFcfa: number; cashCollectedFcfa: number; distanceKm: number }>();
+      const ensureDay = (date: string) => {
+        let entry = dayMap.get(date);
+        if (!entry) {
+          entry = { date, deliveries: 0, feesFcfa: 0, shareFcfa: 0, provisionFcfa: 0, expensesFcfa: 0, netFcfa: 0, cashCollectedFcfa: 0, distanceKm: 0 };
+          dayMap.set(date, entry);
+        }
+        return entry;
+      };
+      for (const row of dayRows) {
+        const entry = ensureDay(row.day);
+        entry.deliveries = Number(row.deliveries ?? 0);
+        entry.feesFcfa = Number(row.fees ?? 0);
+        entry.shareFcfa = Number(row.share ?? 0);
+        entry.provisionFcfa = Number(row.provision ?? 0);
+        entry.cashCollectedFcfa = Number(row.cash ?? 0);
+        entry.distanceKm = Math.round((Number(row.distance_m ?? 0) / 1000) * 10) / 10;
+      }
+      for (const expense of expenseRows) ensureDay(expense.spent_at).expensesFcfa += Number(expense.amount_fcfa ?? 0);
+      const days = [...dayMap.values()].map((day) => ({ ...day, netFcfa: day.shareFcfa - day.expensesFcfa })).sort((a, b) => (a.date < b.date ? -1 : 1));
+      const totals = {
+        deliveries: days.reduce((sum, d) => sum + d.deliveries, 0),
+        feesFcfa: days.reduce((sum, d) => sum + d.feesFcfa, 0),
+        shareFcfa: days.reduce((sum, d) => sum + d.shareFcfa, 0),
+        provisionFcfa: days.reduce((sum, d) => sum + d.provisionFcfa, 0),
+        expensesFcfa: days.reduce((sum, d) => sum + d.expensesFcfa, 0),
+        netFcfa: days.reduce((sum, d) => sum + d.netFcfa, 0),
+        cashCollectedFcfa: days.reduce((sum, d) => sum + d.cashCollectedFcfa, 0),
+        distanceKm: Math.round(days.reduce((sum, d) => sum + d.distanceKm, 0) * 10) / 10,
+      };
+      return c.json({
+        from: range.from,
+        to: range.to,
+        payPercent: settings[0]?.pay_percent == null ? null : Number(settings[0].pay_percent),
+        provisionPerCourseFcfa: Number(settings[0]?.provision_per_course_fcfa ?? 50),
+        totals: { ...totals, restaurantShareFcfa: totals.feesFcfa - totals.shareFcfa },
+        days,
+        expenses: expenseRows.map((e) => ({
+          id: e.id, category: e.category, amountFcfa: Number(e.amount_fcfa), note: e.note,
+          receiptPhoto: e.receipt_photo, spentAt: e.spent_at, createdAt: e.created_at,
+        })),
+      });
+    }
+    if (actionRef === "delivery.financeReport") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; from?: string; to?: string }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      if (!(await requireDeliverySupervisor(body.restaurantId, payload.sub))) return c.json({ error: "Rapport réservé au propriétaire et au manager." }, 403);
+      const range = parseFinanceRange(body.from, body.to);
+      if ("error" in range) return c.json({ error: range.error }, 400);
+      const driverRows = await sql<{
+        id: string; full_name: string; phone: string | null; pay_percent: number | null; provision_per_course_fcfa: number;
+      }[]>(
+        `SELECT rs.user_id::text AS id, u.full_name, u.phone, ps.pay_percent, COALESCE(ps.provision_per_course_fcfa, 50)::int AS provision_per_course_fcfa
+         FROM restaurant_staff rs JOIN users u ON u.id = rs.user_id
+         LEFT JOIN driver_pay_settings ps ON ps.restaurant_id = rs.restaurant_id AND ps.user_id = rs.user_id
+         WHERE rs.restaurant_id = $1::uuid AND rs.role = 'delivery' AND rs.deleted_at IS NULL
+         ORDER BY u.full_name`,
+        [body.restaurantId],
+      );
+      const dayRows = await sql<{
+        driver_id: string; day: string; deliveries: number; fees: number | string; share: number | string;
+        provision: number | string; cash: number | string; distance_m: number | string;
+      }[]>(
+        `SELECT delivery_driver_id::text AS driver_id,
+                to_char((COALESCE(delivered_at, updated_at) AT TIME ZONE 'Africa/Douala')::date, 'YYYY-MM-DD') AS day,
+                COUNT(*)::int AS deliveries,
+                COALESCE(SUM(COALESCE(delivery_fee_fcfa,0)+COALESCE(delivery_surcharge_fcfa,0)),0)::bigint AS fees,
+                COALESCE(SUM(COALESCE(driver_earning_fcfa,0)),0)::bigint AS share,
+                COALESCE(SUM(COALESCE(driver_provision_fcfa,0)),0)::bigint AS provision,
+                COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total_fcfa ELSE 0 END),0)::bigint AS cash,
+                COALESCE(SUM(COALESCE(route_distance_m,0)),0)::bigint AS distance_m
+         FROM orders
+         WHERE restaurant_id = $1::uuid AND order_type = 'delivery' AND status = 'delivered' AND delivery_driver_id IS NOT NULL
+           AND (COALESCE(delivered_at, updated_at) AT TIME ZONE 'Africa/Douala')::date BETWEEN $2::date AND $3::date
+         GROUP BY 1, 2`,
+        [body.restaurantId, range.from, range.to],
+      );
+      const expenseRows = await sql<{ user_id: string; total: number | string }[]>(
+        `SELECT user_id::text AS user_id, COALESCE(SUM(amount_fcfa),0)::bigint AS total
+         FROM driver_expenses WHERE restaurant_id = $1::uuid AND spent_at BETWEEN $2::date AND $3::date GROUP BY 1`,
+        [body.restaurantId, range.from, range.to],
+      );
+      const handoverRows = await sql<{
+        id: string; driver_id: string; driver_name: string | null; amount_fcfa: number; note: string | null;
+        created_at: string; confirmed_at: string | null; confirmed_by_name: string | null;
+      }[]>(
+        `SELECT h.id, h.driver_id::text AS driver_id, u.full_name AS driver_name, h.amount_fcfa, h.note, h.created_at, h.confirmed_at, cu.full_name AS confirmed_by_name
+         FROM driver_cash_handovers h JOIN users u ON u.id = h.driver_id LEFT JOIN users cu ON cu.id = h.confirmed_by
+         WHERE h.restaurant_id = $1::uuid ORDER BY h.created_at DESC LIMIT 60`,
+        [body.restaurantId],
+      ).catch(() => []);
+      const stats = new Map<string, { deliveries: number; feesFcfa: number; shareFcfa: number; provisionFcfa: number; cashCollectedFcfa: number; distanceKm: number }>();
+      for (const row of dayRows) {
+        const entry = stats.get(row.driver_id) ?? { deliveries: 0, feesFcfa: 0, shareFcfa: 0, provisionFcfa: 0, cashCollectedFcfa: 0, distanceKm: 0 };
+        entry.deliveries += Number(row.deliveries ?? 0);
+        entry.feesFcfa += Number(row.fees ?? 0);
+        entry.shareFcfa += Number(row.share ?? 0);
+        entry.provisionFcfa += Number(row.provision ?? 0);
+        entry.cashCollectedFcfa += Number(row.cash ?? 0);
+        entry.distanceKm += Number(row.distance_m ?? 0) / 1000;
+        stats.set(row.driver_id, entry);
+      }
+      const expenseMap = new Map(expenseRows.map((row) => [row.user_id, Number(row.total ?? 0)]));
+      const drivers = driverRows.map((driver) => {
+        const entry = stats.get(driver.id) ?? { deliveries: 0, feesFcfa: 0, shareFcfa: 0, provisionFcfa: 0, cashCollectedFcfa: 0, distanceKm: 0 };
+        const expensesFcfa = expenseMap.get(driver.id) ?? 0;
+        return {
+          userId: driver.id, fullName: driver.full_name, phone: driver.phone,
+          payPercent: driver.pay_percent == null ? null : Number(driver.pay_percent),
+          provisionPerCourseFcfa: Number(driver.provision_per_course_fcfa ?? 50),
+          ...entry,
+          distanceKm: Math.round(entry.distanceKm * 10) / 10,
+          restaurantShareFcfa: entry.feesFcfa - entry.shareFcfa,
+          expensesFcfa,
+          netFcfa: entry.shareFcfa - expensesFcfa,
+        };
+      });
+      const totals = {
+        deliveries: drivers.reduce((sum, d) => sum + d.deliveries, 0),
+        feesFcfa: drivers.reduce((sum, d) => sum + d.feesFcfa, 0),
+        shareFcfa: drivers.reduce((sum, d) => sum + d.shareFcfa, 0),
+        provisionFcfa: drivers.reduce((sum, d) => sum + d.provisionFcfa, 0),
+        restaurantShareFcfa: drivers.reduce((sum, d) => sum + d.restaurantShareFcfa, 0),
+        expensesFcfa: drivers.reduce((sum, d) => sum + d.expensesFcfa, 0),
+        netFcfa: drivers.reduce((sum, d) => sum + d.netFcfa, 0),
+        cashCollectedFcfa: drivers.reduce((sum, d) => sum + d.cashCollectedFcfa, 0),
+      };
+      return c.json({
+        from: range.from, to: range.to, drivers, totals,
+        handovers: handoverRows.map((h) => ({
+          id: h.id, driverId: h.driver_id, driverName: h.driver_name, amountFcfa: Number(h.amount_fcfa),
+          note: h.note, createdAt: h.created_at, confirmedAt: h.confirmed_at, confirmedByName: h.confirmed_by_name,
+        })),
+      });
+    }
+    if (actionRef === "delivery.setDriverPay") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; driverUserId?: string; payPercent?: number | null; provisionPerCourseFcfa?: number }>();
+      if (!body.restaurantId || !body.driverUserId) return c.json({ error: "Restaurant et livreur requis." }, 400);
+      if (!(await requireDeliverySupervisor(body.restaurantId, payload.sub))) return c.json({ error: "Réservé au propriétaire et au manager." }, 403);
+      const target = await sql<{ id: string }[]>(
+        `SELECT id FROM restaurant_staff WHERE restaurant_id = $1::uuid AND user_id = $2::uuid AND role = 'delivery' AND deleted_at IS NULL LIMIT 1`,
+        [body.restaurantId, body.driverUserId],
+      );
+      if (!target.length) return c.json({ error: "Livreur introuvable dans ce restaurant." }, 404);
+      let payPercent: number | null = null;
+      if (body.payPercent !== null && body.payPercent !== undefined) {
+        const value = Number(body.payPercent);
+        if (!Number.isFinite(value) || value < 0 || value > 100) return c.json({ error: "Le pourcentage doit être entre 0 et 100 (ou vide pour 100 %)." }, 400);
+        payPercent = Math.round(value);
+      }
+      const provision = body.provisionPerCourseFcfa === undefined
+        ? 50
+        : Math.max(0, Math.min(10000, Math.round(Number(body.provisionPerCourseFcfa) || 0)));
+      await sql(
+        `INSERT INTO driver_pay_settings (restaurant_id, user_id, pay_percent, provision_per_course_fcfa, updated_by, updated_at)
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5::uuid, NOW())
+         ON CONFLICT (restaurant_id, user_id) DO UPDATE SET
+           pay_percent = EXCLUDED.pay_percent, provision_per_course_fcfa = EXCLUDED.provision_per_course_fcfa,
+           updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+        [body.restaurantId, body.driverUserId, payPercent, provision, payload.sub],
+      );
+      await sql(
+        `INSERT INTO audit_logs (restaurant_id, user_id, action, target_entity, metadata) VALUES ($1::uuid, $2::uuid, 'SET_DRIVER_PAY', 'restaurant_staff', $3)`,
+        [body.restaurantId, payload.sub, JSON.stringify({ driverUserId: body.driverUserId, payPercent, provision })],
+      ).catch(() => undefined);
+      return c.json({ ok: true, payPercent, provisionPerCourseFcfa: provision });
+    }
+    if (actionRef === "delivery.addExpense") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; category?: string; amountFcfa?: number; note?: string; spentAt?: string; receiptPhoto?: string | null }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      if (!(await requireDeliveryStaff(body.restaurantId, payload.sub))) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const category = ["fuel", "food", "maintenance", "other"].includes(body.category ?? "") ? body.category! : null;
+      if (!category) return c.json({ error: "Catégorie de dépense invalide." }, 400);
+      const amount = Math.round(Number(body.amountFcfa));
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) return c.json({ error: "Montant invalide (entre 1 et 1 000 000 FCFA)." }, 400);
+      const spentAt = body.spentAt && /^\d{4}-\d{2}-\d{2}$/.test(body.spentAt) && !Number.isNaN(Date.parse(body.spentAt))
+        ? body.spentAt : doualaDate();
+      const receipt = typeof body.receiptPhoto === "string" && body.receiptPhoto.length <= 400_000
+        && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(body.receiptPhoto) ? body.receiptPhoto : null;
+      const rows = await sql<{ id: string; category: string; amount_fcfa: number; note: string | null; spent_at: string; created_at: string }[]>(
+        `INSERT INTO driver_expenses (restaurant_id, user_id, category, amount_fcfa, note, receipt_photo, spent_at)
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::date)
+         RETURNING id, category, amount_fcfa, note, to_char(spent_at, 'YYYY-MM-DD') AS spent_at, created_at`,
+        [body.restaurantId, payload.sub, category, amount, body.note?.trim().slice(0, 300) || null, receipt, spentAt],
+      );
+      return c.json({ ok: true, expense: { id: rows[0].id, category: rows[0].category, amountFcfa: Number(rows[0].amount_fcfa), note: rows[0].note, spentAt: rows[0].spent_at, createdAt: rows[0].created_at } });
+    }
+    if (actionRef === "delivery.deleteExpense") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ id?: string }>();
+      if (!body.id) return c.json({ error: "Dépense requise." }, 400);
+      const rows = await sql<{ user_id: string; restaurant_id: string }[]>(
+        `SELECT user_id::text AS user_id, restaurant_id::text AS restaurant_id FROM driver_expenses WHERE id = $1::uuid LIMIT 1`, [body.id],
+      );
+      if (!rows[0]) return c.json({ error: "Dépense introuvable." }, 404);
+      if (rows[0].user_id !== payload.sub && !(await requireDeliverySupervisor(rows[0].restaurant_id, payload.sub))) {
+        return c.json({ error: "Tu peux seulement supprimer tes propres dépenses." }, 403);
+      }
+      await sql(`DELETE FROM driver_expenses WHERE id = $1::uuid`, [body.id]);
+      return c.json({ ok: true });
+    }
+    if (actionRef === "delivery.declareHandover") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; amountFcfa?: number; note?: string }>();
+      if (!body.restaurantId) return c.json({ error: "Restaurant requis." }, 400);
+      if (!(await requireDeliveryStaff(body.restaurantId, payload.sub))) return c.json({ error: "Réservé aux livreurs de ce restaurant." }, 403);
+      const amount = Math.round(Number(body.amountFcfa));
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) return c.json({ error: "Montant invalide (entre 1 et 1 000 000 FCFA)." }, 400);
+      const openRows = await sql<{ id: string }[]>(
+        `SELECT id FROM driver_sessions WHERE restaurant_id = $1::uuid AND driver_id = $2::uuid AND status = 'open' ORDER BY started_at DESC LIMIT 1`,
+        [body.restaurantId, payload.sub],
+      );
+      const rows = await sql<{ id: string; amount_fcfa: number; note: string | null; created_at: string }[]>(
+        `INSERT INTO driver_cash_handovers (restaurant_id, driver_id, session_id, amount_fcfa, note, created_by)
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $2::uuid)
+         RETURNING id, amount_fcfa, note, created_at`,
+        [body.restaurantId, payload.sub, openRows[0]?.id ?? null, amount, body.note?.trim().slice(0, 300) || null],
+      );
+      return c.json({ ok: true, handover: { id: rows[0].id, amountFcfa: Number(rows[0].amount_fcfa), note: rows[0].note, createdAt: rows[0].created_at } });
+    }
+    if (actionRef === "delivery.confirmHandover") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; handoverId?: string }>();
+      if (!body.restaurantId || !body.handoverId) return c.json({ error: "Restaurant et remise requis." }, 400);
+      if (!(await requireDeliverySupervisor(body.restaurantId, payload.sub))) return c.json({ error: "Réservé au propriétaire et au manager." }, 403);
+      const rows = await sql<{ id: string; confirmed_at: string }[]>(
+        `UPDATE driver_cash_handovers SET confirmed_at = COALESCE(confirmed_at, NOW()), confirmed_by = COALESCE(confirmed_by, $3::uuid)
+         WHERE id = $2::uuid AND restaurant_id = $1::uuid RETURNING id, confirmed_at`,
+        [body.restaurantId, body.handoverId, payload.sub],
+      );
+      if (!rows[0]) return c.json({ error: "Remise introuvable." }, 404);
+      return c.json({ ok: true, confirmedAt: rows[0].confirmed_at });
+    }
+    if (actionRef === "delivery.myProfile" || actionRef === "delivery.driverProfile") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{ restaurantId?: string; driverUserId?: string }>();
+      let targetId = payload.sub;
+      if (actionRef === "delivery.driverProfile") {
+        if (!body.restaurantId || !body.driverUserId) return c.json({ error: "Restaurant et livreur requis." }, 400);
+        if (!(await requireDeliverySupervisor(body.restaurantId, payload.sub))) return c.json({ error: "Réservé au propriétaire et au manager." }, 403);
+        if (!(await requireDeliveryStaff(body.restaurantId, body.driverUserId))) return c.json({ error: "Livreur introuvable dans ce restaurant." }, 404);
+        targetId = body.driverUserId;
+      }
+      const userRows = await sql<{ full_name: string; email: string | null; phone: string | null; avatar_url: string | null }[]>(
+        `SELECT full_name, email, phone, avatar_url FROM users WHERE id = $1::uuid LIMIT 1`, [targetId],
+      );
+      if (!userRows[0]) return c.json({ error: "Compte introuvable." }, 404);
+      const profileRows = await sql<{
+        city: string; districts: string | null; vehicle_type: string; vehicle_model: string | null; vehicle_plate: string | null;
+        id_number: string | null; id_expiry: string | null; cni_photo: string | null;
+        license_number: string | null; license_expiry: string | null; license_photo: string | null;
+        insurance_expiry: string | null; technical_control_expiry: string | null; vignette_expiry: string | null;
+        is_approved: boolean; approved_at: string | null; approval_note: string | null;
+      }[]>(
+        `SELECT city, districts, vehicle_type, vehicle_model, vehicle_plate, id_number, id_expiry::text AS id_expiry, cni_photo,
+                license_number, license_expiry::text AS license_expiry, license_photo,
+                insurance_expiry::text, technical_control_expiry::text, vignette_expiry::text,
+                COALESCE(is_approved, false) AS is_approved, approved_at, approval_note
+         FROM driver_profiles WHERE user_id = $1::uuid LIMIT 1`, [targetId],
+      );
+      const memberships = await sql<{
+        restaurant_id: string; restaurant_name: string; role: string; pay_percent: number | null; provision_per_course_fcfa: number;
+      }[]>(
+        `SELECT rs.restaurant_id::text AS restaurant_id, r.name AS restaurant_name, rs.role::text AS role,
+                ps.pay_percent, COALESCE(ps.provision_per_course_fcfa, 50)::int AS provision_per_course_fcfa
+         FROM restaurant_staff rs JOIN restaurants r ON r.id = rs.restaurant_id
+         LEFT JOIN driver_pay_settings ps ON ps.restaurant_id = rs.restaurant_id AND ps.user_id = rs.user_id
+         WHERE rs.user_id = $1::uuid AND rs.deleted_at IS NULL AND r.deleted_at IS NULL ORDER BY r.name`, [targetId],
+      );
+      const profile = profileRows[0] ?? null;
+      const docs = evaluateDriverDocuments(profile);
+      const isApproved = Boolean(profile?.is_approved) && docs.documentsComplete;
+      return c.json({
+        user: { fullName: userRows[0].full_name, email: userRows[0].email, phone: userRows[0].phone, avatarUrl: userRows[0].avatar_url },
+        profile: profile ? {
+          city: profile.city, districts: profile.districts, vehicleType: profile.vehicle_type, vehicleModel: profile.vehicle_model,
+          vehiclePlate: profile.vehicle_plate, idNumber: profile.id_number, idExpiry: profile.id_expiry, cniPhoto: profile.cni_photo,
+          licenseNumber: profile.license_number, licenseExpiry: profile.license_expiry, licensePhoto: profile.license_photo,
+          insuranceExpiry: profile.insurance_expiry, technicalControlExpiry: profile.technical_control_expiry, vignetteExpiry: profile.vignette_expiry,
+        } : null,
+        isApproved,
+        documentsComplete: docs.documentsComplete,
+        missingDocuments: docs.missingDocuments,
+        approvedAt: isApproved ? profile?.approved_at ?? null : null,
+        approvalNote: profile?.approval_note ?? null,
+        memberships: memberships.map((m) => ({
+          restaurantId: m.restaurant_id, restaurantName: m.restaurant_name, role: m.role,
+          payPercent: m.pay_percent == null ? null : Number(m.pay_percent), provisionPerCourseFcfa: Number(m.provision_per_course_fcfa),
+        })),
+        isDriverAccount: Boolean(profile) || memberships.some((m) => m.role === "delivery"),
+      });
+    }
+    if (actionRef === "delivery.updateMyProfile") {
+      const payload = await getAuth();
+      if (!payload) return c.json({ error: "Non autorisé" }, 401);
+      const body = await c.req.json<{
+        fullName?: string; phone?: string | null; city?: string; districts?: string | null; vehicleType?: string;
+        vehicleModel?: string | null; vehiclePlate?: string | null; idNumber?: string | null; idExpiry?: string | null; cniPhoto?: string | null;
+        licenseNumber?: string | null; licenseExpiry?: string | null; licensePhoto?: string | null;
+        insuranceExpiry?: string | null; technicalControlExpiry?: string | null; vignetteExpiry?: string | null;
+      }>();
+      const dateOrNull = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)) ? value : null;
+      const photoOrNull = (value: unknown, label: string): { ok: true; value: string | null } | { ok: false; error: string } => {
+        if (value === undefined || value === null || value === "") return { ok: true, value: null };
+        if (typeof value === "string" && value.length <= 450_000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(value)) {
+          return { ok: true, value };
+        }
+        return { ok: false, error: `Photo ${label} invalide (image trop lourde ou format non accepté).` };
+      };
+      const existing = await sql<{
+        full_name: string; phone: string | null; city: string | null; districts: string | null; vehicle_type: string | null;
+        vehicle_model: string | null; vehicle_plate: string | null; id_number: string | null; id_expiry: string | null; cni_photo: string | null;
+        license_number: string | null; license_expiry: string | null; license_photo: string | null;
+        insurance_expiry: string | null; technical_control_expiry: string | null; vignette_expiry: string | null;
+        is_approved: boolean; approved_at: string | null; approved_by: string | null; approval_note: string | null;
+      }[]>(
+        `SELECT u.full_name, u.phone, p.city, p.districts, p.vehicle_type, p.vehicle_model, p.vehicle_plate, p.id_number,
+                p.id_expiry::text AS id_expiry, p.cni_photo, p.license_number, p.license_expiry::text AS license_expiry, p.license_photo,
+                p.insurance_expiry::text, p.technical_control_expiry::text, p.vignette_expiry::text,
+                COALESCE(p.is_approved, false) AS is_approved, p.approved_at, p.approved_by::text AS approved_by, p.approval_note
+         FROM users u LEFT JOIN driver_profiles p ON p.user_id = u.id WHERE u.id = $1::uuid LIMIT 1`,
+        [payload.sub],
+      );
+      if (!existing[0]) return c.json({ error: "Compte introuvable." }, 404);
+      const fullName = body.fullName !== undefined ? body.fullName.trim() : existing[0].full_name;
+      if (fullName.length < 2 || fullName.length > 120) return c.json({ error: "Nom invalide." }, 400);
+      const phone = body.phone !== undefined ? (body.phone?.trim() || null) : existing[0].phone;
+      if (phone && phone.replace(/\D/g, "").length < 9) return c.json({ error: "Numéro de téléphone invalide." }, 400);
+      const allowedVehicles = ["moto", "voiture", "velo", "tricycle"];
+      const vehicleType = body.vehicleType && allowedVehicles.includes(body.vehicleType) ? body.vehicleType : (existing[0].vehicle_type ?? "moto");
+      try {
+        await sql(
+          `UPDATE users SET full_name = $2, phone = $3 WHERE id = $1::uuid`,
+          [payload.sub, fullName, phone],
+        );
+      } catch (error: unknown) {
+        if ((error as { code?: string })?.code === "23505") return c.json({ error: "Ce numéro de téléphone est déjà utilisé." }, 409);
+        throw error;
+      }
+      const cniPhotoResult = photoOrNull(body.cniPhoto, "de la CNI");
+      if (!cniPhotoResult.ok) return c.json({ error: cniPhotoResult.error }, 400);
+      const licensePhotoResult = photoOrNull(body.licensePhoto, "du permis");
+      if (!licensePhotoResult.ok) return c.json({ error: licensePhotoResult.error }, 400);
+      const nextIdNumber = (body.idNumber !== undefined ? body.idNumber?.trim() || null : existing[0].id_number)?.slice(0, 80) ?? null;
+      const nextIdExpiry = body.idExpiry !== undefined ? dateOrNull(body.idExpiry) : existing[0].id_expiry;
+      const nextCniPhoto = body.cniPhoto !== undefined ? cniPhotoResult.value : existing[0].cni_photo;
+      const nextLicenseNumber = (body.licenseNumber !== undefined ? body.licenseNumber?.trim() || null : existing[0].license_number)?.slice(0, 80) ?? null;
+      const nextLicenseExpiry = body.licenseExpiry !== undefined ? dateOrNull(body.licenseExpiry) : existing[0].license_expiry;
+      const nextLicensePhoto = body.licensePhoto !== undefined ? licensePhotoResult.value : existing[0].license_photo;
+      const documentsChanged = nextIdNumber !== existing[0].id_number || nextIdExpiry !== existing[0].id_expiry || nextCniPhoto !== existing[0].cni_photo
+        || nextLicenseNumber !== existing[0].license_number || nextLicenseExpiry !== existing[0].license_expiry || nextLicensePhoto !== existing[0].license_photo;
+      const approvalReset = documentsChanged && Boolean(existing[0].is_approved);
+      await sql(
+        `INSERT INTO driver_profiles (user_id, city, districts, vehicle_type, vehicle_model, vehicle_plate, id_number, id_expiry, cni_photo,
+                                      license_number, license_expiry, license_photo, insurance_expiry, technical_control_expiry, vignette_expiry, updated_at)
+         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::date, $9, $10, $11::date, $12, $13::date, $14::date, $15::date, NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           city = EXCLUDED.city, districts = EXCLUDED.districts, vehicle_type = EXCLUDED.vehicle_type,
+           vehicle_model = EXCLUDED.vehicle_model, vehicle_plate = EXCLUDED.vehicle_plate, id_number = EXCLUDED.id_number,
+           id_expiry = EXCLUDED.id_expiry, cni_photo = EXCLUDED.cni_photo,
+           license_number = EXCLUDED.license_number, license_expiry = EXCLUDED.license_expiry, license_photo = EXCLUDED.license_photo,
+           insurance_expiry = EXCLUDED.insurance_expiry, technical_control_expiry = EXCLUDED.technical_control_expiry,
+           vignette_expiry = EXCLUDED.vignette_expiry, updated_at = NOW()`,
+        [
+          payload.sub,
+          (body.city !== undefined ? body.city.trim() : (existing[0].city ?? "")).slice(0, 120),
+          (body.districts !== undefined ? body.districts?.trim() || null : existing[0].districts)?.slice(0, 400) ?? null,
+          vehicleType,
+          (body.vehicleModel !== undefined ? body.vehicleModel?.trim() || null : existing[0].vehicle_model)?.slice(0, 120) ?? null,
+          (body.vehiclePlate !== undefined ? body.vehiclePlate?.trim() || null : existing[0].vehicle_plate)?.slice(0, 40) ?? null,
+          nextIdNumber, nextIdExpiry, nextCniPhoto,
+          nextLicenseNumber, nextLicenseExpiry, nextLicensePhoto,
+          body.insuranceExpiry !== undefined ? dateOrNull(body.insuranceExpiry) : existing[0].insurance_expiry,
+          body.technicalControlExpiry !== undefined ? dateOrNull(body.technicalControlExpiry) : existing[0].technical_control_expiry,
+          body.vignetteExpiry !== undefined ? dateOrNull(body.vignetteExpiry) : existing[0].vignette_expiry,
+        ],
+      );
+      if (approvalReset) {
+        // Toute modification des documents obligatoires annule la validation : seul le super-admin peut revalider.
+        await sql(
+          `UPDATE driver_profiles SET is_approved = false, approved_at = NULL, approved_by = NULL, approval_note = NULL WHERE user_id = $1::uuid`,
+          [payload.sub],
+        ).catch(() => undefined);
+        await sql(
+          `UPDATE driver_availability SET is_online = false, updated_at = NOW() WHERE user_id = $1::uuid`,
+          [payload.sub],
+        ).catch(() => undefined);
+        await sql(
+          `UPDATE driver_sessions SET status = 'closed', ended_at = COALESCE(ended_at, NOW()), closing_note = 'Documents modifiés — validation à refaire'
+           WHERE driver_id = $1::uuid AND status = 'open'`,
+          [payload.sub],
+        ).catch(() => undefined);
+      }
+      const verification = await getDriverVerification(payload.sub);
+      return c.json({ ok: true, approvalReset, ...verification });
     }
 
     /* ── plans ── */

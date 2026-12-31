@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { NoWorkspace, RoleShell } from "@/components/RoleShell";
 import { DeliveryTrackingMap, type LiveRoute } from "@/components/delivery/DriverMap";
 import { DriverWorkspace } from "@/components/delivery/DriverWorkspace";
+import { DriverUnlinkedScreen, TeamFinancePanel } from "@/components/delivery/DriverFinance";
 import { compressDeliveryPhoto } from "@/lib/delivery-photo";
 import { useDriverLocationShare, type LocationShare } from "@/hooks/use-driver-location";
 import { usePollAction } from "@/hooks/use-poll";
@@ -725,13 +726,13 @@ export function WaiterView({ restaurantId, context, embedded }: { restaurantId: 
    Deliveries — livreur
    ═══════════════════════════════════════════════════════════════════════ */
 export function DeliveriesPage() {
-  const g = useRoleGuard();
+  const { context, loading } = useStaffContext();
   const [selectedRestaurantId, setSelectedRestaurantId] = useState<string | null>(null);
-  const restaurants = g.context?.restaurants ?? [];
+  const restaurants = context?.restaurants ?? [];
   const restaurantId =
     (selectedRestaurantId && restaurants.some((r) => r.id === selectedRestaurantId) ? selectedRestaurantId : null)
-    ?? g.context?.primaryRestaurantId ?? null;
-  const availability = usePollAction<{ online: boolean }>(api.delivery.myAvailability, restaurantId ? { restaurantId } : null, 15_000, g.context?.role === "delivery" && Boolean(restaurantId));
+    ?? context?.primaryRestaurantId ?? null;
+  const availability = usePollAction<{ online: boolean; isApproved?: boolean; documentsComplete?: boolean; missingDocuments?: string[] }>(api.delivery.myAvailability, restaurantId ? { restaurantId } : null, 15_000, context?.role === "delivery" && Boolean(restaurantId));
   const setAvailability = useAction<{ restaurantId: string; online: boolean }, { online: boolean }>(api.delivery.setAvailability);
   const [availabilityOnline, setAvailabilityOnline] = useState(false);
   const [availabilitySaving, setAvailabilitySaving] = useState(false);
@@ -740,6 +741,13 @@ export function DeliveriesPage() {
   }, [availability.data]);
   const toggleAvailability = async () => {
     if (!restaurantId || availabilitySaving) return;
+    if (!availabilityOnline && availability.data && availability.data.isApproved !== true) {
+      const missing = availability.data.missingDocuments ?? [];
+      toast.error(missing.length
+        ? `Compte non autorisé : complète d’abord tes documents obligatoires dans Profil (${missing.slice(0, 3).join(", ")}).`
+        : "Ton compte livreur attend la validation du super-admin avant de passer en ligne.");
+      return;
+    }
     setAvailabilitySaving(true);
     try {
       const result = await setAvailability({ restaurantId, online: !availabilityOnline });
@@ -754,9 +762,15 @@ export function DeliveriesPage() {
   };
   // Le GPS est partagé uniquement pendant les périodes où le livreur se déclare en ligne.
   const locationShare = useDriverLocationShare(restaurantId, Boolean(restaurantId) && availabilityOnline);
-  if (g.node) return g.node;
-  const restaurantName = restaurants.find((r) => r.id === restaurantId)?.name ?? g.context?.primaryRestaurantName ?? null;
-  return <DriverWorkspace restaurantId={restaurantId!} context={g.context!} restaurants={restaurants} restaurantName={restaurantName} onSelectRestaurant={setSelectedRestaurantId} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} />;
+  if (loading) return <div className="flex min-h-screen items-center justify-center"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>;
+  if (!context) return <NoWorkspace />;
+  if (!restaurantId) {
+    // Un livreur inscrit mais pas encore ajouté par un restaurant garde son espace profil.
+    if (context.role === "delivery") return <DriverUnlinkedScreen context={context} />;
+    return <NoWorkspace />;
+  }
+  const restaurantName = restaurants.find((r) => r.id === restaurantId)?.name ?? context.primaryRestaurantName ?? null;
+  return <DriverWorkspace restaurantId={restaurantId} context={context} restaurants={restaurants} restaurantName={restaurantName} onSelectRestaurant={setSelectedRestaurantId} locationShare={locationShare} availabilityOnline={availabilityOnline} availabilitySaving={availabilitySaving} onToggleAvailability={toggleAvailability} driverApproved={availability.data?.isApproved === true} driverApprovalKnown={availability.hasLoaded} driverMissingDocuments={availability.data?.missingDocuments ?? []} />;
 }
 
 export function DeliveriesView({ restaurantId, context, embedded, restaurants = [], restaurantName, onSelectRestaurant, locationShare, availabilityOnline = false, availabilitySaving = false, onToggleAvailability }: { restaurantId: string; context: StaffContext; embedded?: boolean; restaurants?: { id: string; name: string; isOwner: boolean }[]; restaurantName?: string | null; onSelectRestaurant?: (id: string) => void; locationShare?: LocationShare; availabilityOnline?: boolean; availabilitySaving?: boolean; onToggleAvailability?: () => void }) {
@@ -1417,7 +1431,12 @@ export function DeliveriesView({ restaurantId, context, embedded, restaurants = 
     </div>
   );
 
-  if (embedded) return content;
+  if (embedded) return (
+    <>
+      {content}
+      {isManager && <TeamFinancePanel restaurantId={restaurantId} context={context} />}
+    </>
+  );
 
   const liveRoute = liveRoutePoll.data;
   const mapCenter: [number, number] | undefined = liveRoute?.restaurant

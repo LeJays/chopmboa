@@ -93,6 +93,10 @@ export interface MarketplaceRestaurant {
   deliveryEnabled: boolean;
   pickupEnabled: boolean;
   deliveryFeeFcfa: number;
+  deliveryBaseKm?: number;
+  deliveryPerKmFcfa?: number;
+  deliveryNightSurchargeFcfa?: number;
+  deliveryRoundStepFcfa?: number;
   deliveryEtaMin: number;
   cashActive: boolean;
   momoActive: boolean;
@@ -207,6 +211,14 @@ export const apiClient = {
     }),
   customerOrders: () => request<CustomerOrderSummary[]>("/api/customer/orders", undefined, true),
   customerSignOut: () => request<{ ok: true }>("/api/customer/signout", { method: "POST" }),
+  driverSignup: (data: {
+    fullName: string; email: string; phone: string; password: string;
+    city: string; districts?: string; vehicleType: string; vehicleModel?: string; vehiclePlate?: string;
+  }) =>
+    request<{ ok: true }>("/api/driver/signup", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   signIn: (email: string, password: string) =>
     request<{ ok: true }>("/api/auth/signin", {
       method: "POST",

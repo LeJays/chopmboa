@@ -16,6 +16,9 @@ import type { StaffContext } from "@/hooks/use-staff-context";
 import { api, createRequestId, isTemporaryConnectionError, useAction } from "@/lib/neon-actions";
 import { enqueueOfflineOrder, listOfflineOrders } from "@/lib/offline-orders";
 import { compressDeliveryPhoto } from "@/lib/delivery-photo";
+import {
+  DriverFinanceView, DriverProfileView, DriverSessionBanner, useDriverSession,
+} from "@/components/delivery/DriverFinance";
 import { formatFcfa, formatTime } from "@/lib/chopmboa";
 import {
   AlertCircle,
@@ -39,6 +42,7 @@ import {
   Utensils,
   Wallet,
 } from "lucide-react";
+import { BarChart3 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -83,6 +87,10 @@ interface DeliveredOrder {
   delivered_at: string | null;
   delivery_proof_photo?: string | null;
   delivery_proof_at?: string | null;
+  delivery_fee_fcfa?: number | null;
+  delivery_surcharge_fcfa?: number | null;
+  driver_earning_fcfa?: number | null;
+  driver_provision_fcfa?: number | null;
   items: { item_name: string; quantity: number }[];
 }
 
@@ -139,6 +147,9 @@ export function DriverWorkspace({
   availabilityOnline = false,
   availabilitySaving = false,
   onToggleAvailability,
+  driverApproved = false,
+  driverApprovalKnown = false,
+  driverMissingDocuments = [],
 }: {
   restaurantId: string;
   context: StaffContext;
@@ -149,7 +160,11 @@ export function DriverWorkspace({
   availabilityOnline?: boolean;
   availabilitySaving?: boolean;
   onToggleAvailability?: () => void;
+  driverApproved?: boolean;
+  driverApprovalKnown?: boolean;
+  driverMissingDocuments?: string[];
 }) {
+  const approvalBlocked = driverApprovalKnown && !driverApproved;
   const poll = usePollAction<DriverOrder[]>(api.orders.activeWithItems, { restaurantId }, 10_000);
   const myDeliveredPoll = usePollAction<DeliveredOrder[]>(api.delivery.myDelivered, { restaurantId }, 15_000);
   const liveRoutePoll = usePollAction<LiveRoute>(
@@ -166,6 +181,8 @@ export function DriverWorkspace({
     api.delivery.markFailed,
   );
 
+  const [tab, setTab] = useState<"courses" | "finances" | "profile">("courses");
+  const sessionState = useDriverSession(restaurantId);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showDelivered, setShowDelivered] = useState(false);
@@ -190,7 +207,8 @@ export function DriverWorkspace({
   const myDelivered = useMemo(() => (myDeliveredPoll.data ?? []) as DeliveredOrder[], [myDeliveredPoll.data]);
 
   const deliveredCount = myDelivered.length;
-  const gainsToday = myDelivered.reduce((sum, order) => sum + Number(order.total_fcfa || 0), 0);
+  // Gain du livreur = sa part des frais de livraison (figée à la livraison), pas le total de la commande.
+  const gainsToday = myDelivered.reduce((sum, order) => sum + Number(order.driver_earning_fcfa ?? 0), 0);
   const cashActive = [...enRoute, ...toPick]
     .filter((order) => order.payment_method === "cash" && order.payment_status !== "paid")
     .reduce((sum, order) => sum + Number(order.total_fcfa || 0), 0);
@@ -678,6 +696,22 @@ export function DriverWorkspace({
         </div>
       )}
 
+      {approvalBlocked && (
+        <section className="flex items-start gap-3 rounded-2xl border border-amber-300/60 bg-amber-50 p-4 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-200">
+          <ShieldCheck className="mt-0.5 size-4 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <p className="font-bold">Validation du super-admin requise</p>
+            <p className="mt-0.5">
+              {driverMissingDocuments.length > 0
+                ? `Documents à compléter : ${driverMissingDocuments.slice(0, 3).join(", ")}${driverMissingDocuments.length > 3 ? "…" : ""}.`
+                : "Tes documents (CNI et permis) sont enregistrés et attendent la validation du super-admin."}
+              {" "}Sans validation, ton compte ne peut pas prendre de courses.
+            </p>
+          </div>
+          <Button type="button" size="sm" variant="outline" onClick={() => setTab("profile")}>Mon profil</Button>
+        </section>
+      )}
+
       {/* Tableau de bord du livreur : disponibilité + gains du jour */}
       <section
         className={[
@@ -709,8 +743,8 @@ export function DriverWorkspace({
               type="button"
               role="switch"
               aria-checked={availabilityOnline}
-              aria-label={availabilityOnline ? "Passer hors ligne" : "Se mettre en ligne"}
-              disabled={availabilitySaving}
+              aria-label={approvalBlocked ? "Validation du super-admin requise" : availabilityOnline ? "Passer hors ligne" : "Se mettre en ligne"}
+              disabled={availabilitySaving || approvalBlocked}
               onClick={onToggleAvailability}
               className={[
                 "flex shrink-0 items-center gap-2 rounded-full py-1 pl-1 pr-3 text-xs font-bold transition-colors disabled:opacity-60",
@@ -738,7 +772,9 @@ export function DriverWorkspace({
         <p className={`mt-2.5 text-xs ${availabilityOnline ? "text-white/90" : "text-muted-foreground"}`}>
           {availabilityOnline
             ? "Tu reçois les courses en direct. Ta position aide le restaurant et le client à te suivre."
-            : "Tu es hors ligne : aucune nouvelle course ne t’est proposée. Passe en ligne pour commencer."}
+            : approvalBlocked
+              ? "Ton compte doit être validé par le super-admin avant de passer en ligne."
+              : "Tu es hors ligne : aucune nouvelle course ne t’est proposée. Passe en ligne pour commencer."}
         </p>
 
         <div className={`mt-3 flex items-center gap-2 text-[11px] ${availabilityOnline ? "text-white/90" : "text-muted-foreground"}`}>
@@ -777,7 +813,7 @@ export function DriverWorkspace({
         <div className="mt-3 grid grid-cols-3 gap-2">
           {[
             { icon: <PackageCheck className="size-3.5" />, label: "Livrées", value: String(deliveredCount) },
-            { icon: <Wallet className="size-3.5" />, label: "Gains", value: formatFcfa(gainsToday) },
+            { icon: <Wallet className="size-3.5" />, label: "Ma part", value: formatFcfa(gainsToday) },
             { icon: <CheckCircle2 className="size-3.5" />, label: "À encaisser", value: formatFcfa(cashActive) },
           ].map((tile) => (
             <div
@@ -785,8 +821,8 @@ export function DriverWorkspace({
               title={
                 tile.label === "Livrées"
                   ? "Livraisons terminées aujourd’hui"
-                  : tile.label === "Gains"
-                    ? "Montant des livraisons terminées aujourd’hui"
+                  : tile.label === "Ma part"
+                    ? "Ta part des frais de livraison des courses terminées aujourd’hui"
                     : "Espèces à encaisser sur tes courses actives"
               }
               className={[
@@ -1210,86 +1246,145 @@ export function DriverWorkspace({
     ? [liveRoute.restaurant.lat, liveRoute.restaurant.lng]
     : undefined;
 
+  const tabs = [
+    { key: "courses", label: "Courses", icon: <Bike className="size-5" /> },
+    { key: "finances", label: "Revenus", icon: <BarChart3 className="size-5" /> },
+    { key: "profile", label: "Profil", icon: <User className="size-5" /> },
+  ] as const;
+
   return (
-    <RoleShell bleed context={context} title="Livraison" icon={<Bike className="size-3.5" />}>
-      <div className="relative h-[calc(100dvh-3.5rem)] w-full bg-muted">
-        <DeliveryTrackingMap route={liveRoute} center={mapCenter} height="100%" />
+    <RoleShell context={context} title="Livraison" icon={<Bike className="size-3.5" />}>
+      <div className="mx-auto max-w-5xl pb-24">
 
-        <div className="pointer-events-none absolute inset-x-3 top-3 flex items-start justify-between gap-2">
-          <div className="pointer-events-auto flex items-center gap-2 rounded-full border bg-card/95 px-3 py-1.5 text-[11px] font-semibold shadow-sm backdrop-blur">
-            <span
-              className={`size-2 rounded-full ${
-                !availabilityOnline
-                  ? "bg-muted-foreground/50"
-                  : gps === "active"
-                    ? "bg-emerald-500"
-                    : "bg-amber-500"
-              }`}
-            />
-            {availabilityOnline ? (gps === "active" ? "En ligne · GPS actif" : "En ligne · GPS en attente") : "Hors ligne"}
-          </div>
-          <a
-            href="#courses"
-            className="pointer-events-auto rounded-full border bg-card/95 px-3 py-1.5 text-[11px] font-semibold shadow-sm backdrop-blur"
-          >
-            Mes courses ↓
-          </a>
-        </div>
+        {tab === "courses" && (
+          <>
+            <div className="relative h-[calc(100dvh-3.5rem-5rem)] min-h-[320px] w-full overflow-hidden rounded-2xl border bg-muted shadow-sm">
+              <DeliveryTrackingMap route={liveRoute} center={mapCenter} height="100%" />
 
-        <div className="pointer-events-none absolute inset-x-3 bottom-3">
-          {liveRoute?.order ? (
-            <div className="pointer-events-auto flex items-center gap-3 rounded-2xl border bg-card/95 p-3 shadow-lg backdrop-blur">
-              <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
-                <Bike className="size-5" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-bold">
-                  {liveRoute.order.orderNumber} ·{" "}
-                  {liveRoute.order.status === "out_for_delivery" ? "Vers le client" : "Vers le restaurant"}
-                </p>
-                <p className="truncate text-[11px] text-muted-foreground">
-                  {liveRoute.order.status === "out_for_delivery"
-                    ? liveRoute.order.deliveryAddress ?? liveRoute.order.customerName ?? "Adresse du client"
-                    : liveRoute.restaurant?.name ?? "Restaurant"}
-                </p>
+              <div className="pointer-events-none absolute inset-x-3 top-3 flex items-start justify-between gap-2">
+                <div className="pointer-events-auto flex items-center gap-2 rounded-full border bg-card/95 px-3 py-1.5 text-[11px] font-semibold shadow-sm backdrop-blur">
+                  <span
+                    className={`size-2 rounded-full ${
+                      !availabilityOnline
+                        ? "bg-muted-foreground/50"
+                        : gps === "active"
+                          ? "bg-emerald-500"
+                          : "bg-amber-500"
+                    }`}
+                  />
+                  {availabilityOnline ? (gps === "active" ? "En ligne · GPS actif" : "En ligne · GPS en attente") : "Hors ligne"}
+                </div>
+                <a
+                  href="#courses"
+                  className="pointer-events-auto rounded-full border bg-card/95 px-3 py-1.5 text-[11px] font-semibold shadow-sm backdrop-blur"
+                >
+                  Mes courses ↓
+                </a>
               </div>
-              {liveRoute.nextRoute && (
-                <span className="hidden shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-[11px] font-bold text-primary sm:inline">
-                  {(liveRoute.nextRoute.distanceM / 1000).toFixed(1)} km ·{" "}
-                  {Math.max(1, Math.round(liveRoute.nextRoute.durationS / 60))} min
-                </span>
-              )}
-              <a
-                href="#courses"
-                className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground"
-                aria-label="Voir ma course"
-              >
-                <ArrowRight className="size-4" />
-              </a>
-            </div>
-          ) : (
-            <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border bg-card/95 px-3 py-2.5 text-xs shadow-lg backdrop-blur">
-              <span className="relative flex size-2">
-                {availabilityOnline && (
-                  <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+
+              <div className="pointer-events-none absolute inset-x-3 bottom-3">
+                {liveRoute?.order ? (
+                  <div className="pointer-events-auto flex items-center gap-3 rounded-2xl border bg-card/95 p-3 shadow-lg backdrop-blur">
+                    <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
+                      <Bike className="size-5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-bold">
+                        {liveRoute.order.orderNumber} ·{" "}
+                        {liveRoute.order.status === "out_for_delivery" ? "Vers le client" : "Vers le restaurant"}
+                      </p>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {liveRoute.order.status === "out_for_delivery"
+                          ? liveRoute.order.deliveryAddress ?? liveRoute.order.customerName ?? "Adresse du client"
+                          : liveRoute.restaurant?.name ?? "Restaurant"}
+                      </p>
+                    </div>
+                    {liveRoute.nextRoute && (
+                      <span className="hidden shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-[11px] font-bold text-primary sm:inline">
+                        {(liveRoute.nextRoute.distanceM / 1000).toFixed(1)} km ·{" "}
+                        {Math.max(1, Math.round(liveRoute.nextRoute.durationS / 60))} min
+                      </span>
+                    )}
+                    <a
+                      href="#courses"
+                      className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground"
+                      aria-label="Voir ma course"
+                    >
+                      <ArrowRight className="size-4" />
+                    </a>
+                  </div>
+                ) : (
+                  <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border bg-card/95 px-3 py-2.5 text-xs shadow-lg backdrop-blur">
+                    <span className="relative flex size-2">
+                      {availabilityOnline && (
+                        <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      )}
+                      <span
+                        className={`relative inline-flex size-2 rounded-full ${
+                          availabilityOnline ? "bg-emerald-500" : "bg-muted-foreground/50"
+                        }`}
+                      />
+                    </span>
+                    <span className="font-medium">
+                      {availabilityOnline ? "En ligne — en attente d’une course" : "Hors ligne — passe en ligne pour recevoir des courses"}
+                    </span>
+                  </div>
                 )}
-                <span
-                  className={`relative inline-flex size-2 rounded-full ${
-                    availabilityOnline ? "bg-emerald-500" : "bg-muted-foreground/50"
-                  }`}
-                />
-              </span>
-              <span className="font-medium">
-                {availabilityOnline ? "En ligne — en attente d’une course" : "Hors ligne — passe en ligne pour recevoir des courses"}
-              </span>
+              </div>
             </div>
-          )}
-        </div>
+
+            <div id="courses" className="space-y-5 pb-10 pt-5">
+              <DriverSessionBanner
+                restaurantId={restaurantId}
+                sessionData={sessionState.data}
+                refresh={sessionState.refresh}
+                onOpenFinance={() => setTab("finances")}
+              />
+              {content}
+            </div>
+          </>
+        )}
+
+        {tab === "finances" && (
+          <div className="pb-24">
+            <DriverFinanceView
+              restaurantId={restaurantId}
+              context={context}
+              sessionData={sessionState.data}
+              restaurantName={effectiveRestaurantName}
+            />
+          </div>
+        )}
+
+        {tab === "profile" && (
+          <div className="pb-24">
+            <DriverProfileView context={context} />
+          </div>
+        )}
       </div>
 
-      <div id="courses" className="mx-auto max-w-5xl px-3 py-5 sm:px-4">
-        {content}
-      </div>
+      {/* Menu mobile en bas : Courses / Revenus / Profil */}
+      <nav
+        aria-label="Menu livreur"
+        className="fixed bottom-0 inset-x-0 z-30 border-t border-border/70 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80 pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="mx-auto flex max-w-md items-center justify-around px-2 py-1.5">
+          {tabs.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              aria-current={tab === item.key ? "page" : undefined}
+              onClick={() => setTab(item.key)}
+              className={`flex flex-1 flex-col items-center gap-0.5 rounded-xl px-2 py-1.5 text-[10px] font-bold transition-colors ${
+                tab === item.key ? "text-emerald-600" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+      </nav>
 
       {deliverDialog}
       {failDialog}
