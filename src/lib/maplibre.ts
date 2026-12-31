@@ -12,6 +12,5 @@ setWorkerUrl(workerUrl);
 /** Style clair et lisible, proche des cartes de livraison classiques. */
 export const MAP_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 
-/** Attribution obligatoire des données. */
-export const MAP_ATTRIBUTION =
-  '© <a href="https://openfreemap.org" target="_blank" rel="noreferrer">OpenFreeMap</a> © <a href="https://openmaptiles.org" target="_blank" rel="noreferrer">OpenMapTiles</a> — données <a href="https://openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>';
+/** Attribution minimale (licence OpenStreetMap). */
+export const MAP_ATTRIBUTION = '© <a href="https://openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>';

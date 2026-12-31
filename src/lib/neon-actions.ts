@@ -71,7 +71,7 @@ export async function requestAction<T = unknown>(actionRef: ActionRef, args?: ob
         if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${text}`), { status: response.status });
         throw new Error(`Réponse inattendue: ${text}`);
       }
-      if (!response.ok) throw Object.assign(new Error(result?.error || "La requête a échoué."), { status: response.status });
+      if (!response.ok) throw Object.assign(new Error(result?.error || "La requête a échoué."), { status: response.status, code: result?.code });
       return result as T;
     } catch (error) {
       // Le serveur a déjà eu 40 s : inutile de recommencer et de faire attendre.

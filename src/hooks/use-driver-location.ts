@@ -30,6 +30,33 @@ const GEO_OPTIONS: PositionOptions = {
 };
 
 function errorMessage(error: unknown) {
+  // Le serveur renvoie { error, code }. On extrait le vrai motif au lieu
+  // d'afficher un message générique.
+  if (error && typeof error === "object") {
+    const candidate = error as {
+      message?: unknown;
+      error?: unknown;
+      code?: unknown;
+      data?: { error?: unknown; code?: unknown; message?: unknown };
+    };
+    const pick = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+    const msg =
+      pick(candidate.message) ||
+      pick(candidate.error) ||
+      pick(candidate.data?.message) ||
+      pick(candidate.data?.error) ||
+      null;
+    const code = pick(candidate.code) || pick(candidate.data?.code);
+    if (msg) {
+      if (code && !msg.includes(code)) return `${msg} (${code})`;
+      return msg;
+    }
+    // Pas de message texte : on déduit un message à partir du code connu.
+    if (code === "DRIVER_DOCUMENTS_MISSING")
+      return "Compte non autorisé : complète d'abord tes documents obligatoires dans ton profil.";
+    if (code === "DRIVER_PENDING_APPROVAL")
+      return "Compte en attente de validation par l'administration.";
+  }
   if (error instanceof Error && error.message.trim()) return error.message;
   return "Position refusée par le serveur.";
 }

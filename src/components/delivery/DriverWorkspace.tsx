@@ -529,7 +529,14 @@ export function DriverWorkspace({
                   <a
                     href={whatsappHref(
                       o.customer_phone,
-                      `Bonjour${o.customer_name ? ` ${o.customer_name}` : ""}, je suis votre livreur ChopMboa pour la commande ${o.order_number}.`,
+                      [
+                        `Bonjour${o.customer_name ? ` ${o.customer_name}` : ""}, je suis votre livreur ChopMboa pour la commande ${o.order_number}.`,
+                        o.items.length > 0
+                          ? `Articles à livrer :\n${o.items.map((it) => `• ${it.quantity}× ${it.item_name}`).join("\n")}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join("\n\n"),
                     )}
                     target="_blank"
                     rel="noopener noreferrer"
